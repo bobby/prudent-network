@@ -30,6 +30,7 @@ use super::*;
 mod local_tls;
 use local_tls::LocalTls;
 
+const DEPLOYMENT: [u8; 32] = [0x21; 32];
 const NOW: u64 = 1_750_000_000_000;
 const ORIGIN: &str = "log.example/mobile-wallet-test";
 
@@ -41,19 +42,19 @@ struct FixtureMaterial {
 
 impl RequestMaterial for FixtureMaterial {
     fn token(&self) -> Option<TokenMaterial> {
-        self.token_requests.fetch_add(1, Ordering::SeqCst);
+        let offset = u8::try_from(self.token_requests.fetch_add(1, Ordering::SeqCst)).ok()?;
         Some(TokenMaterial {
-            access_token: [0x31; 32],
-            nonce: [0x32; 32],
+            access_token: [0x31_u8.checked_add(offset)?; 32],
+            nonce: [0x32_u8.checked_add(offset)?; 32],
         })
     }
 
     fn credential(&self) -> Option<CredentialMaterial> {
-        self.credential_requests.fetch_add(1, Ordering::SeqCst);
+        let offset = u8::try_from(self.credential_requests.fetch_add(1, Ordering::SeqCst)).ok()?;
         Some(CredentialMaterial {
-            vc_id: [0x33; 16],
-            opening: CommitmentOpening::new([0x34; 32]),
-            anchor_entropy: AnchorEntropy::new([0x35; 32]),
+            vc_id: [0x33_u8.checked_add(offset)?; 16],
+            opening: CommitmentOpening::new([0x34_u8.checked_add(offset)?; 32]),
+            anchor_entropy: AnchorEntropy::new([0x35_u8.checked_add(offset)?; 32]),
         })
     }
 }
@@ -114,6 +115,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
         .credential_issuer(issuer_url.clone())
         .expect("issuer HTTPS location")
+        .admission_audience(AdmissionAudience::new(DEPLOYMENT).unwrap())
         .build(),
     );
     let status_url = format!("https://{address}/status/0.cbor");
@@ -168,7 +170,11 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let routes = axum::Router::new()
         .nest(
             "/enroll",
-            wallet_routes(issuer, material.clone(), Arc::new(FixedClock::new(NOW))),
+            wallet_routes(
+                issuer.clone(),
+                material.clone(),
+                Arc::new(FixedClock::new(NOW)),
+            ),
         )
         .route(
             "/status/0.cbor",
@@ -229,11 +235,12 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     .expect("initialize wallet log floor");
 
     let clock = Arc::new(FixedClock::new(NOW));
-    let open_wallet = || {
+    let open_wallet = |deployment: [u8; 32]| {
         EnrollmentWallet::open_with_clock(
             EnrollmentSite {
                 issuer_did: did.as_str().to_owned(),
                 issuer_url: issuer_url.to_string(),
+                deployment_id: deployment.to_vec(),
                 issuer_tls_root_der: root_der.clone(),
                 root_keys: EnrollmentPublicKeys {
                     ed25519: issuer_root_keys.ed25519.clone(),
@@ -255,7 +262,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
         .expect("open protected mobile wallet")
     };
-    let wallet = open_wallet();
+    let wallet = open_wallet(DEPLOYMENT);
     let thumbprint = wallet_signer.thumbprint();
     let pending = wallet
         .redeem_offer(
@@ -277,7 +284,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     )
     .unwrap();
     drop(wallet);
-    let wallet = open_wallet();
+    let wallet = open_wallet(DEPLOYMENT);
     let reads = (
         status_requests.load(Ordering::SeqCst),
         checkpoint_requests.load(Ordering::SeqCst),
@@ -295,6 +302,25 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
     );
     let saved = std::fs::read(stored).unwrap();
+    let mut other_deployment = DEPLOYMENT;
+    other_deployment[31] ^= 1;
+    let other_wallet = open_wallet(other_deployment);
+    assert!(matches!(
+        other_wallet.restore_pending(wallet_signer.clone(), saved.clone()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    assert!(matches!(
+        other_wallet.check_saved_credential(wallet_signer.clone(), saved.clone()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    assert_eq!(
+        reads,
+        (
+            status_requests.load(Ordering::SeqCst),
+            checkpoint_requests.load(Ordering::SeqCst),
+        )
+    );
+    drop(other_wallet);
     let other_signer = Arc::new(EnrollmentSigner::new(vec![0xa7; 32]).unwrap());
     assert!(matches!(
         wallet.restore_pending(other_signer.clone(), saved.clone()),
@@ -339,7 +365,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     );
     assert_eq!(member.issuer, did);
     status_available.store(false, Ordering::SeqCst);
-    let wallet = open_wallet();
+    let wallet = open_wallet(DEPLOYMENT);
     let reads = (
         status_requests.load(Ordering::SeqCst),
         checkpoint_requests.load(Ordering::SeqCst),
@@ -364,7 +390,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     assert!(matches!(
-        wallet.check_saved_credential(wallet_signer, vec![0xf6]),
+        wallet.check_saved_credential(wallet_signer.clone(), vec![0xf6]),
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     assert_eq!(
@@ -377,5 +403,36 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     assert_eq!(log.len().expect("issued count after retry"), 1);
     assert_eq!(material.token_requests.load(Ordering::SeqCst), 1);
     assert_eq!(material.credential_requests.load(Ordering::SeqCst), 1);
+
+    let foreign_offer = issuer
+        .generate_offer(
+            [0xa8; 32],
+            enrollment.thumbprint().unwrap(),
+            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            StatusListRef::new(format!("https://{address}/status/0.cbor"), 0, 2).unwrap(),
+            NOW,
+            NOW + 60_000,
+            None,
+            FixedClock::new(NOW).decision(),
+        )
+        .unwrap();
+    let other_wallet = open_wallet(other_deployment);
+    assert!(matches!(
+        other_wallet.redeem_offer(
+            wallet_signer,
+            serde_json::to_vec(&foreign_offer).unwrap(),
+            None
+        ),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    assert_eq!(log.len().unwrap(), 2, "issuer A returned a real credential");
+    assert_eq!(
+        reads,
+        (
+            status_requests.load(Ordering::SeqCst),
+            checkpoint_requests.load(Ordering::SeqCst),
+        ),
+        "a fresh response for the other audience must stop before authority refresh"
+    );
     task.abort();
 }

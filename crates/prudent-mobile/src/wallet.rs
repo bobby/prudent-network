@@ -19,7 +19,7 @@ use prudent_admission::{
 use prudent_core::{
     capability::Scope,
     clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
-    credentials::DidUri,
+    credentials::{AdmissionAudience, DidUri},
     identity::KeySetBytes,
 };
 use thiserror::Error;
@@ -37,6 +37,7 @@ const MAX_STATE_PATH_BYTES: usize = 4096;
 pub struct EnrollmentSite {
     pub issuer_did: String,
     pub issuer_url: String,
+    pub deployment_id: Vec<u8>,
     pub issuer_tls_root_der: Vec<u8>,
     pub root_keys: EnrollmentPublicKeys,
     pub required_capability: String,
@@ -96,6 +97,7 @@ pub struct EnrollmentWallet {
     checkpoints: CheckpointTileSource,
     trusted_root: TrustedRoot,
     log_id: LogId,
+    audience: AdmissionAudience,
     scope: Scope,
     clock: Arc<dyn Clock>,
     runtime: tokio::runtime::Runtime,
@@ -198,6 +200,7 @@ impl EnrollmentWallet {
                     &self.checkpoints,
                     &self.trusted_root,
                     self.log_id,
+                    self.audience,
                     time.clone()
                 )
             );
@@ -213,7 +216,8 @@ impl EnrollmentWallet {
                 self.status.clone(),
                 checkpoint,
                 self.log_id,
-            );
+            )
+            .with_admission_audience(self.audience);
             let (credential, _) = pending
                 .response
                 .verify(&verifier, self.scope.clone(), time)
@@ -232,7 +236,7 @@ impl EnrollmentWallet {
         pending: PendingEnrollment,
     ) -> Result<Arc<PendingMobileEnrollment>, EnrollmentWalletError> {
         pending
-            .check_retry_binding(&self.trusted_root, self.log_id)
+            .check_retry_binding(&self.trusted_root, self.log_id, self.audience)
             .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
         Ok(Arc::new(PendingMobileEnrollment {
             response: pending,
@@ -250,6 +254,12 @@ impl EnrollmentWallet {
         }
         let issuer =
             DidUri::new(site.issuer_did).map_err(|_| EnrollmentWalletError::Configuration)?;
+        let deployment = site
+            .deployment_id
+            .try_into()
+            .map_err(|_| EnrollmentWalletError::Configuration)?;
+        let audience =
+            AdmissionAudience::new(deployment).map_err(|_| EnrollmentWalletError::Configuration)?;
         let scope = site
             .required_capability
             .parse()
@@ -353,6 +363,7 @@ impl EnrollmentWallet {
             checkpoints,
             trusted_root,
             log_id,
+            audience,
             scope,
             clock,
             runtime,
@@ -430,6 +441,7 @@ mod tests {
         let site = EnrollmentSite {
             issuer_did: ISSUER.into(),
             issuer_url: "https://issuer.example/enroll/".into(),
+            deployment_id: vec![0x21; 32],
             issuer_tls_root_der: tls_root.cert.der().to_vec(),
             root_keys: issuer_signer.public_keys(),
             required_capability: "mesh.peer".into(),
@@ -458,6 +470,12 @@ mod tests {
         assert!(matches!(
             open(unprovisioned, NOW),
             Err(EnrollmentWalletError::History)
+        ));
+        let (mut zero_audience, _, _) = site();
+        zero_audience.deployment_id.fill(0);
+        assert!(matches!(
+            open(zero_audience, NOW),
+            Err(EnrollmentWalletError::Configuration)
         ));
         assert_eq!(directory.path().read_dir().expect("state files").count(), 0);
         StatusHistory::initialize(

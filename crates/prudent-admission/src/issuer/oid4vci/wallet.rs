@@ -1,6 +1,8 @@
 //! Wallet operations for one witnessed device and its selected Site.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use prudent_core::credentials::AdmissionAudience;
 use prudent_core::{
     capability::Scope,
     clock::DecisionTime,
@@ -48,7 +50,9 @@ pub enum EnrollmentResponseError {
 #[cfg(all(feature = "durable-status", not(madsim)))]
 #[derive(Debug, Error)]
 pub enum EnrollmentCheckpointError {
-    #[error("the pending credential does not authenticate under the configured Site and log")]
+    #[error(
+        "the pending credential does not authenticate under the configured Site, audience and log"
+    )]
     Binding,
     #[error(transparent)]
     Refresh(#[from] CheckpointTileError),
@@ -67,14 +71,15 @@ impl PendingEnrollment {
         self.credential.encode()
     }
 
-    /// Bind the stored response to the configured Site and log without network I/O.
+    /// Bind the stored response to the configured Site, audience and log without network I/O.
     #[cfg(all(feature = "durable-status", not(madsim)))]
     pub fn check_retry_binding(
         &self,
         issuer: &TrustedRoot,
         log: LogId,
+        audience: AdmissionAudience,
     ) -> Result<(), EnrollmentCheckpointError> {
-        direct_member_receipt_binding(&self.credential, issuer, log)
+        direct_member_receipt_binding(&self.credential, issuer, log, audience)
     }
 
     /// Refresh the independently selected log and authenticate the receipt's
@@ -87,9 +92,13 @@ impl PendingEnrollment {
         source: &CheckpointTileSource,
         issuer: &TrustedRoot,
         log: LogId,
+        audience: AdmissionAudience,
         time: DecisionTime,
     ) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
-        refresh_direct_member_receipt(&self.credential, source, issuer, log, time).await
+        self.check_retry_binding(issuer, log, audience)?;
+        Ok(source
+            .refresh_for_receipt(log, &self.credential.receipt.inclusion.checkpoint, time)
+            .await?)
     }
 
     /// Verify against the current status and checkpoint state. A failed
@@ -112,24 +121,11 @@ impl PendingEnrollment {
 }
 
 #[cfg(all(feature = "durable-status", not(madsim)))]
-pub(crate) async fn refresh_direct_member_receipt(
-    credential: &LoggedEnvelope44,
-    source: &CheckpointTileSource,
-    issuer: &TrustedRoot,
-    log: LogId,
-    time: DecisionTime,
-) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
-    direct_member_receipt_binding(credential, issuer, log)?;
-    Ok(source
-        .refresh_for_receipt(log, &credential.receipt.inclusion.checkpoint, time)
-        .await?)
-}
-
-#[cfg(all(feature = "durable-status", not(madsim)))]
 fn direct_member_receipt_binding(
     credential: &LoggedEnvelope44,
     issuer: &TrustedRoot,
     log: LogId,
+    audience: AdmissionAudience,
 ) -> Result<(), EnrollmentCheckpointError> {
     use prudent_core::codec::CosePurpose;
 
@@ -138,17 +134,18 @@ fn direct_member_receipt_binding(
     if member.issuer != issuer.site {
         return Err(EnrollmentCheckpointError::Binding);
     }
+    let context = audience.context(CosePurpose::MemberVc);
     credential
         .envelope
         .verify_bytes(
-            CosePurpose::MemberVc,
+            context,
             &issuer.root_pubkeys.ed25519,
             &issuer.root_pubkeys.mldsa,
         )
         .map_err(|_| EnrollmentCheckpointError::Binding)?;
     let inclusion = &credential.receipt.inclusion;
     let leaf = credential
-        .expected_leaf(CosePurpose::MemberVc, &issuer.root_pubkeys, &log.0)
+        .expected_leaf(context, &issuer.root_pubkeys, &log.0)
         .map_err(|_| EnrollmentCheckpointError::Binding)?;
     verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)
 }

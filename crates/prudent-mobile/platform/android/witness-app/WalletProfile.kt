@@ -94,6 +94,10 @@ internal class WalletProfile(context: Context) {
         return bytes
     }
 
+    fun approvedDeployment(): ByteArray = assets.open("deployment-id").use {
+        it.readBounded(32).also { bytes -> check(bytes.size == 32) }
+    }
+
     private fun site(): EnrollmentSite {
         val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
         val historyId = metadata.getString("status_history_id")
@@ -101,6 +105,7 @@ internal class WalletProfile(context: Context) {
         return EnrollmentSite(
             issuerDid = metadata.getString("issuer_did"),
             issuerUrl = metadata.getString("issuer_url"),
+            deploymentId = approvedDeployment(),
             issuerTlsRootDer = asset("issuer-tls-root.der", MAX_ROOT_BYTES),
             rootKeys = EnrollmentPublicKeys(
                 ed25519 = exactAsset("site-ed25519.pub", 32),

@@ -13,7 +13,9 @@ Start with the same approved Site profile that the
 [Android build uses](../../android/witness-app/README.md#prepare-the-signed-app-profile).
 Use the served issuer URL and the approved TLS roots. The
 [Site issuer service](../../../../../docs/site-enrollment-service.md) supplies
-witnessed offers and the wallet endpoints.
+witnessed offers and the wallet endpoints. Use its configured
+`admission_audience` as the deployment ID below. The app uses that ID to verify
+the credential and log commitment for new enrollments and saved responses.
 
 ```sh
 export PRUDENT_IOS_DEPLOYMENT="$deployment_id"

@@ -50,10 +50,9 @@ class WitnessActivity : Activity() {
         })
         status = TextView(this).apply { accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
         try {
-            deployment = assets.open("deployment-id").use { it.readBounded(DEPLOYMENT_BYTES) }
-            check(deployment.size == DEPLOYMENT_BYTES)
-            store = EnrollmentIdentityStore(this)
             profile = WalletProfile(this)
+            deployment = profile.approvedDeployment()
+            store = EnrollmentIdentityStore(this)
         } catch (_: Exception) {
             status.text = "The approved deployment configuration could not be loaded. Contact your Site operator."
             content.addView(status)
@@ -295,7 +294,6 @@ class WitnessActivity : Activity() {
         const val SAVE_CREDENTIAL = 4
         const val MAX_OFFER_BYTES = 8192
         const val MAX_PIN_CHARACTERS = 1024
-        const val DEPLOYMENT_BYTES = 32
         const val MAX_IMPORT_BYTES = 512
     }
 }

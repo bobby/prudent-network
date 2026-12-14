@@ -135,6 +135,7 @@ struct WalletProfile: Sendable {
         )
         return try EnrollmentSite(
             issuerDid: metadata.issuerDid, issuerUrl: metadata.issuerUrl,
+            deploymentId: approvedDeployment(),
             issuerTlsRootDer: asset("issuer-tls-root.der", limit: WalletCredentialFiles.limit),
             rootKeys: root, requiredCapability: metadata.requiredCapability,
             statusCatalogue: asset("status-catalogue.cbor", limit: 8 * 1024 * 1024),
