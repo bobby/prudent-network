@@ -119,10 +119,9 @@ evidence = [
   "crates/reference-impl-go/credentials/site_root_pin_test.go",
   "crates/reference-impl-go/credentials/site_root_transition_test.go",
   "crates/reference-impl-go/credentials/site_root_lineage_unix_test.go",
+  "crates/reference-impl-go/credentials/site_root_membership_unix_test.go",
 ]
-open = [
-  "Compare caller-level active-root acceptance after cutover, including restored state and withheld transition evidence.",
-]
+open = []
 
 [[contract]]
 name = "Status publications, snapshot provisioning and retained history"

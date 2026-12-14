@@ -49,8 +49,9 @@ func NewMembershipSources(
 // MembershipVerifier retains a private copy of the trust policy. Keep the
 // same instance when verifying a RAC against an earlier membership decision.
 type MembershipVerifier struct {
-	roots map[string]KeySet
-	log   CredentialLogPin
+	roots     map[string]KeySet
+	log       CredentialLogPin
+	checkRoot func(uint64) error
 }
 
 func NewMembershipVerifier(roots map[string]KeySet, log CredentialLogPin) (*MembershipVerifier, error) {
@@ -76,6 +77,22 @@ type VerifiedMembership struct {
 	verifier      *MembershipVerifier
 	status        []membershipStatusReference
 	statusStoreID [32]byte
+}
+
+// CheckTime rechecks the verified evidence window and its bound Site root.
+// It uses the retained deadline from verification and does not refresh status.
+func (m VerifiedMembership) CheckTime(nowMS uint64) error {
+	if m.verifier == nil || nowMS < m.reaffirmation.from || nowMS >= m.reaffirmation.until {
+		return ErrTime
+	}
+	return m.verifier.checkActiveRoot(nowMS)
+}
+
+func (v *MembershipVerifier) checkActiveRoot(nowMS uint64) error {
+	if v.checkRoot == nil {
+		return nil
+	}
+	return v.checkRoot(nowMS)
 }
 
 // Verify verifies a presentation's member, ordered federation path,
@@ -215,8 +232,8 @@ func (v *MembershipVerifier) verifyPublications(ctx context.Context, wire []byte
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
-	if final >= member.ValidUntilMS {
-		return VerifiedMembership{}, ErrTime
+	if err := member.CheckTime(final); err != nil {
+		return VerifiedMembership{}, err
 	}
 	if hop, missing := cache.firstMissing(issuers, presentation.Chain, final); missing {
 		return VerifiedMembership{}, fmt.Errorf("link %d: %w", hop, ErrChainPublication)
@@ -228,6 +245,9 @@ func (v *MembershipVerifier) verifyPresentation(presentation Presentation, delta
 	nowMS uint64) (VerifiedMembership, error) {
 	if v == nil || len(v.roots) == 0 || sources.receipt == nil || sources.status == nil {
 		return VerifiedMembership{}, ErrMembershipPolicy
+	}
+	if err := v.checkActiveRoot(nowMS); err != nil {
+		return VerifiedMembership{}, err
 	}
 	if len(deltas) > maxPresentedDeltas {
 		return VerifiedMembership{}, errCarrierBounds
@@ -274,6 +294,9 @@ func (v *MembershipVerifier) verifyPresentation(presentation Presentation, delta
 	}
 	scopes, err = decision.applyGroups(authority.sites, claim.Issuer, scopes, presentation.Groups)
 	if err != nil {
+		return VerifiedMembership{}, err
+	}
+	if err := v.checkActiveRoot(nowMS); err != nil {
 		return VerifiedMembership{}, err
 	}
 	slices.Sort(scopes)

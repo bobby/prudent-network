@@ -52,6 +52,10 @@ fn fixture(kind: SiteRootTransitionKind) -> Fixture {
 }
 
 fn fixture_observed_at(kind: SiteRootTransitionKind, observed_at: u64) -> Fixture {
+    fixture_with_log(kind, observed_at, LogId([19; 32]))
+}
+
+fn fixture_with_log(kind: SiteRootTransitionKind, observed_at: u64, log: LogId) -> Fixture {
     let (prior, prior_secret) = derive_keyset_from_seed([1; 32]);
     let (new, new_secret) = derive_keyset_from_seed([2; 32]);
     let (first, first_secret) = derive_keyset_from_seed([3; 32]);
@@ -67,7 +71,7 @@ fn fixture_observed_at(kind: SiteRootTransitionKind, observed_at: u64) -> Fixtur
             vec![KeySetBytes::from(&first), KeySetBytes::from(&second)],
         )
         .unwrap(),
-        log: LogId([19; 32]),
+        log,
     };
     let claim = SiteRootTransition {
         issuer: state.issuer.clone(),
@@ -494,11 +498,15 @@ mod admission_cutover {
     use super::*;
     use std::{
         collections::HashMap,
+        fs,
         io::Write,
+        path::Path,
         sync::{Arc, Mutex},
     };
 
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use flate2::{write::GzEncoder, Compression};
+    use prudent_admission::transparency::{CheckpointHistory, PinnedContentLog};
     use prudent_admission::verifier::{
         root_lineage::{SiteRootLineage, SiteRootLineageCommit, SiteRootLineageFloor},
         ChainLink, InMemoryRawStatusProvider, MembershipEvidence, SignedStatusProvider,
@@ -513,6 +521,7 @@ mod admission_cutover {
         transparency::LoggedEnvelope44,
     };
 
+    const ORIGIN: &str = "site.example/admission-cutover";
     const LOCAL_STATUS: &str = "https://site.example/status/0";
     const PARTNER_STATUS: &str = "https://partner.example/status/0";
 
@@ -532,7 +541,18 @@ mod admission_cutover {
         content::logged(envelope, purpose, &KeySetBytes::from(keys), log)
     }
 
+    fn corpus_file(name: &str, bytes: &[u8]) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/vectors/site-root-transition/active-root")
+            .join(name);
+        if std::env::var_os("PRUDENT_REGENERATE_ROOT_CUTOVER").is_some() {
+            fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+    }
+
     fn status(
+        phase: &str,
         local: (&DidUri, &KeySetTyped, &SecretKeyBundle),
         partner: (&DidUri, &KeySetTyped, &SecretKeyBundle),
     ) -> Arc<SignedStatusProvider<InMemoryRawStatusProvider>> {
@@ -557,6 +577,12 @@ mod admission_cutover {
                 &keys.ed25519,
             )
             .unwrap();
+            let name = if url == LOCAL_STATUS {
+                format!("status-{phase}.cose")
+            } else {
+                "status-partner.cose".to_owned()
+            };
+            corpus_file(&name, &envelope.encode().unwrap());
             raw.insert(url, envelope);
         }
         Arc::new(SignedStatusProvider::new(
@@ -570,7 +596,14 @@ mod admission_cutover {
 
     #[tokio::test]
     async fn committed_root_replaces_live_membership_and_federation_authority() {
-        let mut fixture = fixture(SiteRootTransitionKind::Scheduled);
+        let name = signed_note::KeyName::new(ORIGIN.into()).unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let vkey =
+            signed_note::new_encoded_ed25519_verifier_key(&name, &signing_key.verifying_key());
+        let pin = PinnedContentLog::new(ORIGIN.into(), vkey).unwrap();
+        let signer = signed_note::Ed25519NoteSigner::new(name, signing_key);
+        let mut fixture =
+            fixture_with_log(SiteRootTransitionKind::Scheduled, CUTOVER / 1000, pin.id());
         let (old, old_secret) = derive_keyset_from_seed([1; 32]);
         let (new, new_secret) = derive_keyset_from_seed([2; 32]);
         let (partner, partner_secret) = derive_keyset_from_seed([11; 32]);
@@ -629,32 +662,44 @@ mod admission_cutover {
             &mut new_link,
             &mut fixture.proofs.successor,
         ]);
-        let cache = Arc::new(MemorySTHCache::new());
-        cache
-            .advance(
-                &fixture.state.log,
-                SignedCheckpoint {
-                    origin: "synthetic-cutover".into(),
-                    tree_size: checkpoint.tree_size,
-                    root_hash: checkpoint.root_hash,
-                    note_bytes: vec![],
-                    observed_at: CUTOVER / 1000,
-                },
-            )
-            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let note = format!(
+            "{ORIGIN}\n{}\n{}\n",
+            checkpoint.tree_size,
+            STANDARD.encode(checkpoint.root_hash)
+        );
+        let mut signed = signed_note::Note::new(note.as_bytes(), &[]).unwrap();
+        signed.add_sigs(&[&signer]).unwrap();
+        let signed = signed.to_bytes();
+        corpus_file("checkpoint.note", &signed);
+        corpus_file("transition.cbor", &fixture.proofs.encode().unwrap());
+        for (name, item) in [
+            ("member-before.cbor", &old_member),
+            ("member-after.cbor", &new_member),
+            ("member-partner.cbor", &partner_member),
+            ("link-before.cbor", &old_link),
+            ("link-after.cbor", &new_link),
+        ] {
+            corpus_file(name, &item.encode().unwrap());
+        }
+        let checkpoint_path = folder.path().join("checkpoint.sqlite");
+        CheckpointHistory::initialize(&checkpoint_path, &pin, &signed, CUTOVER / 1000).unwrap();
+        let cache = Arc::new(CheckpointHistory::open_existing(&checkpoint_path, pin).unwrap());
         let before = SiteRootLineageFloor {
             epoch: fixture.state.epoch,
             event_id: fixture.state.event_id,
             time_floor_ms: 0,
             conflicting_event: None,
         };
-        let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("root.sqlite");
+        let backup = folder.path().join("root-before.sqlite");
         SiteRootLineage::initialize(&path, &fixture.state).unwrap();
+        fs::copy(&path, &backup).unwrap();
         let lineage = Arc::new(Mutex::new(
             SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap(),
         ));
         let original_status = status(
+            "before",
             (issuer, &old, &old_secret),
             (&partner_did, &partner, &partner_secret),
         );
@@ -690,6 +735,16 @@ mod admission_cutover {
             )
             .unwrap();
         assert!(verifier.verify(delegated(old_link.clone())).is_ok());
+        assert!(verifier.verify(direct(new_member.clone())).is_err());
+        assert!(verifier.verify(delegated(new_link.clone())).is_err());
+
+        let mut withheld =
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap();
+        assert!(withheld
+            .verify_and_commit_bundle(&[], cache.as_ref(), fixture.clock.decision())
+            .is_err());
+        assert!(verifier.verify(direct(old_member.clone())).is_ok());
+        drop(withheld);
 
         let mut store =
             SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap();
@@ -728,18 +783,35 @@ mod admission_cutover {
             Err(VerifierError::RootStatusPin)
         ));
 
+        assert!(SiteRootLineage::open_existing(&backup, fixture.state.clone(), &after).is_err());
+        let reopened = Arc::new(Mutex::new(
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &after).unwrap(),
+        ));
         let replacement = Verifier::from_site_root_lineage(
-            lineage,
+            reopened,
             after,
             status(
+                "after",
                 (issuer, &new, &new_secret),
                 (&partner_did, &partner, &partner_secret),
             ),
             cache,
         )
         .unwrap();
-        assert!(replacement.verify(direct(new_member)).is_ok());
-        assert!(replacement.verify(delegated(new_link)).is_ok());
+        assert_eq!(
+            replacement
+                .verify(direct(new_member))
+                .unwrap()
+                .valid_until(),
+            DEADLINE
+        );
+        assert_eq!(
+            replacement
+                .verify(delegated(new_link))
+                .unwrap()
+                .valid_until(),
+            DEADLINE
+        );
         assert!(replacement.verify(direct(old_member)).is_err());
         assert!(replacement.verify(delegated(old_link)).is_err());
     }

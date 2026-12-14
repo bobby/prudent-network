@@ -108,6 +108,13 @@ jobs:
           cargo test --locked -p prudent-admission --features durable-status --lib transparency::checkpoint_tiles::
           go -C crates/reference-impl-go test -mod=readonly ./transparency \
             -run '^TestHTTPSCheckpointRecoveryCorpus$' -count=1 -args -regenerate-https-checkpoint
+      - name: Compare caller authorization across a retained Site root cutover
+        env:
+          PRUDENT_REGENERATE_ROOT_CUTOVER: "1"
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --test site_root_transition
+          go -C crates/reference-impl-go test -mod=readonly ./credentials \
+            -run '^TestSiteRootCutoverMembershipCorpus$' -count=1
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test --locked -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
