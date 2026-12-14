@@ -49,9 +49,11 @@ provisioned build for installation.
    compares and records the full device thumbprint.
 3. Save the witnessed offer JSON in a private local location. Choose **Redeem
    witnessed offer**, select it, and enter the PIN if supplied. Choose **Verify
-   credential**. An unavailable authority source can be retried while the
-   pending credential remains in the app. If the process exits at this stage,
-   ask the witness for a fresh offer.
+   credential**. If authority is unavailable or the app restarts, open the
+   same identity and retry verification. The app protects one pending response
+   with iOS Complete Protection and excludes it from backups. It checks the
+   device, Site, and log binding before refreshing authority. A verified save
+   clears the pending copy. Discard it explicitly to request a new offer.
 4. Save the verified member credential. Then choose **Authorize Mobile Nebula
    public key** and select the exact public PEM from the original setup. Send
    the two exports to the operator through the approved private channel.

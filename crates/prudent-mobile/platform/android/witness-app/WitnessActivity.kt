@@ -16,7 +16,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.io.IOException
 import org.prudent.mobile.EnrollmentIdentityStore
-import uniffi.prudent_mobile.PendingMobileEnrollment
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
@@ -32,7 +31,6 @@ class WitnessActivity : Activity() {
     private lateinit var verifyOffer: Button
     private lateinit var discardOffer: Button
     private lateinit var exportCredential: Button
-    private var pendingOffer: PendingMobileEnrollment? = null
     private var thumbprint: String? = null
     private var pendingAuthorization: ByteArray? = null
 
@@ -85,9 +83,9 @@ class WitnessActivity : Activity() {
                 .setMessage("Ask the witness for a new offer before trying again.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Discard") { _, _ ->
-                    closePending()
-                    updateButtons()
-                    status.text = "Pending credential discarded."
+                    runOperation("The pending credential could not be discarded.", profile::discardPending) {
+                        status.text = "Pending credential discarded."
+                    }
                 }
                 .show()
         }
@@ -114,7 +112,11 @@ class WitnessActivity : Activity() {
         }) { value ->
             thumbprint = value
             identity.text = "Device identity to compare in person\n$value"
-            status.text = "Compare the full identity with your witness before redeeming an offer."
+            status.text = if (profile.hasPending()) {
+                "A credential is ready for verification against the current Site status and log."
+            } else {
+                "Compare the full identity with your witness before redeeming an offer."
+            }
         }
     }
 
@@ -186,42 +188,34 @@ class WitnessActivity : Activity() {
 
     private fun redeem(uri: Uri, pin: String?) {
         val expected = thumbprint ?: return
-        if (pendingOffer != null) return
+        if (profile.hasPending()) return
         runOperation("The offer could not be redeemed. Check with your witness before using a new offer.", {
             val offer = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_OFFER_BYTES) }
                 ?: throw IOException("Could not open the selected offer")
             try {
                 store.open().use { signer ->
                     check(signer.thumbprint().hex() == expected)
-                    profile.open().use { wallet -> wallet.redeemOffer(signer, offer, pin) }
+                    profile.redeem(signer, offer, pin)
                 }
             } finally {
                 offer.fill(0)
             }
-        }) { pending ->
-            pendingOffer = pending
+        }) {
             status.text = "The offer was redeemed. Verify the credential against the current Site status and log."
         }
     }
 
     private fun verifyPending() {
-        val pending = pendingOffer ?: return
+        val expected = thumbprint ?: return
+        if (!profile.hasPending()) return
         runOperation("Verification did not finish. Check your approved Site connection, then retry verification or ask your witness for help.", {
-            profile.open().use { wallet -> profile.saveCredential(wallet.verifyPending(pending)) }
+            store.open().use { signer ->
+                check(signer.thumbprint().hex() == expected)
+                profile.verifyPending(signer)
+            }
         }) {
-            closePending()
             status.text = "Credential verified. Save it and authorize the public key from the original Mobile Nebula setup."
         }
-    }
-
-    private fun closePending() {
-        pendingOffer?.close()
-        pendingOffer = null
-    }
-
-    override fun onDestroy() {
-        closePending()
-        super.onDestroy()
     }
 
     private fun saveOutput(uri: Uri, bytes: ByteArray) {
@@ -252,7 +246,6 @@ class WitnessActivity : Activity() {
             val outcome = runCatching(operation)
             runOnUiThread {
                 if (isDestroyed || isFinishing) {
-                    (outcome.getOrNull() as? PendingMobileEnrollment)?.close()
                     return@runOnUiThread
                 }
                 outcome.fold(success) { status.text = failure }
@@ -263,8 +256,8 @@ class WitnessActivity : Activity() {
 
     private fun updateButtons(busy: Boolean = false) {
         val ready = !busy && thumbprint != null
-        val pending = pendingOffer != null
-        openIdentity.isEnabled = !busy && !pending
+        val pending = profile.hasPending()
+        openIdentity.isEnabled = !busy
         createIdentity.isEnabled = !busy && !pending
         importOffer.isEnabled = ready && !pending
         verifyOffer.isEnabled = ready && pending

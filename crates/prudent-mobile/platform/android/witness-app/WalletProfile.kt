@@ -8,10 +8,13 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONObject
 import uniffi.prudent_mobile.EnrollmentPublicKeys
+import uniffi.prudent_mobile.EnrollmentSigner
 import uniffi.prudent_mobile.EnrollmentSite
 import uniffi.prudent_mobile.EnrollmentWallet
 
@@ -21,6 +24,7 @@ internal class WalletProfile(context: Context) {
     private val directory = context.noBackupFilesDir.toPath()
     private val state = directory.resolve("wallet")
     private val credential = state.resolve("member-credential.cbor")
+    private val pending = state.resolve("pending-enrollment.cbor")
 
     fun prepareFirstEnrollment() {
         if (Files.exists(state)) {
@@ -60,18 +64,45 @@ internal class WalletProfile(context: Context) {
 
     fun open(): EnrollmentWallet = EnrollmentWallet.open(site(), state.toString())
 
-    fun saveCredential(verified: ByteArray) {
-        require(verified.size in 1..MAX_CREDENTIAL_BYTES)
+    fun hasPending(): Boolean = !Files.notExists(pending, LinkOption.NOFOLLOW_LINKS)
+
+    fun redeem(signer: EnrollmentSigner, offer: ByteArray, pin: String?) = synchronized(enrollmentLock) {
+        check(!hasPending())
+        open().use { wallet ->
+            wallet.redeemOffer(signer, offer, pin).use { response ->
+                writeCredential(pending, response.retryBytes())
+            }
+        }
+    }
+
+    fun verifyPending(signer: EnrollmentSigner) = synchronized(enrollmentLock) {
+        open().use { wallet ->
+            val bytes = Files.newInputStream(pending).use { it.readBounded(MAX_CREDENTIAL_BYTES) }
+            wallet.restorePending(signer, bytes).use { response ->
+                writeCredential(credential, wallet.verifyPending(response))
+            }
+        }
+        removePending()
+    }
+
+    fun discardPending() = synchronized(enrollmentLock) { removePending() }
+
+    private fun removePending() {
+        if (Files.deleteIfExists(pending)) syncDirectory(state.toFile())
+    }
+
+    private fun writeCredential(destination: Path, bytes: ByteArray) {
+        require(bytes.size in 1..MAX_CREDENTIAL_BYTES)
         val staged = Files.createTempFile(
-            state, "member-credential-", ".tmp",
+            state, "enrollment-", ".tmp",
             PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")),
         )
         try {
             FileOutputStream(staged.toFile()).use { output ->
-                output.write(verified)
+                output.write(bytes)
                 output.fd.sync()
             }
-            Files.move(staged, credential, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
+            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
             syncDirectory(state.toFile())
         } finally {
             Files.deleteIfExists(staged)
@@ -121,6 +152,7 @@ internal class WalletProfile(context: Context) {
     }
 
     private companion object {
+        val enrollmentLock = Any()
         const val MAX_ROOT_BYTES = 16 * 1024
         const val MAX_HISTORY_BYTES = 64 * 1024 * 1024
         const val MAX_CREDENTIAL_BYTES = 16 * 1024

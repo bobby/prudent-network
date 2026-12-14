@@ -66,7 +66,7 @@ fn signed_note(signer: &signed_note::Ed25519NoteSigner, size: u64, root: [u8; 32
 }
 
 #[test]
-fn mobile_wallet_retries_status_verification_without_redeeming_again() {
+fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_again() {
     let server = tokio::runtime::Runtime::new().expect("fixture runtime");
     let tcp = server
         .block_on(TcpListener::bind("127.0.0.1:0"))
@@ -222,34 +222,71 @@ fn mobile_wallet_retries_status_verification_without_redeeming_again() {
     )
     .expect("initialize wallet log floor");
 
-    let wallet = EnrollmentWallet::open_with_clock(
-        EnrollmentSite {
-            issuer_did: did.as_str().to_owned(),
-            issuer_url: issuer_url.into(),
-            issuer_tls_root_der: root_der.clone(),
-            root_keys: issuer_root_keys,
-            required_capability: "mesh.peer".into(),
-            status_catalogue: catalogue.encode(),
-            status_tls_root_der: root_der.clone(),
-            status_history_id: status_id.to_vec(),
-            log_origin: ORIGIN.into(),
-            log_verifier_key: verifier_key,
-            log_tiles_url: format!("https://{address}/log/"),
-            log_tls_root_der: root_der,
-        },
-        directory.path(),
-        Arc::new(FixedClock::new(NOW)),
-    )
-    .expect("open protected mobile wallet");
+    let open_wallet = || {
+        EnrollmentWallet::open_with_clock(
+            EnrollmentSite {
+                issuer_did: did.as_str().to_owned(),
+                issuer_url: issuer_url.to_string(),
+                issuer_tls_root_der: root_der.clone(),
+                root_keys: EnrollmentPublicKeys {
+                    ed25519: issuer_root_keys.ed25519.clone(),
+                    mldsa: issuer_root_keys.mldsa.clone(),
+                    x25519: issuer_root_keys.x25519.clone(),
+                    mlkem: issuer_root_keys.mlkem.clone(),
+                },
+                required_capability: "mesh.peer".into(),
+                status_catalogue: catalogue.encode(),
+                status_tls_root_der: root_der.clone(),
+                status_history_id: status_id.to_vec(),
+                log_origin: ORIGIN.into(),
+                log_verifier_key: verifier_key.clone(),
+                log_tiles_url: format!("https://{address}/log/"),
+                log_tls_root_der: root_der.clone(),
+            },
+            directory.path(),
+            Arc::new(FixedClock::new(NOW)),
+        )
+        .expect("open protected mobile wallet")
+    };
+    let wallet = open_wallet();
     let thumbprint = wallet_signer.thumbprint();
     let pending = wallet
         .redeem_offer(
-            wallet_signer,
+            wallet_signer.clone(),
             serde_json::to_vec(&offer).expect("offer JSON"),
             None,
         )
         .expect("redeem over pinned HTTPS");
     assert_eq!(log.len().expect("issued count"), 1);
+    assert!(matches!(
+        wallet.verify_pending(pending.clone()),
+        Err(EnrollmentWalletError::AuthorityRefresh)
+    ));
+
+    let stored = directory.path().join("pending-enrollment.cbor");
+    std::fs::write(
+        &stored,
+        pending.retry_bytes().expect("save pending response"),
+    )
+    .unwrap();
+    drop(pending);
+    drop(wallet);
+    let wallet = open_wallet();
+    let saved = std::fs::read(stored).unwrap();
+    let other_signer = Arc::new(EnrollmentSigner::new(vec![0xa7; 32]).unwrap());
+    assert!(matches!(
+        wallet.restore_pending(other_signer, saved.clone()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    let mut altered = LoggedEnvelope44::decode(&saved).unwrap();
+    altered.receipt.inclusion.log_id[0] ^= 1;
+    assert!(matches!(
+        wallet.restore_pending(wallet_signer.clone(), altered.encode().unwrap()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    let pending = wallet
+        .restore_pending(wallet_signer, saved)
+        .expect("resume the original response");
     assert!(matches!(
         wallet.verify_pending(pending.clone()),
         Err(EnrollmentWalletError::AuthorityRefresh)

@@ -92,7 +92,7 @@ private final class EnrollmentModel: ObservableObject {
     @Published private(set) var status = "Open your existing identity or create one with your witness present."
     @Published private(set) var busy = false
     @Published private(set) var hasCredential = false
-    @Published private var pending: PendingMobileEnrollment?
+    @Published private(set) var hasPending = false
     @Published var importing = false
     @Published var enteringPin = false
     @Published var pin = ""
@@ -103,9 +103,8 @@ private final class EnrollmentModel: ObservableObject {
     private let profile: WalletProfile?
     private var selected: Input?
     private var offerURL: URL?
-    var hasPending: Bool { pending != nil }
     var ready: Bool { !busy && identity != nil }
-    var canOpen: Bool { !busy && !hasPending && profile != nil }
+    var canOpen: Bool { !busy && profile != nil }
     var canRedeem: Bool { ready && !hasPending }
 
     init() {
@@ -128,11 +127,14 @@ private final class EnrollmentModel: ObservableObject {
             let store = EnrollmentIdentityStore()
             let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
             _ = try profile.open()
-            return (signer.thumbprint().hexString, profile.hasCredential)
+            return (signer.thumbprint().hexString, profile.hasCredential, profile.hasPending)
         }) { value in
             self.identity = value.0
             self.hasCredential = value.1
-            self.status = "Compare the full identity with your witness before redeeming an offer."
+            self.hasPending = value.2
+            self.status = value.2
+                ? "A credential is ready for verification against the current Site status and log."
+                : "Compare the full identity with your witness before redeeming an offer."
         }
     }
 
@@ -172,29 +174,34 @@ private final class EnrollmentModel: ObservableObject {
             defer { offer.resetBytes(in: offer.startIndex..<offer.endIndex) }
             let signer = try EnrollmentIdentityStore().open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
-            return try profile.open().redeemOffer(signer: signer, offerJson: offer, pin: suppliedPin)
-        }) { issued in
-            self.pending = issued
+            try profile.redeem(signer: signer, offer: offer, pin: suppliedPin)
+        }) { _ in
+            self.hasPending = true
             self.status = "The offer was redeemed. Verify the credential against current Site status and log."
         }
     }
 
     func verify() {
-        guard let profile, let pending, ready else { return }
+        guard let profile, let identity, ready, hasPending else { return }
         run(failure: "Verification did not finish. Check your Site connection and retry or ask your witness for help.", work: {
-            let verified = try profile.open().verifyPending(pending: pending)
-            try profile.saveVerified(verified)
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            try profile.verifyPending(signer: signer)
         }) { _ in
-            self.pending = nil
+            self.hasPending = false
             self.hasCredential = true
             self.status = "Credential verified. Save it and authorize the original Mobile Nebula public key."
         }
     }
 
     func discard() {
-        guard ready else { return }
-        pending = nil
-        status = "Pending credential discarded."
+        guard let profile, ready else { return }
+        run(failure: "The pending credential could not be discarded.", work: {
+            try profile.discardPending()
+        }) { _ in
+            self.hasPending = false
+            self.status = "Pending credential discarded."
+        }
     }
 
     func exportCredential() {

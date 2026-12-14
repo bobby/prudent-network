@@ -73,6 +73,16 @@ pub enum EnrollmentWalletError {
 #[derive(uniffi::Object)]
 pub struct PendingMobileEnrollment(PendingEnrollment);
 
+#[uniffi::export]
+impl PendingMobileEnrollment {
+    /// Encode the response for app-private retry storage.
+    pub fn retry_bytes(&self) -> Result<Vec<u8>, EnrollmentWalletError> {
+        self.0
+            .retry_bytes()
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)
+    }
+}
+
 /// Wallet for one operator-approved Site. Run its I/O methods on an app worker.
 #[derive(uniffi::Object)]
 pub struct EnrollmentWallet {
@@ -135,7 +145,21 @@ impl EnrollmentWallet {
             WalletHttpsError::Transport => EnrollmentWalletError::IssuerConnection,
             _ => EnrollmentWalletError::IssuerResponse,
         })?;
-        Ok(Arc::new(PendingMobileEnrollment(pending)))
+        self.bind_pending(pending)
+    }
+
+    /// Restore the original response using the selected Site and retained
+    /// device signer. Perform all local binding checks before any refresh.
+    pub fn restore_pending(
+        &self,
+        signer: Arc<EnrollmentSigner>,
+        bytes: Vec<u8>,
+    ) -> Result<Arc<PendingMobileEnrollment>, EnrollmentWalletError> {
+        let enrollment = DeviceEnrollment::new(&self.issuer, &signer.keys);
+        let pending = enrollment
+            .restore_pending(&bytes)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        self.bind_pending(pending)
     }
 
     /// Refresh the two independently pinned sources and verify this response.
@@ -182,6 +206,16 @@ impl EnrollmentWallet {
 }
 
 impl EnrollmentWallet {
+    fn bind_pending(
+        &self,
+        pending: PendingEnrollment,
+    ) -> Result<Arc<PendingMobileEnrollment>, EnrollmentWalletError> {
+        pending
+            .check_retry_binding(&self.trusted_root, self.log_id)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        Ok(Arc::new(PendingMobileEnrollment(pending)))
+    }
+
     fn open_with_clock(
         site: EnrollmentSite,
         state_directory: &Path,

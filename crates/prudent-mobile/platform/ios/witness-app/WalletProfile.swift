@@ -22,6 +22,8 @@ struct WalletProfile: Sendable {
     private let container: URL
     private var state: URL { container.appendingPathComponent("wallet", isDirectory: true) }
     private var credential: URL { state.appendingPathComponent("member-credential.cbor") }
+    private var pending: URL { state.appendingPathComponent("pending-enrollment.cbor") }
+    private static let enrollmentLock = NSLock()
     private static let credentialLimit = 16 * 1024
     private static let historyLimit = 64 * 1024 * 1024
 
@@ -77,10 +79,37 @@ struct WalletProfile: Sendable {
 
     var hasCredential: Bool { FileManager.default.fileExists(atPath: credential.path) }
 
-    func saveVerified(_ data: Data) throws {
+    var hasPending: Bool { FileManager.default.fileExists(atPath: pending.path) }
+
+    func redeem(signer: EnrollmentSigner, offer: Data, pin: String?) throws {
+        try Self.enrollmentLock.withLock {
+            guard !hasPending else { throw Failure.history }
+            let response = try open().redeemOffer(signer: signer, offerJson: offer, pin: pin)
+            try writeCredential(response.retryBytes(), to: pending)
+        }
+    }
+
+    func verifyPending(signer: EnrollmentSigner) throws {
+        try Self.enrollmentLock.withLock {
+            let wallet = try open()
+            let bytes = try Self.read(pending, limit: Self.credentialLimit)
+            let response = try wallet.restorePending(signer: signer, bytes: bytes)
+            let verified = try wallet.verifyPending(pending: response)
+            try writeCredential(verified, to: credential)
+            try FileManager.default.removeItem(at: pending)
+        }
+    }
+
+    func discardPending() throws {
+        try Self.enrollmentLock.withLock {
+            if hasPending { try FileManager.default.removeItem(at: pending) }
+        }
+    }
+
+    private func writeCredential(_ data: Data, to destination: URL) throws {
         guard !data.isEmpty, data.count <= Self.credentialLimit else { throw Failure.fileSize }
-        try data.write(to: credential, options: [.atomic, .completeFileProtection])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credential.path)
+        try data.write(to: destination, options: [.atomic, .completeFileProtection])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
     }
 
     func readVerified() throws -> Data { try Self.read(credential, limit: Self.credentialLimit) }
