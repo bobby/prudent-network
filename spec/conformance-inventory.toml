@@ -39,15 +39,17 @@ corpora = [
   "credentials",
 ]
 evidence = [
+  "spec/vectors/credentials/README.md",
   "crates/prudent-conformance/tests/credential_vectors.rs",
   "crates/prudent-admission/tests/federation_revocation_e2e.rs",
+  "crates/prudent-admission/tests/federation_publication_vectors.rs",
   "crates/reference-impl-go/credentials/member_test.go",
   "crates/reference-impl-go/credentials/federation_test.go",
+  "crates/reference-impl-go/credentials/tokens_test.go",
+  "crates/reference-impl-go/credentials/federation_publication_vectors_test.go",
   "crates/reference-impl-go/credentials/membership_unix_test.go",
 ]
-open = [
-  "Account for every credential vector and demonstrate the full cross-Site lifecycle and status-dependent decisions in both implementations.",
-]
+open = []
 
 [[contract]]
 name = "Transparency receipts, checkpoints and local checkpoint history"
