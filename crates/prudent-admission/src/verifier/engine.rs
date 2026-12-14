@@ -442,7 +442,8 @@ impl Verifier {
     /// Verify enrollment against one authenticated head, including receipts
     /// whose checkpoints have aged out of the local history. A required live
     /// status sweep must cover the authenticated path before fetching tiles
-    /// or checking current federation publications.
+    /// or checking current federation publications. Source refresh cannot
+    /// extend the deadline established by already authenticated evidence.
     #[cfg(all(feature = "durable-status", not(madsim)))]
     pub async fn verify_enrollment_with_sources(
         &self,
@@ -452,22 +453,29 @@ impl Verifier {
         publications: &impl BundleFetcher,
     ) -> Result<VerifiedClaim, VerifierError> {
         let refreshed;
-        let verifier = if let Some(source) = checkpoints {
-            refreshed = self
+        let (verifier, initial_deadline) = if let Some(source) = checkpoints {
+            let (with_receipts, deadline) = self
                 .prepare_refreshed_receipts(&input, observations, source)
                 .await?;
-            &refreshed
+            refreshed = with_receipts;
+            (&refreshed, deadline)
         } else {
-            self
+            (self, u64::MAX)
         };
         if input.evidence.chain.is_empty() {
-            let claim = verifier.verify_async(input).await?;
+            let claim = verifier
+                .verify_async(input)
+                .await?
+                .restrict_valid_until(initial_deadline)?;
             require_live_status(observations, claim.status_references())?;
             return Ok(claim);
         }
 
         input.evidence.validate_limits()?;
-        let initial = verifier.verify_async(input.clone()).await?;
+        let initial = verifier
+            .verify_async(input.clone())
+            .await?
+            .restrict_valid_until(initial_deadline)?;
         require_live_status(observations, initial.status_references())?;
         let claim = verifier
             .finish_publications(input, initial.valid_until(), publications, None)
@@ -482,13 +490,13 @@ impl Verifier {
         input: &VerifierInput,
         observations: Option<&ObservedStatusBuckets>,
         source: &crate::transparency::CheckpointTileSource,
-    ) -> Result<Self, VerifierError> {
+    ) -> Result<(Self, u64), VerifierError> {
         input.evidence.validate_limits()?;
         let verifier = self.clone();
         let evidence = input.evidence.clone();
         let required = input.required_capability.clone();
         let time = input.time.clone();
-        let (status, refs) = tokio::task::spawn_blocking(move || {
+        let (status, refs, deadline) = tokio::task::spawn_blocking(move || {
             let mut refs = Vec::new();
             let member = verifier.authenticate_member_with_receipts(
                 &evidence,
@@ -498,7 +506,7 @@ impl Verifier {
             if !member.effective_capabilities.contains(&required) {
                 return Err(VerifierError::CapabilityNotGranted(required));
             }
-            Ok::<_, VerifierError>((member.known_status, refs))
+            Ok::<_, VerifierError>((member.known_status, refs, member.authority_valid_until))
         })
         .await
         .map_err(|error| {
@@ -509,14 +517,16 @@ impl Verifier {
             }
         })??;
         require_live_status(observations, &status)?;
+        input.time.check_interval_until(deadline)?;
         let cache = source
             .refresh_for_receipts(self.rekor_log_id, &refs, input.time.clone())
             .await
             .map_err(VerifierError::ReceiptCheckpointRefresh)?;
+        input.time.check_interval_until(deadline)?;
         let mut verifier = self.clone();
         verifier.sth_cache = cache;
         verifier.policy_context = Arc::new(());
-        Ok(verifier)
+        Ok((verifier, deadline))
     }
 
     /// Construct a verifier.

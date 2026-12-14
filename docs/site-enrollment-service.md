@@ -268,7 +268,9 @@ retained history, projection checks its consistency proof using public hash
 tiles from the configured mirror. The mirror receives the checkpoint and
 tile requests and sees their timing. It receives no credential, leaf index,
 or subject identifier. The recovered proofs stay in the current verification,
-and every receipt must succeed before projection produces an output.
+and every receipt must succeed before projection produces an output. A status
+renewal received during checkpoint retrieval cannot extend the deadline
+already established for that projection.
 
 For federated enrollment, pass `--federation-publication-site did:web:<host>`
 for each approved trust-link issuer. Projection confirms each presented

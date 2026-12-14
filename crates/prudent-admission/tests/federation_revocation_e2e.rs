@@ -491,9 +491,22 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
     };
     let head_reads = Arc::new(AtomicUsize::new(0));
     let tile_reads = Arc::new(AtomicUsize::new(0));
+    let original_deadline = NOW + 100;
+    let mut initial = bucket(&world.sites[1], 32, None);
+    initial.valid_until = original_deadline;
+    world.replace_bucket(LINK_URLS[1], initial, 1);
+    let mut renewed = bucket(&world.sites[1], 32, None);
+    renewed.bucket_url = LINK_URLS[1].to_owned();
+    renewed.generation = 2;
+    let renewed = Ed25519Envelope::sign(
+        renewed.encode_payload(),
+        CosePurpose::StatusBucket,
+        &world.sites[1].secret.ed25519,
+    )
+    .unwrap();
     let mut revoked = bucket(&world.sites[1], 32, Some(LINK_BITS[1]));
     revoked.bucket_url = LINK_URLS[1].to_owned();
-    revoked.generation = 1;
+    revoked.generation = 3;
     let revoked = Ed25519Envelope::sign(
         revoked.encode_payload(),
         CosePurpose::StatusBucket,
@@ -507,8 +520,10 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
             axum::routing::get({
                 let reads = head_reads.clone();
                 move || async move {
-                    if reads.fetch_add(1, Ordering::Relaxed) == 2 {
-                        status_source.insert(LINK_URLS[1], revoked);
+                    match reads.fetch_add(1, Ordering::Relaxed) {
+                        0 => status_source.insert(LINK_URLS[1], renewed),
+                        2 => status_source.insert(LINK_URLS[1], revoked),
+                        _ => {}
                     }
                     note
                 }
@@ -551,6 +566,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
         .await
         .unwrap();
     assert_eq!(subject.issuer, world.sites[3].did);
+    assert_eq!(subject.valid_until(), original_deadline);
     assert_eq!(head_reads.load(Ordering::Relaxed), 1);
     assert_eq!(tile_reads.load(Ordering::Relaxed), 1);
     assert_eq!(publications.fetch_count(), 3);
