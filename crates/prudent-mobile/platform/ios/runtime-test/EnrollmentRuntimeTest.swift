@@ -40,14 +40,22 @@ struct EnrollmentRuntimeApp: App {
     }
 
     private func runPhase(_ phase: String, expected: String?) throws -> String? {
-        let store = EnrollmentIdentityStore()
+        let deployment = try EnrollmentDeployment(Data(repeating: 0x31, count: 32))
+        var otherBytes = deployment.bytes
+        otherBytes[31] = 0x32
+        let otherDeployment = try EnrollmentDeployment(otherBytes)
+        let store = EnrollmentIdentityStore(deployment: deployment)
+        let otherStore = EnrollmentIdentityStore(deployment: otherDeployment)
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         )
-        let directory = support.appendingPathComponent("synthetic-wallet", isDirectory: true)
+        let directory = support.appendingPathComponent(deployment.walletDirectoryName, isDirectory: true)
+        let otherDirectory = support.appendingPathComponent(otherDeployment.walletDirectoryName, isDirectory: true)
         let credentials = WalletCredentialFiles(directory: directory)
+        let otherCredentials = WalletCredentialFiles(directory: otherDirectory)
         let pending = Data([0x21, 0x31])
         let verified = Data([0x41, 0x51])
+        let otherVerified = Data([0x61, 0x71])
         switch phase {
         case "create":
             do {
@@ -64,10 +72,28 @@ struct EnrollmentRuntimeApp: App {
                 throw Failure.invalidWalletState
             } catch WalletCredentialFiles.Failure.pendingExists {}
             guard !credentials.hasVerified else { throw Failure.invalidWalletState }
+            do {
+                _ = try otherStore.open()
+                throw Failure.expectedMissing
+            } catch EnrollmentIdentityStore.Failure.identityMissing {}
+            guard try exercise(otherStore.create()) != thumbprint else { throw Failure.changedIdentity }
+            guard !FileManager.default.fileExists(atPath: otherDirectory.path) else {
+                throw Failure.invalidWalletState
+            }
+            try FileManager.default.createDirectory(at: otherDirectory, withIntermediateDirectories: false)
+            try otherCredentials.savePending(otherVerified)
+            try otherCredentials.publishVerified(otherVerified)
+            guard try credentials.readPending() == pending, !credentials.hasVerified else {
+                throw Failure.invalidWalletState
+            }
             return thumbprint
         case "reopen":
             let thumbprint = try exercise(store.open())
-            guard let expected, thumbprint == expected else { throw Failure.changedIdentity }
+            guard let expected, thumbprint == expected,
+                  try exercise(otherStore.open()) != expected else { throw Failure.changedIdentity }
+            guard try otherCredentials.readVerified() == otherVerified, !otherCredentials.hasPending else {
+                throw Failure.invalidWalletState
+            }
             let pendingPath = directory.appendingPathComponent("pending-enrollment.cbor")
             let mode = try FileManager.default.attributesOfItem(atPath: pendingPath.path)[.posixPermissions] as? NSNumber
             guard try credentials.readPending() == pending, mode?.intValue == 0o600 else {
@@ -90,7 +116,7 @@ struct EnrollmentRuntimeApp: App {
             let query = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "org.prudent.mobile.enrollment",
-                kSecAttrAccount as String: "member-seed-v1",
+                kSecAttrAccount as String: "member-seed-v2-\(deployment.hex)",
                 kSecAttrSynchronizable as String: false,
             ] as CFDictionary
             let update = [kSecValueData as String: Data([0x51])] as CFDictionary
@@ -101,6 +127,8 @@ struct EnrollmentRuntimeApp: App {
                 _ = try store.open()
                 throw Failure.expectedDamaged
             } catch EnrollmentIdentityStore.Failure.malformedIdentity {}
+            _ = try exercise(otherStore.open())
+            guard try otherCredentials.readVerified() == otherVerified else { throw Failure.invalidWalletState }
             return nil
         default:
             throw Failure.unknownPhase

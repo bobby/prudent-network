@@ -65,8 +65,10 @@ provisioned build for installation.
    original Mobile Nebula setup and complete the
    [physical acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
 
-A restart preserves the identity, histories, and verified credential. Before
-export or Mobile Nebula authorization, the wallet checks the saved credential
+A restart or update for the same deployment preserves its identity, histories,
+and verified credential. A deployment change requires fresh witnessed
+enrollment. Retire the previous credential through the Site's withdrawal
+process. Before export or Mobile Nebula authorization, the wallet checks the saved credential
 against the same device keys, Site signature and log without contacting the
 Site. If only the saved credential is damaged or mismatched, ask the witness
 for a fresh offer. Missing or damaged identity or history state requires the

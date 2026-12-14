@@ -1,6 +1,23 @@
 import Foundation
 import Security
 
+/// Deployment from the signed app bundle. Storage names use its complete identifier.
+struct EnrollmentDeployment: Sendable {
+    enum Failure: Error { case invalidIdentifier }
+
+    let bytes: Data
+    let hex: String
+    var walletDirectoryName: String { "wallet-\(hex)" }
+
+    init(_ bytes: Data) throws {
+        guard bytes.count == 32, bytes.contains(where: { $0 != 0 }) else {
+            throw Failure.invalidIdentifier
+        }
+        self.bytes = bytes
+        hex = bytes.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 /// Device-local Prudent enrollment seed for the app's private Keychain.
 struct EnrollmentIdentityStore {
     enum Failure: Error {
@@ -13,6 +30,11 @@ struct EnrollmentIdentityStore {
 
     private static let creationLock = NSLock()
     private let seedLength = 32
+    private let account: String
+
+    init(deployment: EnrollmentDeployment) {
+        account = "member-seed-v2-\(deployment.hex)"
+    }
 
     /// Create a fresh identity as an explicit enrollment operation.
     func create(prepareEnrollment: () throws -> Void = {}) throws -> EnrollmentSigner {
@@ -65,7 +87,7 @@ struct EnrollmentIdentityStore {
         [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: "org.prudent.mobile.enrollment",
-            kSecAttrAccount as String: "member-seed-v1",
+            kSecAttrAccount as String: account,
             kSecAttrSynchronizable as String: false,
         ]
     }

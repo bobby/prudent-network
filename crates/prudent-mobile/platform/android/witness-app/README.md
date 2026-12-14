@@ -26,7 +26,10 @@ PRUDENT_ANDROID_KEY_ALIAS="$site_app_signing_alias" \
 The signing tool prompts for the keystore password and verifies the resulting
 `prudent-enrollment.apk`. Distribute the APK through the approved channel.
 Compare the full deployment ID shown by the installed app with the operator
-record. Each installation has one identity and one approved deployment.
+record. The app opens the identity and wallet histories for that deployment
+only. Upgrades for the same deployment reuse that state. A deployment change
+requires fresh witnessed enrollment against the new deployment. Retire the
+previous credential through the Site's withdrawal process.
 
 ## Prepare the signed app profile
 

@@ -19,7 +19,6 @@ import org.prudent.mobile.EnrollmentIdentityStore
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
-    private lateinit var deployment: ByteArray
     private lateinit var store: EnrollmentIdentityStore
     private lateinit var profile: WalletProfile
     private lateinit var status: TextView
@@ -51,15 +50,14 @@ class WitnessActivity : Activity() {
         status = TextView(this).apply { accessibilityLiveRegion = android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE }
         try {
             profile = WalletProfile(this)
-            deployment = profile.approvedDeployment()
-            store = EnrollmentIdentityStore(this)
+            store = EnrollmentIdentityStore(this, profile.deployment)
         } catch (_: Exception) {
             status.text = "The approved deployment configuration could not be loaded. Contact your Site operator."
             content.addView(status)
             return
         }
         content.addView(TextView(this).apply {
-            text = "Approved deployment\n${deployment.hex()}"
+            text = "Approved deployment\n${profile.deployment.hex}"
             setTextIsSelectable(true)
         })
         identity = TextView(this).apply { setTextIsSelectable(true) }
@@ -243,7 +241,7 @@ class WitnessActivity : Activity() {
             store.open().use { signer ->
                 check(signer.thumbprint().hex() == expected)
                 profile.readCredential(signer)
-                signer.authorizeNebulaHost(deployment, pem)
+                signer.authorizeNebulaHost(profile.deployment.bytes(), pem)
             }
         }) { authorization ->
             pendingAuthorization = authorization

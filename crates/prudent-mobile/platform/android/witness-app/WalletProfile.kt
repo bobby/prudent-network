@@ -7,6 +7,7 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONObject
+import org.prudent.mobile.EnrollmentDeployment
 import uniffi.prudent_mobile.EnrollmentPublicKeys
 import uniffi.prudent_mobile.EnrollmentSigner
 import uniffi.prudent_mobile.EnrollmentSite
@@ -16,7 +17,8 @@ import uniffi.prudent_mobile.EnrollmentWallet
 internal class WalletProfile(context: Context) {
     private val assets = context.applicationContext.assets
     private val directory = context.noBackupFilesDir.toPath()
-    private val state = directory.resolve("wallet")
+    val deployment = assets.open("deployment-id").use { EnrollmentDeployment(it.readBounded(32)) }
+    private val state = directory.resolve(deployment.walletDirectoryName)
     private val credentials = WalletCredentialFiles(state)
 
     fun prepareFirstEnrollment() {
@@ -94,10 +96,6 @@ internal class WalletProfile(context: Context) {
         return bytes
     }
 
-    fun approvedDeployment(): ByteArray = assets.open("deployment-id").use {
-        it.readBounded(32).also { bytes -> check(bytes.size == 32) }
-    }
-
     private fun site(): EnrollmentSite {
         val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
         val historyId = metadata.getString("status_history_id")
@@ -105,7 +103,7 @@ internal class WalletProfile(context: Context) {
         return EnrollmentSite(
             issuerDid = metadata.getString("issuer_did"),
             issuerUrl = metadata.getString("issuer_url"),
-            deploymentId = approvedDeployment(),
+            deploymentId = deployment.bytes(),
             issuerTlsRootDer = asset("issuer-tls-root.der", MAX_ROOT_BYTES),
             rootKeys = EnrollmentPublicKeys(
                 ed25519 = exactAsset("site-ed25519.pub", 32),

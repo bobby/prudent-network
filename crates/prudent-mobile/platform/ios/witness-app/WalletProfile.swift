@@ -19,21 +19,22 @@ struct WalletProfile: Sendable {
 
     private let resources: URL
     private let container: URL
-    private var state: URL { container.appendingPathComponent("wallet", isDirectory: true) }
+    let deployment: EnrollmentDeployment
+    private var state: URL { container.appendingPathComponent(deployment.walletDirectoryName, isDirectory: true) }
     private var files: WalletCredentialFiles { WalletCredentialFiles(directory: state) }
     private static let enrollmentLock = NSLock()
     private static let historyLimit = 64 * 1024 * 1024
 
     init() throws {
-        resources = Bundle.main.bundleURL
+        let bundle = Bundle.main.bundleURL
+        resources = bundle
+        deployment = try EnrollmentDeployment(
+            WalletCredentialFiles.read(bundle.appendingPathComponent("deployment-id"), limit: 32, exact: true)
+        )
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         )
         container = support.appendingPathComponent("PrudentEnrollment", isDirectory: true)
-    }
-
-    func approvedDeployment() throws -> Data {
-        try WalletCredentialFiles.read(resources.appendingPathComponent("deployment-id"), limit: 32, exact: true)
     }
 
     func initializeHistories() throws {
@@ -135,7 +136,7 @@ struct WalletProfile: Sendable {
         )
         return try EnrollmentSite(
             issuerDid: metadata.issuerDid, issuerUrl: metadata.issuerUrl,
-            deploymentId: approvedDeployment(),
+            deploymentId: deployment.bytes,
             issuerTlsRootDer: asset("issuer-tls-root.der", limit: WalletCredentialFiles.limit),
             rootKeys: root, requiredCapability: metadata.requiredCapability,
             statusCatalogue: asset("status-catalogue.cbor", limit: 8 * 1024 * 1024),

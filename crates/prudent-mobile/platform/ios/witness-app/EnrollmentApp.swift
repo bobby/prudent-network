@@ -110,9 +110,8 @@ private final class EnrollmentModel: ObservableObject {
     init() {
         do {
             let profile = try WalletProfile()
-            let deployment = try profile.approvedDeployment()
             self.profile = profile
-            self.deployment = deployment
+            self.deployment = profile.deployment.bytes
         } catch {
             profile = nil
             status = "The approved Site profile could not be loaded. Contact your Site operator."
@@ -124,7 +123,7 @@ private final class EnrollmentModel: ObservableObject {
         identity = nil
         hasCredential = false
         run(failure: "The identity or its history could not be opened. Ask your Site operator about recovery.", work: {
-            let store = EnrollmentIdentityStore()
+            let store = EnrollmentIdentityStore(deployment: profile.deployment)
             let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
             let wallet = try profile.open()
             let savedCredentialMatches = profile.credentialMatches(wallet: wallet, signer: signer)
@@ -177,7 +176,7 @@ private final class EnrollmentModel: ObservableObject {
         run(failure: "The offer could not be redeemed. Check with your witness before using a new offer.", work: {
             var offer = try Self.readSelected(url, limit: 8192)
             defer { offer.resetBytes(in: offer.startIndex..<offer.endIndex) }
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             try profile.redeem(signer: signer, offer: offer, pin: suppliedPin)
         }) { _ in
@@ -189,7 +188,7 @@ private final class EnrollmentModel: ObservableObject {
     func verify() {
         guard let profile, let identity, ready, hasPending else { return }
         run(failure: "Verification did not finish. Check your Site connection and retry or ask your witness for help.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             try profile.verifyPending(signer: signer)
         }) { _ in
@@ -212,7 +211,7 @@ private final class EnrollmentModel: ObservableObject {
     func exportCredential() {
         guard let profile, let identity, ready, hasCredential else { return }
         run(failure: "The saved credential could not be verified or exported. Ask your witness for help.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             return try profile.readVerified(signer: signer)
         }) { data in
@@ -224,7 +223,7 @@ private final class EnrollmentModel: ObservableObject {
         guard let profile, let identity, ready, hasCredential else { return }
         let deployment = self.deployment
         run(failure: "Could not authorize the selected file. Export the original Mobile Nebula public key.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             _ = try profile.readVerified(signer: signer)
             return try signer.authorizeNebulaHost(deployment: deployment, publicPem: Self.readSelected(url, limit: 512))

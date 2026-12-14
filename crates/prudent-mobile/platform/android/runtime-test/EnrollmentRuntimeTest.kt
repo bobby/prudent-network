@@ -7,6 +7,7 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import org.prudent.mobile.EnrollmentDeployment
 import org.prudent.mobile.EnrollmentIdentityStore
 import org.prudent.mobile.witness.WalletCredentialFiles
 import uniffi.prudent_mobile.EnrollmentSigner
@@ -23,11 +24,17 @@ class EnrollmentRuntimeTest : Instrumentation() {
     override fun onStart() {
         val report = Bundle()
         try {
-            val store = EnrollmentIdentityStore(targetContext)
-            val walletDirectory = File(targetContext.noBackupFilesDir, "synthetic-wallet").toPath()
+            val deployment = EnrollmentDeployment(ByteArray(32) { 0x31 })
+            val otherDeployment = EnrollmentDeployment(deployment.bytes().also { it[31] = 0x32 })
+            val store = EnrollmentIdentityStore(targetContext, deployment)
+            val otherStore = EnrollmentIdentityStore(targetContext, otherDeployment)
+            val walletDirectory = File(targetContext.noBackupFilesDir, deployment.walletDirectoryName).toPath()
+            val otherDirectory = File(targetContext.noBackupFilesDir, otherDeployment.walletDirectoryName).toPath()
             val credentials = WalletCredentialFiles(walletDirectory)
+            val otherCredentials = WalletCredentialFiles(otherDirectory)
             val pending = byteArrayOf(0x21, 0x31)
             val verified = byteArrayOf(0x41, 0x51)
+            val otherVerified = byteArrayOf(0x61, 0x71)
             when (arguments.getString("phase")) {
                 "create" -> {
                     expectFailure<IOException> { store.open().close() }
@@ -40,6 +47,14 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     credentials.savePending(pending)
                     expectFailure<IllegalStateException> { credentials.savePending(verified) }
                     check(!credentials.hasVerified())
+                    expectFailure<IOException> { otherStore.open().close() }
+                    check(!Files.exists(otherDirectory))
+                    val otherIdentifier = otherStore.create().use(::exerciseSigner)
+                    check(otherIdentifier != identifier)
+                    Files.createDirectory(otherDirectory)
+                    otherCredentials.savePending(otherVerified)
+                    otherCredentials.publishVerified(otherVerified)
+                    check(credentials.readPending().contentEquals(pending) && !credentials.hasVerified())
                     report.putString("thumbprint", identifier)
                 }
                 "reopen" -> {
@@ -48,6 +63,8 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(store.open().use(::exerciseSigner) == expected) {
                         "Restart changed the device identity"
                     }
+                    check(otherStore.open().use(::exerciseSigner) != expected)
+                    check(otherCredentials.readVerified().contentEquals(otherVerified) && !otherCredentials.hasPending())
                     check(credentials.readPending().contentEquals(pending))
                     check(Files.getPosixFilePermissions(walletDirectory.resolve("pending-enrollment.cbor")) ==
                         PosixFilePermissions.fromString("rw-------"))
@@ -62,7 +79,7 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     credentials.discardPending()
                     check(!credentials.hasPending() && credentials.readVerified().contentEquals(verified))
                     store.open().close()
-                    val state = File(targetContext.noBackupFilesDir, "prudent-member-v1")
+                    val state = File(targetContext.noBackupFilesDir, "prudent-member-v2-${deployment.hex}")
                     state.appendBytes(byteArrayOf(0))
                     val damaged = state.readBytes()
                     expectFailure<IOException> { store.open().close() }
@@ -70,6 +87,8 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(state.readBytes().contentEquals(damaged)) {
                         "Damaged state was overwritten"
                     }
+                    otherStore.open().close()
+                    check(otherCredentials.readVerified().contentEquals(otherVerified))
                 }
                 else -> error("Expected create, reopen, or corrupt phase")
             }
