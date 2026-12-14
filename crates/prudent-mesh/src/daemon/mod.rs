@@ -112,6 +112,12 @@ pub enum DaemonError {
     #[error("status history differs from the independently retained fingerprint")]
     StatusHistoryFingerprintMismatch,
     #[cfg(feature = "admission-trust")]
+    #[error("invalid issuer or bucket reference for status inspection")]
+    StatusHistoryInspectionReference,
+    #[cfg(feature = "admission-trust")]
+    #[error("could not encode status inspection output: {0}")]
+    StatusHistoryInspectionOutput(#[source] serde_json::Error),
+    #[cfg(feature = "admission-trust")]
     #[error("checkpoint history differs from the independently retained fingerprint")]
     CheckpointHistoryFingerprintMismatch,
     #[error("history restore requires admission trust and a configured admission snapshot")]

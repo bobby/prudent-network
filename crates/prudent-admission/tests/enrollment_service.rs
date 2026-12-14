@@ -363,6 +363,21 @@ log_verifier_key = "{key}"
     let service = start(root).await;
     let wallet_path = root.join("wallet/wallet.sock");
     let admin_path = root.join("private/admin.sock");
+    let inspect = || {
+        let output = Command::new(BIN)
+            .args(["status-history-inspect", "--config"])
+            .arg(root.join("config.toml"))
+            .output()
+            .expect("inspect retained issuer observation");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(inspect(), Value::Null);
     let in_use = state_fingerprint(root, None);
     assert!(!in_use.status.success() && in_use.stdout.is_empty());
     assert!(String::from_utf8_lossy(&in_use.stderr).contains("slot namespace is already in use"));
@@ -461,6 +476,10 @@ log_verifier_key = "{key}"
     let offer: CredentialOffer =
         serde_json::from_slice(&fs::read(offer_path).unwrap()).expect("offer JSON");
     assert_eq!(offer.credential_issuer, "https://site.example/enroll/");
+    let observation = inspect();
+    assert_eq!(observation["generation"], 1);
+    assert!(observation.get("bits").is_none());
+    assert!(observation.get("bucket_url").is_none());
     let code = offer.grants.pre_authorized_code.pre_authorized_code;
     let token_response = || {
         wallet
@@ -471,6 +490,11 @@ log_verifier_key = "{key}"
             ))
     };
     fs::rename(&status_path, &displaced_status).expect("isolate status before token exchange");
+    assert_eq!(
+        inspect(),
+        observation,
+        "inspection must work with the source unavailable"
+    );
     assert_eq!(
         token_response().send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE

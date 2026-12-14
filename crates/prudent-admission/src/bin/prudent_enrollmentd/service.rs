@@ -89,6 +89,11 @@ enum Command {
         #[arg(long, value_parser = parse_fingerprint)]
         expected: Option<[u8; 32]>,
     },
+    /// Inspect the last authenticated observation for the configured issuer bucket.
+    StatusHistoryInspect {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Serve only authenticated time on a private Unix socket.
     ServeTime {
         #[arg(long)]
@@ -760,6 +765,19 @@ pub async fn run() -> Result<(), Failure> {
                 expected,
             )?;
             println!("{}", hex::encode(fingerprint));
+            Ok(())
+        }
+        Command::StatusHistoryInspect { config } => {
+            let config: Config = read_config(&config)?;
+            let issuer = DidUri::new(&config.issuer_did)?;
+            let reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+            require_directory(&config.site_keys, 0o077)?;
+            let key = load_keyset(&config.site_keys)?.ed25519.verifying_key();
+            let history = open_status_history(&config, issuer.clone(), key)?;
+            println!(
+                "{}",
+                serde_json::to_string(&history.retained_summary(&issuer, &reference)?)?
+            );
             Ok(())
         }
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,

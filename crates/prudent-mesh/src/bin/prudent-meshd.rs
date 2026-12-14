@@ -94,6 +94,18 @@ enum Cmd {
         #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
         expected: Option<[u8; 32]>,
     },
+    /// Read the last authenticated observation for one retained status bucket.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    StatusHistoryInspect {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        bucket_url: String,
+        #[arg(long)]
+        bucket: u32,
+    },
     /// Fingerprint the retained checkpoint and ancestry for recovery comparison.
     #[cfg(feature = "admission-trust")]
     CheckpointHistoryFingerprint {
@@ -435,6 +447,34 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 return Err(DaemonError::StatusHistoryFingerprintMismatch);
             }
             println!("{}", hex::encode(digest));
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::StatusHistoryInspect {
+            config,
+            issuer,
+            bucket_url,
+            bucket,
+        } => {
+            use prudent_core::{
+                clock::{DecisionTime, SystemClock},
+                credentials::{DidUri, StatusListRef},
+            };
+
+            let config = validate_config(&config)?;
+            let issuer =
+                DidUri::new(&issuer).map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
+            let reference = StatusListRef::new(&bucket_url, bucket, 0)
+                .map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let summary = prudent_mesh::daemon::trust_anchors::retained_status_summary(
+                &config, &time, &issuer, &reference,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&summary)
+                    .map_err(DaemonError::StatusHistoryInspectionOutput)?
+            );
             Ok(())
         }
         #[cfg(feature = "admission-trust")]

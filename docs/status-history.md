@@ -90,6 +90,27 @@ a replacement snapshot during normal operation. A rejected publication
 leaves the previous durable generation and time floor intact. Scheduled HTTPS
 refresh applies the same check before committing fetched publications.
 
+### Inspect a retained status observation
+
+Use the local daemon account to inspect one bucket after a failed refresh or
+during an outage. The mesh operator supplies the exact expected issuer,
+canonical bucket URL and bucket number. The enrollment operator uses the
+issuer's single configured bucket.
+
+```bash
+prudent-meshd status-history-inspect --config /etc/prudent/config.toml \
+  --issuer "$bucket_issuer_did" --bucket-url "$bucket_url" --bucket "$bucket_number"
+prudent-enrollmentd status-history-inspect --config /etc/prudent/enrollment.toml
+```
+
+The report contains the last accepted generation, signed issue and expiry
+times, local observation time, and allocation freeze flag. A missing
+observation prints `null`. The command reads and authenticates the protected
+history without refreshing the source or changing the recorded time floor.
+It can show expired evidence. Use the approved clock and live traffic
+observations to evaluate current authorization. Bucket contents and member
+status bits stay in the store.
+
 ## Credential recipients
 
 Set the top-level `credential_recipients` array to the full, lowercase,

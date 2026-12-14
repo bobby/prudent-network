@@ -78,7 +78,9 @@ pub mod status;
 pub mod status_history;
 #[cfg(not(madsim))]
 mod status_https;
-pub use status_history::{StatusHistory, StatusHistoryError, StatusHistoryId};
+pub use status_history::{
+    RetainedStatusSummary, StatusHistory, StatusHistoryError, StatusHistoryId,
+};
 #[cfg(not(madsim))]
 pub use status_https::{HttpsStatusProvider, StatusRefreshSummary};
 

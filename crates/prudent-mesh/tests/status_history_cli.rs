@@ -8,6 +8,7 @@ use prudent_core::{
     codec::cose_sign1::Ed25519Envelope,
     credentials::{DidUri, StatusListRef},
     identity::derive_keyset_from_seed,
+    status_list::StatusListBucket,
 };
 use prudent_mesh::trust::SiteRootPubkey;
 use sha2::{Digest, Sha256};
@@ -76,6 +77,7 @@ fn cli_checks_restored_status_against_the_independent_go_fingerprint() {
         "../../../spec/vectors/status-list/positive/bucket-valid.cbor"
     ))
     .unwrap();
+    let bucket = StatusListBucket::decode_payload(&envelope.payload).unwrap();
     let raw = InMemoryRawStatusProvider::new();
     raw.insert(&reference.bucket_url, envelope);
     let history = StatusHistory::open_existing(&history_path, id, pins.clone()).unwrap();
@@ -106,6 +108,44 @@ fn cli_checks_restored_status_against_the_independent_go_fingerprint() {
         );
         assert_eq!(String::from_utf8(response.stdout).unwrap().trim(), expected);
     }
+    let inspect = |number: &str| {
+        let result = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+            .args(["status-history-inspect", "--config"])
+            .arg(&config)
+            .args([
+                "--issuer",
+                site.as_str(),
+                "--bucket-url",
+                &reference.bucket_url,
+                "--bucket",
+                number,
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(result.stderr.is_empty());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    assert_eq!(
+        inspect("7"),
+        serde_json::json!({
+            "generation": bucket.generation,
+            "issued_at_ms": bucket.issued_at,
+            "valid_until_ms": bucket.valid_until,
+            "observed_at_ms": 1_700_000_000_000u64,
+            "frozen": bucket.frozen
+        })
+    );
+    assert_eq!(inspect("8"), serde_json::Value::Null);
+    assert!(
+        run(Some(&expected)).status.success(),
+        "inspection changed the history"
+    );
+
     fs::rename(older, &history_path).unwrap();
     // The older copy authenticates normally under the same pins and namespace.
     drop(StatusHistory::open_existing(&history_path, id, pins).unwrap());

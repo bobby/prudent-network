@@ -390,7 +390,7 @@ impl Store {
     pub(super) fn with_selected<T>(
         &mut self,
         query: &KnownStatusRef,
-        now: u64,
+        decision_time: Option<u64>,
         pins: &HashMap<DidUri, VerifyingKey>,
         use_observation: impl FnOnce(&Observation) -> Result<T, StatusError>,
     ) -> Result<T, StatusError> {
@@ -409,7 +409,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let meta = meta_read(&tx, self.id)?;
-        if now < meta.time_floor {
+        if decision_time.is_some_and(|now| now < meta.time_floor) {
             return Err(StatusError::Rollback(StatusRollback::ObservationTime));
         }
         let observation = selected_observation(&tx, &key, query, meta, pins)?;

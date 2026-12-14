@@ -549,18 +549,40 @@ pub fn status_history_fingerprint(
     cfg: &super::DaemonConfig,
     time: &DecisionTime,
 ) -> Result<[u8; 32], DaemonError> {
+    with_configured_status_history(cfg, time, |history| history.durable_fingerprint())
+}
+
+/// Read operator metadata for one retained bucket using the configured issuer pins.
+#[cfg(feature = "admission-trust")]
+pub fn retained_status_summary(
+    cfg: &super::DaemonConfig,
+    time: &DecisionTime,
+    issuer: &prudent_core::credentials::DidUri,
+    reference: &prudent_core::credentials::StatusListRef,
+) -> Result<Option<prudent_admission::verifier::RetainedStatusSummary>, DaemonError> {
+    with_configured_status_history(cfg, time, |history| {
+        history.retained_summary(issuer, reference)
+    })
+}
+
+#[cfg(feature = "admission-trust")]
+fn with_configured_status_history<T>(
+    cfg: &super::DaemonConfig,
+    time: &DecisionTime,
+    read: impl FnOnce(
+        &prudent_admission::verifier::StatusHistory,
+    ) -> Result<T, prudent_admission::verifier::StatusError>,
+) -> Result<T, DaemonError> {
     let config = cfg
         .status_history
         .as_ref()
         .ok_or(super::config::ConfigError::MissingStatusHistory)?;
     let authority = load_site_authority(cfg, time)?;
     let history = open_status_history(&authority.root, Some(config))?;
-    history
-        .durable_fingerprint()
-        .map_err(|source| DaemonError::StatusHistory {
-            path: config.path.clone(),
-            source: Box::new(source),
-        })
+    read(&history).map_err(|source| DaemonError::StatusHistory {
+        path: config.path.clone(),
+        source: Box::new(source),
+    })
 }
 
 /// Exact admission state independently retained for one supervised restore.
