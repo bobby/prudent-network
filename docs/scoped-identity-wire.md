@@ -345,7 +345,10 @@ details are added to the offer, public log entry, or Member VC.
 
 Hold the protected slot records and independent state fingerprint through
 restart and restore. A reservation can remain after unsuccessful delivery.
-Do not recycle a slot or authorize a second successor for the same device. A Site authorizes resolution using its witnessed enrollment
+Do not recycle a slot or authorize a second successor for the same device.
+The [operator procedure](site-enrollment-service.md#authorize-a-witnessed-replacement)
+reads one device's reservation list under the namespace lock and keeps the
+report private. A Site authorizes resolution using its witnessed enrollment
 process and retains the audit trail. This operator flow covers same-Site
 replacement in a single status bucket; separate application reverification
 and receiver withdrawal apply to the pilot.

@@ -363,11 +363,25 @@ application's correspondent verification for the new device.
 
 ### Authorize a witnessed replacement
 
-Use the private enrollment records to identify all reserved slots for the
-lost device. Publish their revocation through the configured status publisher
-and confirm withdrawal in the selected consumers. Witness the new device
-with fresh local keys, then add both replacement options to the existing
-offer command.
+Stop the Site enrollment service before reading its private reservations.
+Export the reserved slots for the exact old device thumbprint using the
+selected issuer configuration. The output goes in an absolute directory
+accessible only to the Site operator.
+
+```sh
+prudent-enrollmentd device-reservations --config /etc/prudent/enrollment.toml \
+  --device "$old_device_thumbprint" --out "$private_reservation_report"
+```
+
+The report lists the configured bucket URL and number, the device's reserved
+slots in numerical order, and whether a successor slot has already been
+reserved. Keep it in restricted Site records. It describes local reservations
+and carries no status publication or proof of successful credential delivery.
+
+Publish revocation for every listed slot and confirm withdrawal in the
+selected consumers. Restart the enrollment service and witness the new
+device with fresh local keys. Choose one listed slot as the predecessor
+reference and add both replacement options to the existing offer command.
 
 ```sh
 prudent-enrollmentd offer --admin-socket "$admin_socket" \

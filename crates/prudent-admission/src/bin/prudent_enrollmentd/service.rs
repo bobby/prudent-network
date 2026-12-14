@@ -109,6 +109,17 @@ enum Command {
         #[arg(long, value_parser = parse_fingerprint)]
         expected: Option<[u8; 32]>,
     },
+    /// Export the exact device's reserved status slots from a stopped Site service.
+    DeviceReservations {
+        #[arg(long)]
+        config: PathBuf,
+        /// Full thumbprint confirmed by the Site operator.
+        #[arg(long)]
+        device: String,
+        /// New file in an absolute private directory.
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Inspect the last authenticated observation for the configured issuer bucket.
     StatusHistoryInspect {
         #[arg(long)]
@@ -250,6 +261,14 @@ struct Config {
     log_origin: String,
     log_verifier_key: String,
     device_addition_checkpoint_history: Option<PathBuf>,
+}
+
+#[derive(Serialize)]
+struct DeviceReservationReport<'a> {
+    status_url: &'a str,
+    status_bucket: u32,
+    reserved_slots: Vec<u32>,
+    successor_reserved: bool,
 }
 
 #[derive(Deserialize)]
@@ -1011,6 +1030,38 @@ async fn stage_federation_bundle(
     stage_publication(out, &bundle)
 }
 
+fn export_device_reservations(config: Config, device: [u8; 32], out: &Path) -> Result<(), Failure> {
+    let audience = approved_audience(&config.admission_audience)?;
+    let issuer = DidUri::new(&config.issuer_did)?;
+    https_url(&config.status_url)?;
+    StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+    let parent = out
+        .parent()
+        .ok_or("reservation output requires a private directory")?;
+    require_directory(parent, 0o077)?;
+    let (directory, _) = slot_namespace(
+        &config.slot_directory,
+        &issuer,
+        &config.status_url,
+        config.status_bucket,
+        false,
+    )?;
+    let _slot_lock = lock_slot_namespace(&directory)?;
+    let reservations = SlotReservations::open(&directory, config.status_capacity)?;
+    let mut reserved_slots = reservations
+        .device_slots(audience, device)
+        .ok_or("no reservation for the device in the configured deployment")?
+        .to_vec();
+    reserved_slots.sort_unstable();
+    let report = DeviceReservationReport {
+        status_url: &config.status_url,
+        status_bucket: config.status_bucket,
+        reserved_slots,
+        successor_reserved: reservations.is_replaced_device(audience, device),
+    };
+    stage_publication(out, &serde_json::to_vec(&report)?)
+}
+
 fn stage_publication(out: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let directory = out
         .parent()
@@ -1063,6 +1114,15 @@ pub async fn run() -> Result<(), Failure> {
             )?;
             println!("{}", hex::encode(fingerprint));
             Ok(())
+        }
+        Command::DeviceReservations {
+            config,
+            device,
+            out,
+        } => {
+            let mut thumbprint = [0; 32];
+            hex::decode_to_slice(device, &mut thumbprint)?;
+            export_device_reservations(read_config(&config)?, thumbprint, &out)
         }
         Command::StatusHistoryInspect { config } => {
             let config: Config = read_config(&config)?;

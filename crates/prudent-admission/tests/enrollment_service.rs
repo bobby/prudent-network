@@ -1045,6 +1045,20 @@ log_verifier_key = "{key}"
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate.json").exists());
 
+    let reservation_report = |device: &str, output: &Path| {
+        Command::new(BIN)
+            .args(["device-reservations", "--config"])
+            .arg(root.join("config.toml"))
+            .args(["--device", device, "--out"])
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    let report_path = root.join("private/device-reservations.json");
+    let locked = reservation_report(&device_hex, &report_path);
+    assert!(!locked.status.success() && !report_path.exists());
+    assert!(String::from_utf8_lossy(&locked.stderr).contains("slot namespace is already in use"));
+
     let second_offer = run_offer(root, &device_hex, 1, "second-offer.json");
     assert!(
         second_offer.status.success(),
@@ -1444,6 +1458,40 @@ log_verifier_key = "{key}"
     drop(restarted);
     fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
     fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
+    let report = reservation_report(&device_hex, &report_path);
+    assert!(report.status.success() && report.stdout.is_empty());
+    let report = fs::read(&report_path).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&report).unwrap(),
+        json!({
+            "status_url": STATUS_URL,
+            "status_bucket": 0,
+            "reserved_slots": [1, 3],
+            "successor_reserved": true
+        })
+    );
+    assert_eq!(
+        fs::metadata(&report_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!reservation_report(&device_hex, &report_path)
+        .status
+        .success());
+    assert_eq!(fs::read(&report_path).unwrap(), report);
+    let unknown = root.join("private/unknown-device.json");
+    assert!(!reservation_report(&"e3".repeat(32), &unknown)
+        .status
+        .success());
+    assert!(!unknown.exists());
+    let shared_directory = root.join("shared-report");
+    fs::create_dir(&shared_directory).unwrap();
+    fs::set_permissions(&shared_directory, fs::Permissions::from_mode(0o750)).unwrap();
+    let unsafe_output = shared_directory.join("device-reservations.json");
+    assert!(!reservation_report(&device_hex, &unsafe_output)
+        .status
+        .success());
+    assert!(!unsafe_output.exists());
+
     let approved = state_fingerprint(root, None);
     assert!(approved.status.success());
     let approved = std::str::from_utf8(&approved.stdout).unwrap().trim();
@@ -1453,6 +1501,9 @@ log_verifier_key = "{key}"
     let wrong_audience = config.replace(&"21".repeat(32), &"22".repeat(32));
     assert_ne!(config, wrong_audience);
     fs::write(&config_path, wrong_audience).unwrap();
+    let foreign = root.join("private/other-deployment-report.json");
+    assert!(!reservation_report(&device_hex, &foreign).status.success());
+    assert!(!foreign.exists());
     assert!(!state_fingerprint(root, Some(approved)).status.success());
     require_restore_refusal(root, approved).await;
 
