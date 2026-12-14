@@ -984,6 +984,16 @@ Each Site publishes its DID Document at `https://site.example/.well-known/did.js
 - The `rotation-log` service entry is v1-optional / v2-required.
 - The `disaster-officers` service entry, when present, contains the current officer set as a signed CBOR document — see §8.4.
 
+**Discovery JSON profile.** A document is one JSON object with a nonempty string
+`id`. Verification methods, relationship references and services are arrays when
+present. Verification methods use string `id`, `type` and `controller`, with
+optional `publicKeyMultibase`. Service entries use string `id`, `type` and
+`serviceEndpoint`. Relationship references are strings. Duplicate JSON object
+members are rejected, including in extensions, and at most 127 JSON containers
+may be nested, counting the document itself. The first service entry of a
+requested type supplies the endpoint. The caller establishes authority for
+keys and endpoints separately.
+
 **Document signing.** For host-only `did:web` identifiers, Prudent fetches the document directly from the requested host over HTTPS and rejects redirects. The resolver enforces a 64 KiB body limit while receiving the response and checks the document's `id` before caching. Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification. The companion uses the strict COSE profile with purpose `did-document` and empty external binding. Its embedded payload must exactly equal the provisioned or fetched body bytes. The signature verifier limits the companion to 96 KiB. The offline verifier supplies the independently trusted Ed25519 Site root and selects the intended Site and an acceptable document revision.
 
 **DisasterOfficerSet wire format:**

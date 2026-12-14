@@ -1,0 +1,30 @@
+{
+  "@context": ["https://www.w3.org/ns/did/v1.1"],
+  "id": "did:web:site-a.example",
+  "verificationMethod": [
+    {
+      "id": "did:web:site-a.example#signing",
+      "type": "HybridEd25519MLDSA65",
+      "controller": "did:web:site-a.example",
+      "publicKeyMultibase": "zSyntheticSigningKey"
+    },
+    {
+      "id": "did:web:site-a.example#agreement",
+      "type": "HybridX25519MLKEM768",
+      "controller": "did:web:site-a.example"
+    }
+  ],
+  "assertionMethod": ["did:web:site-a.example#signing"],
+  "authentication": ["did:web:site-a.example#signing"],
+  "keyAgreement": ["did:web:site-a.example#agreement"],
+  "service": [
+    {"id": "#status", "type": "BitstringStatusList2025", "serviceEndpoint": "https://site-a.example/status/"},
+    {"id": "#feed", "type": "StatusMutationFeed2025", "serviceEndpoint": "wss://site-a.example/status/feed"},
+    {"id": "#trust", "type": "XSiteTrustBundle", "serviceEndpoint": "https://site-a.example/trust.cbor"},
+    {"id": "#rekor", "type": "RekorV2", "serviceEndpoint": "https://log.site-a.example"},
+    {"id": "#officers", "type": "DisasterOfficerSet", "serviceEndpoint": "https://site-a.example/officers.cbor"},
+    {"id": "#enrollment", "type": "OID4VCIIssuer", "serviceEndpoint": "https://site-a.example/enroll"},
+    {"id": "#trust-alternate", "type": "XSiteTrustBundle", "serviceEndpoint": "https://site-a.example/alternate.cbor"}
+  ],
+  "extension": {"label": "Site A", "revision": 4}
+}
