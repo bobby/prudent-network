@@ -712,7 +712,10 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         credentials::DidUri,
         identity::PubkeyThumbprint,
     };
-    use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
+    use prudent_mesh::daemon::{
+        nebula_reconcile,
+        trust_anchors::{verify_nebula_enrollment, WitnessedNebulaHost},
+    };
     use std::sync::Arc;
 
     let invalid_site = || DaemonError::NebulaEnrollment("invalid federation publication Site");
@@ -746,20 +749,20 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         ));
     }
     let config = validate_config(&config)?;
-    let verified = runtime.block_on(verify_nebula_enrollment(
+    let authorization = nebula_host_key::read_authorization(&host_key_authorization)?;
+    let (verified, host_key) = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
-        PubkeyThumbprint(device),
+        WitnessedNebulaHost {
+            device: PubkeyThumbprint(device),
+            deployment,
+            authorization,
+        },
         clock,
         recovery.expected(),
         &sites,
         status_max_age_ms,
     ))?;
-    let host_key = nebula_host_key::verify(
-        &host_key_authorization,
-        &deployment,
-        &verified.claim.subject_keys,
-    )?;
     let now = verified
         .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;

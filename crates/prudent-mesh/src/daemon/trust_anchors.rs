@@ -875,22 +875,29 @@ fn build_trust_mode(
     }
 }
 
-/// Verify witnessed enrollment using the configured Site and its normal
-/// status and checkpoint sources. The local operator supplies the witnessed
-/// device identity. The signed presentation supplies the authorization.
+/// The locally witnessed device and its authorization for one Nebula deployment.
+#[cfg(feature = "nebula-enrollment")]
+pub struct WitnessedNebulaHost {
+    pub device: PubkeyThumbprint,
+    pub deployment: [u8; 32],
+    pub authorization: Vec<u8>,
+}
+
+/// Verify the witnessed device's host-key authorization before contacting
+/// the configured Site's status, checkpoint, or federation sources.
 #[cfg(feature = "nebula-enrollment")]
 pub async fn verify_nebula_enrollment(
     config: super::DaemonConfig,
     path: std::path::PathBuf,
-    witnessed: prudent_core::identity::PubkeyThumbprint,
+    host: WitnessedNebulaHost,
     clock: DecisionTimeSource,
     expected: Option<ExpectedHistoryFingerprints>,
     federation_publication_sites: &[prudent_core::credentials::DidUri],
     status_max_age_ms: Option<std::num::NonZeroU64>,
-) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
+) -> Result<(prudent_admission::verifier::VerifiedClaim, [u8; 32]), DaemonError> {
     use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
     use prudent_admission::{discovery::HttpsBundleFetcher, verifier::VerifierError};
-    use prudent_core::credentials::MemberVC;
+    use prudent_core::{credentials::MemberVC, nebula_host_key};
 
     if config.admission_snapshot_path.is_none() {
         return Err(DaemonError::NebulaEnrollment(
@@ -898,26 +905,35 @@ pub async fn verify_nebula_enrollment(
         ));
     }
     let time = clock.decision();
-    let (config, authority, presentation) = tokio::task::spawn_blocking(move || {
+    let (config, authority, presentation, host_key) = tokio::task::spawn_blocking(move || {
         let bytes = read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
             DaemonError::NebulaEnrollment("could not read the bounded presentation")
         })?;
         let presentation = VcPresentation::decode(&bytes)
             .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
+        let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
+            .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+        let member = MemberVC::decode_from_envelope(&envelope.envelope)
+            .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+        if member.subject_pubkey_thumbprint != host.device {
+            return Err(DaemonError::NebulaEnrollment(
+                "presentation does not match the witnessed device",
+            ));
+        }
+        // Decoding binds the full witnessed thumbprint to the presented keys.
+        // The issuer's signature and membership authority are checked below.
+        let host_key =
+            nebula_host_key::verify(&host.authorization, &host.deployment, &member.subject_keys)
+                .map_err(|_| {
+                    DaemonError::NebulaEnrollment(
+                        "host key is not authorized for this member and deployment",
+                    )
+                })?;
         let authority = load_site_authority(&config, &time)?;
-        Ok::<_, DaemonError>((config, authority, presentation))
+        Ok::<_, DaemonError>((config, authority, presentation, host_key))
     })
     .await
     .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
-    let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
-        .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-    let member = MemberVC::decode_from_envelope(&envelope.envelope)
-        .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-    if member.subject_pubkey_thumbprint != witnessed {
-        return Err(DaemonError::NebulaEnrollment(
-            "presentation does not match the witnessed device",
-        ));
-    }
     if !presentation.chain_cbor.is_empty() && federation_publication_sites.is_empty() {
         return Err(DaemonError::NebulaEnrollment(
             "configure the federation publication Sites for this enrollment",
@@ -970,6 +986,7 @@ pub async fn verify_nebula_enrollment(
             &publications,
         )
         .await
+        .map(|claim| (claim, host_key))
         .map_err(|error| match error {
             VerifierError::ReceiptCheckpointRefresh(_) => DaemonError::NebulaEnrollment(
                 "could not authenticate enrollment receipt checkpoints",

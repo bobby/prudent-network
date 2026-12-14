@@ -259,10 +259,14 @@ time authorities and reads its socket from Rust and Go. It exercises the
 original holdover window, an injected suspend-inclusive clock gap and
 publisher restart with the authorities unavailable and then restored.
 
+Witnessed Nebula projection first checks that the presented keys match the
+witnessed device and that those keys authorize the Nebula host key for the
+selected deployment. A missing, invalid, or wrongly scoped proof stops
+projection before it contacts the status, checkpoint, or federation sources.
+Issuance still requires current membership and authority evidence.
 
-
-With HTTPS status configured, witnessed Nebula projection refreshes the
-complete configured catalogue without sending the credential's status slot.
+With HTTPS status configured, projection refreshes the complete configured
+catalogue without sending the credential's status slot.
 The verifier checks the signed, current publication for each member and
 federation status reference. Projection also requires a successful observation
 for every bucket the decision consumed in that sweep. If a required bucket

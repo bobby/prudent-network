@@ -641,6 +641,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let other_record = root.join("other-record.json");
     let other_deployment = "22".repeat(32);
     let device = member_keys.thumbprint().0;
+    let requests_before = https.as_ref().map(HttpsAuthority::request_log);
     let wrong_deployment = project(
         device,
         &other_deployment,
@@ -651,6 +652,26 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(!wrong_deployment.status.success() && !other_out.exists() && !other_record.exists());
     assert!(
         String::from_utf8_lossy(&wrong_deployment.stderr).contains("host key is not authorized")
+    );
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before,
+        "a host key proof for a different deployment must be rejected before authority refresh"
+    );
+    let malformed_authorization = root.join("malformed-host-authorization.cbor");
+    fs::write(&malformed_authorization, b"invalid host authorization").unwrap();
+    let malformed = project(
+        device,
+        &deployment,
+        &other_record,
+        &malformed_authorization,
+        &other_out,
+    );
+    assert!(!malformed.status.success() && !other_out.exists() && !other_record.exists());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("host key is not authorized"));
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before
     );
     let other_host = root.join("other-host.pub");
     let (other_keys, _) = derive_keyset_from_seed([0x58; 32]);
