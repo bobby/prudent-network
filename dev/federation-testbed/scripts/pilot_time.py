@@ -4,14 +4,15 @@ from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields
 
 SITES = ("a", "b")
 
-DENIAL = {"new_access": False, "existing_traffic": False, "issuance": False, "local_withdrawal": True}
+DENIAL = {"issuance": False, "local_withdrawal": True}
+TRAFFIC_DENIAL = {"new_access": False, "existing_traffic": False}
 CASES = {
-    "holdover": {"new_access": True, "existing_traffic": True},
-    "holdover-expired": DENIAL,
-    "uncertainty-exceeded": DENIAL,
-    "clock-discontinuity": DENIAL,
-    "restart-without-time": {"new_access": False, "issuance": False, "local_withdrawal": True},
-    "fresh-time-recovery": {"new_access": True, "withdrawn_access": False},
+    "holdover": ({}, {"new_access": True, "existing_traffic": True}),
+    "holdover-expired": (DENIAL, TRAFFIC_DENIAL),
+    "uncertainty-exceeded": (DENIAL, TRAFFIC_DENIAL),
+    "clock-discontinuity": (DENIAL, TRAFFIC_DENIAL),
+    "restart-without-time": (DENIAL, {"new_access": False}),
+    "fresh-time-recovery": ({}, {"new_access": True, "withdrawn_access": False}),
 }
 BOUNDED = ("holdover", "holdover-expired", "uncertainty-exceeded", "fresh-time-recovery")
 
@@ -47,8 +48,27 @@ def bounds_match(case, row, holdover, uncertainty):
             and (width > uncertainty) == (case == "uncertainty-exceeded"))
 
 
-def check_case(case, row, policy, uncertainty):
-    expected = CASES[case]
+def check_probes(probes, expected):
+    object_fields(probes, set(expected), "Site time probes")
+    if any(type(result) is not bool for result in probes.values()):
+        raise InputError("invalid Site time probe result")
+    return probes == expected
+
+
+def check_receiver_probes(probes, receivers, expected):
+    object_fields(probes, set(receivers), "Site time receiver roster")
+    matches = True
+    for receiver, paths in receivers.items():
+        observations = probes[receiver]
+        object_fields(observations, set(paths), "Site time receiver paths")
+        for path in paths:
+            if not check_probes(observations[path], expected):
+                matches = False
+    return matches
+
+
+def check_case(case, row, policy, uncertainty, receivers):
+    authority, traffic = CASES[case]
     if not isinstance(row, dict):
         raise InputError("invalid Site time observation")
     if row.get("outcome") in ("missing", "failed"):
@@ -59,21 +79,22 @@ def check_case(case, row, policy, uncertainty):
             raise InputError("invalid Site time observation evidence reference")
         return row["outcome"]
     object_fields(row, {"outcome", "evidence", "observed_policy_sha256", "observation_age_upper_ms",
-                        "clock_uncertainty_ms", "new_observation", "probes"}, "Site time observation")
-    object_fields(row["probes"], set(expected), "Site time probes")
+                        "clock_uncertainty_ms", "new_observation", "probes", "receiver_probes"},
+                  "Site time observation")
     if (row["outcome"] != "observed" or not text_pattern(row["evidence"], EVIDENCE)
             or not text_pattern(row["observed_policy_sha256"], SHA256)
-            or type(row["new_observation"]) is not bool
-            or any(type(result) is not bool for result in row["probes"].values())):
+            or type(row["new_observation"]) is not bool):
         raise InputError("invalid Site time observation")
+    authority_matches = check_probes(row["probes"], authority)
+    traffic_matches = check_receiver_probes(row["receiver_probes"], receivers, traffic)
     if row["observed_policy_sha256"] != policy["policy_sha256"]:
         return "policy-drift"
     if not bounds_match(case, row, policy["max_holdover_ms"], uncertainty):
         return "time-boundary-unproven"
-    return "pass" if row["probes"] == expected else "unexpected-access"
+    return "pass" if authority_matches and traffic_matches else "unexpected-access"
 
 
-def summarize(rows, policies, uncertainty):
+def summarize(rows, policies, uncertainty, receiver_roster):
     object_fields(rows, set(SITES), "Site time observations")
     counts = {status: 0 for status in (
         "pass", "missing", "failed", "policy-drift", "time-boundary-unproven", "unexpected-access",
@@ -82,7 +103,7 @@ def summarize(rows, policies, uncertainty):
         cases = rows[site]
         object_fields(cases, set(CASES), "Site time cases")
         for case, observation in cases.items():
-            outcome = check_case(case, observation, policies[site], uncertainty)
+            outcome = check_case(case, observation, policies[site], uncertainty, receiver_roster[site])
             counts[outcome] += 1
     expected = len(SITES) * len(CASES)
     return {"expected": expected, **counts, "time_checks_pass": counts["pass"] == expected}

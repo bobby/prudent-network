@@ -7,7 +7,8 @@ from pilot_evidence import (
 
 SITES = ("a", "b")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
-MAX_RESULTS_BYTES = 16 * 1024
+# Includes six time cases for up to 64 receivers with four paths each.
+MAX_RESULTS_BYTES = 256 * 1024
 
 
 def worksheet(approval_sha256):
@@ -40,7 +41,7 @@ def check_site(row, allowed_uncertainty):
     return "pass"
 
 
-def summarize(path, approval_sha256, limits, time_policies):
+def summarize(path, approval_sha256, limits, time_policies, receivers):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
     object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence", "sites", "time"},
                   "outage results")
@@ -61,7 +62,7 @@ def summarize(path, approval_sha256, limits, time_policies):
     object_fields(results["sites"], set(SITES), "Site outage observations")
     outcomes = [check_site(results["sites"][site], limits["max_clock_uncertainty_ms"])
                 for site in SITES]
-    time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"])
+    time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
     return {
         "window_ms": window,
         "window_result": window_result,

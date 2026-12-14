@@ -267,11 +267,17 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertEqual(set(self.outage["time"][site]), set(examples))
             for case, (age, width, renewed, probes) in examples.items():
                 self.assertEqual(self.outage["time"][site][case], {"outcome": "missing", "evidence": None})
+                traffic = {key: value for key, value in probes.items() if key.endswith(("access", "traffic"))}
                 self.outage["time"][site][case] = {
                     "outcome": "observed", "evidence": "ev-9802",
                     "observed_policy_sha256": policy["policy_sha256"],
                     "observation_age_upper_ms": age, "clock_uncertainty_ms": width,
-                    "new_observation": renewed, "probes": probes.copy(),
+                    "new_observation": renewed,
+                    "probes": {key: value for key, value in probes.items() if key not in traffic},
+                    "receiver_probes": {
+                        receiver["id"]: {path: traffic.copy() for path in receiver["paths"]}
+                        for receiver in withdrawal.plan["receivers"] if receiver["id"].startswith(site + "-")
+                    },
                 }
         self.write_outage()
         worksheet = self.invoke("privacy-worksheet", *approved)
@@ -412,9 +418,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             ("holdover-expired", {"clock_uncertainty_ms": 101}, "time-boundary-unproven"),
             ("uncertainty-exceeded", {"observation_age_upper_ms": cap + 1}, "time-boundary-unproven"),
             ("fresh-time-recovery", {"new_observation": False}, "time-boundary-unproven"),
-            ("fresh-time-recovery", {"probes": {"new_access": True, "withdrawn_access": True}}, "unexpected-access"),
-            ("clock-discontinuity", {"probes": {"new_access": False, "existing_traffic": True,
-                                                 "issuance": False, "local_withdrawal": True}}, "unexpected-access"),
+            ("clock-discontinuity", {"probes": {"issuance": True, "local_withdrawal": True}}, "unexpected-access"),
         ):
             with self.subTest(case=case, changed=changed):
                 self.outage["time"] = deepcopy(time)
@@ -425,6 +429,36 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 summary = json.loads(result.stdout)
                 self.assertFalse(summary["review_checks_pass"])
                 self.assertEqual(summary["outage"]["time"][result_type], 1)
+
+    def test_review_checks_each_approved_receiver_and_path_without_disclosing_labels(self):
+        options, _, _ = self.prepare_review()
+        recovery = self.outage["time"]["a"]["fresh-time-recovery"]
+        probes = recovery["receiver_probes"]
+        receiver, paths = next(iter(probes.items()))
+        path = next(iter(paths))
+        paths[path]["withdrawn_access"] = True
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outage"]["time"]["unexpected-access"], 1)
+        self.assertNotIn(receiver, result.stdout + result.stderr)
+
+        omitted_path = paths.pop(path)
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Site time receiver paths", result.stderr)
+        self.assertNotIn(receiver, result.stderr)
+
+        paths[path] = omitted_path
+        del probes[receiver]
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("Site time receiver roster", result.stderr)
+        self.assertNotIn(receiver, result.stderr)
 
     def test_review_rejects_malformed_time_cases(self):
         options, _, _ = self.prepare_review()

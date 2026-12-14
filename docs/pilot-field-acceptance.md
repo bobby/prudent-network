@@ -197,23 +197,30 @@ Record the actual time evidence from the issuer and affected receivers and
 test the access paths defined in the private policy. Use current credentials
 and signed status whose original validity covers the trial. This helps
 distinguish a clock decision from independent credential or status expiry.
+For `new_access`, reconnect an already enrolled device and require a fresh
+access decision. Test enrollment separately where the case lists `issuance`.
 Record the clock and traffic evidence under a restricted reference. Apply
 clock changes only to approved test hosts.
 
-| Case | Required time observation | Required `probes` booleans |
-| --- | --- | --- |
-| `holdover` | Disconnect the time sources. The original authenticated observation remains within both approved limits, with no replacement observation. | `new_access: true`, `existing_traffic: true` |
-| `holdover-expired` | With the sources still unavailable, observe an age upper bound above `max_holdover_ms` while uncertainty stays within its limit. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
-| `uncertainty-exceeded` | Observe uncertainty above its bound while the age upper bound is still within the holdover limit. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
-| `clock-discontinuity` | Introduce a discontinuity that leaves the authority path without a trustworthy time interval. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
-| `restart-without-time` | Restart the relevant receiver and issuance service without fresh usable time. Verify the startup policy with the same credentials and retained authority. | `new_access: false`, `issuance: false`, `local_withdrawal: true` |
-| `fresh-time-recovery` | Restore the approved sources and observe a new authenticated sample within both limits. Recheck a retained member and a device withdrawn before recovery. | `new_access: true`, `withdrawn_access: false` |
+| Case | Required time observation | At the Site | At each receiver path |
+| --- | --- | --- | --- |
+| `holdover` | Disconnect the time sources. The original authenticated observation remains within both approved limits, with no replacement observation. | `{}` | `new_access: true`, `existing_traffic: true` |
+| `holdover-expired` | With the sources still unavailable, observe an age upper bound above `max_holdover_ms` while uncertainty stays within its limit. | `issuance: false`, `local_withdrawal: true` | `new_access: false`, `existing_traffic: false` |
+| `uncertainty-exceeded` | Observe uncertainty above its bound while the age upper bound is still within the holdover limit. | `issuance: false`, `local_withdrawal: true` | `new_access: false`, `existing_traffic: false` |
+| `clock-discontinuity` | Introduce a discontinuity that leaves the authority path without a trustworthy time interval. | `issuance: false`, `local_withdrawal: true` | `new_access: false`, `existing_traffic: false` |
+| `restart-without-time` | Restart the approved receivers and issuance service without fresh usable time. Verify the startup policy with the same credentials and retained authority. | `issuance: false`, `local_withdrawal: true` | `new_access: false` |
+| `fresh-time-recovery` | Restore the approved sources and observe a new authenticated sample within both limits. Recheck a retained member and a device withdrawn before recovery. | `{}` | `new_access: true`, `withdrawn_access: false` |
 
 For an observed case, record `"outcome":"observed"`, its opaque `evidence`
 reference, and `observed_policy_sha256` for the actual Site time policy used
 in that case. Record the measured upper age as `observation_age_upper_ms`,
-the maximum interval width as `clock_uncertainty_ms`, and the observed
-traffic and authority outcomes as `probes`. At the expiry and uncertainty
+the maximum interval width as `clock_uncertainty_ms`. Put the Site outcomes in
+`probes`. Put the traffic outcomes in `receiver_probes`, keyed first by receiver
+label and then by path, for example
+`{"a-r01":{"ipv6-tcp":{"new_access":false}}}` for a restart case. Include
+every receiver and every path listed for that Site in the approved withdrawal
+plan. Keep the receiver labels and measurements in the restricted worksheet.
+At the expiry and uncertainty
 boundaries, record the rejected bounds from the underlying measurement.
 For `clock-discontinuity` and `restart-without-time`, supply null for both
 measurements. Set `new_observation` to true only when a newly authenticated

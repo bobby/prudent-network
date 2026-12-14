@@ -74,7 +74,11 @@ def candidate_binding(args):
     limits = candidate["operating_limits"] | {
         "minimum_isolation_ms": deadlines["outage-isolated"]["observation"],
     }
-    return binding, limits, candidate
+    receivers = {"a": {}, "b": {}}
+    for receiver in withdrawal["receivers"]:
+        label = receiver["id"]
+        receivers[label[0]][label] = receiver["paths"]
+    return binding, limits, candidate, receivers
 
 
 def verify_site_digests(args, binding):
@@ -116,9 +120,9 @@ def validated_plan(kind, path, *arguments):
     return digest, plan
 
 
-def review_evidence(args, binding, limits, candidate):
+def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
-    outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"])
+    outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"], receivers)
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
     maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
     common = ("--approval-sha256", approval)
@@ -173,7 +177,7 @@ def main(argv=None):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        binding, limits, candidate = candidate_binding(args)
+        binding, limits, candidate, receivers = candidate_binding(args)
         if args.command == "prepare":
             status, report = 0, binding
         else:
@@ -185,7 +189,7 @@ def main(argv=None):
             elif args.command == "privacy-worksheet":
                 status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
             else:
-                status, report = review_evidence(args, binding, limits, candidate)
+                status, report = review_evidence(args, binding, limits, candidate, receivers)
     except InputError as error:
         print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
         return 2
