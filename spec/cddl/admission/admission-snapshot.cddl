@@ -16,6 +16,8 @@ AdmissionSnapshot = {
 }
 
 ; The URL identifies the same status-list bucket as the credential reference.
+; A repeated URL is ambiguous. Providers must not activate or refresh that
+; reference from the snapshot. Reconciliation can use the other unique URLs.
 BucketEntry = {
     "url"      => tstr .size (1..512),
     "envelope" => bytes .size (1..98304),       ; signed status-list bucket
