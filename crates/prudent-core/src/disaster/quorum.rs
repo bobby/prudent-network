@@ -5,9 +5,9 @@ use alloc::collections::BTreeSet;
 
 use ed25519_dalek::VerifyingKey;
 
-use super::authorization::{officer_signing_input, DisasterAuthorization};
+use super::authorization::{officer_signing_input_with_binding, DisasterAuthorization};
 use super::officer_set::DisasterOfficerSet;
-use super::{DisasterError, MAX_DISASTER_AUTH_VALIDITY_MS};
+use super::{DisasterBinding, DisasterError, MAX_DISASTER_AUTH_VALIDITY_MS};
 use crate::clock::TimeInterval;
 use crate::crypto::primitives::verify_ed25519;
 
@@ -29,6 +29,16 @@ pub fn verify_officer_quorum_interval(
     officer_set: &DisasterOfficerSet,
     time: TimeInterval,
 ) -> Result<u64, DisasterError> {
+    verify_officer_quorum_with_binding(auth, officer_set, time, None)
+}
+
+/// Verify an officer quorum under the expected deployment and pinned roster.
+pub fn verify_officer_quorum_with_binding(
+    auth: &DisasterAuthorization,
+    officer_set: &DisasterOfficerSet,
+    time: TimeInterval,
+    binding: Option<&DisasterBinding>,
+) -> Result<u64, DisasterError> {
     // Rule 1: 30-day validity ceiling.
     if auth.target.valid_until <= auth.target.valid_from {
         return Err(DisasterError::AuthValidityInverted);
@@ -44,10 +54,19 @@ pub fn verify_officer_quorum_interval(
     if auth.site_did != officer_set.site_did {
         return Err(DisasterError::OfficerSetSiteMismatch);
     }
-    officer_set.validate()?;
+    if let Some(binding) = binding {
+        binding.check_round(auth.round_id)?;
+        binding.check_roster(officer_set)?;
+        if !matches!(auth.target.capabilities.as_slice(), [crate::capability::Scope::Admission(scope)] if scope == "mesh.peer")
+        {
+            return Err(DisasterError::DeploymentPeerScope);
+        }
+    } else {
+        officer_set.validate()?;
+    }
     auth.verify_subject_binding()?;
     auth.check_officer_signature_limits()?;
-    let signing_input = officer_signing_input(auth);
+    let signing_input = officer_signing_input_with_binding(auth, binding);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut valid_count: usize = 0;
     let mut deadline = auth.target.valid_until;
@@ -170,7 +189,7 @@ mod tests {
             site_root_sig: None,
         };
 
-        let signing_input = officer_signing_input(&auth);
+        let signing_input = super::super::officer_signing_input(&auth);
         let sig_alice = sign_ed25519(&a_sks.ed25519, &signing_input);
         let sig_bob = sign_ed25519(&b_sks.ed25519, &signing_input);
         let sig_carol = sign_ed25519(&c_sks.ed25519, &signing_input);

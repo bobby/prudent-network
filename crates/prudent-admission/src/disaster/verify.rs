@@ -21,10 +21,11 @@
 use prudent_core::capability::ScopeSet;
 use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
+use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::credentials::DidUri;
 use prudent_core::disaster::{
-    verify_officer_quorum_interval, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet,
-    EntryType,
+    verify_officer_quorum_with_binding, DisasterAuthorization, DisasterBinding, DisasterDeployment,
+    DisasterLogEntry, DisasterOfficerSet, EntryType,
 };
 
 use crate::verifier::{Verifier, VerifierError};
@@ -81,6 +82,26 @@ impl Verifier {
             signed_officer_set,
             signed_round_open,
             time,
+            None,
+            || Ok(()),
+        )
+    }
+
+    /// Verify an emergency authorization for the explicitly configured deployment.
+    pub fn verify_disaster_issued_scoped(
+        &self,
+        auth: &DisasterAuthorization,
+        signed_officer_set: &Ed25519Envelope,
+        signed_round_open: &Ed25519Envelope,
+        time: DecisionTime,
+        deployment: DisasterDeployment,
+    ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.verify_disaster_with_check(
+            auth,
+            signed_officer_set,
+            signed_round_open,
+            time,
+            Some(deployment),
             || Ok(()),
         )
     }
@@ -97,6 +118,44 @@ impl Verifier {
         log: &super::SqliteDisasterLog,
         time: DecisionTime,
     ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.verify_recovered_disaster_peer_with_deployment(
+            authorization,
+            signed_officer_set,
+            log,
+            time,
+            None,
+        )
+    }
+
+    /// Reauthorize the exact locally recorded issuance under the selected deployment.
+    #[cfg(feature = "durable-status")]
+    pub fn verify_recovered_disaster_peer_scoped(
+        &self,
+        authorization: &[u8],
+        signed_officer_set: &Ed25519Envelope,
+        log: &super::SqliteDisasterLog,
+        time: DecisionTime,
+        deployment: DisasterDeployment,
+    ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.verify_recovered_disaster_peer_with_deployment(
+            authorization,
+            signed_officer_set,
+            log,
+            time,
+            Some(deployment),
+        )
+    }
+
+    #[cfg(feature = "durable-status")]
+    fn verify_recovered_disaster_peer_with_deployment(
+        &self,
+        authorization: &[u8],
+        signed_officer_set: &Ed25519Envelope,
+        log: &super::SqliteDisasterLog,
+        time: DecisionTime,
+        deployment: Option<DisasterDeployment>,
+    ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.check_disaster_audience(deployment)?;
         let auth = DisasterAuthorization::decode_payload(authorization)
             .map_err(|error| VerifierError::DisasterRoundLog(error.into()))?;
         let now = time.interval()?;
@@ -106,12 +165,17 @@ impl Verifier {
             .iter()
             .find(|root| root.site == auth.site_did)
             .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
+        let binding = deployment
+            .map(|policy| super::batch::deployment_binding(root, policy))
+            .transpose()
+            .map_err(VerifierError::DisasterQuorumFailed)?;
         let check = || {
             log.recovered_opening(
                 root,
                 auth.round_id,
                 authorization,
                 time.interval()?.earliest_ms(),
+                binding.as_ref(),
             )
             .map_err(VerifierError::DisasterRoundLog)
         };
@@ -121,6 +185,7 @@ impl Verifier {
             signed_officer_set,
             &opening,
             time.clone(),
+            deployment,
             || check().map(|_| ()),
         )?;
         let peer =
@@ -132,14 +197,27 @@ impl Verifier {
         Ok(grant)
     }
 
+    fn check_disaster_audience(
+        &self,
+        deployment: Option<DisasterDeployment>,
+    ) -> Result<(), VerifierError> {
+        let expected = deployment.as_ref().map(|policy| &policy.audience);
+        if self.admission_audience() != expected {
+            return Err(VerifierError::DisasterDeploymentMismatch);
+        }
+        Ok(())
+    }
+
     fn verify_disaster_with_check(
         &self,
         auth: &DisasterAuthorization,
         signed_officer_set: &Ed25519Envelope,
         signed_round_open: &Ed25519Envelope,
         time: DecisionTime,
+        deployment: Option<DisasterDeployment>,
         check: impl FnOnce() -> Result<(), VerifierError>,
     ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.check_disaster_audience(deployment)?;
         self.check_active_root(time.interval()?.earliest_ms())?;
         // Step 1: pin the trusted root for the claimed issuing Site.
         let root = self
@@ -147,6 +225,18 @@ impl Verifier {
             .iter()
             .find(|r| r.site == auth.site_did)
             .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
+
+        let binding = deployment
+            .map(|policy| super::batch::deployment_binding(root, policy))
+            .transpose()
+            .map_err(VerifierError::DisasterQuorumFailed)?;
+        if let Some(binding) = &binding {
+            binding
+                .check_round(auth.round_id)
+                .map_err(VerifierError::DisasterQuorumFailed)?;
+        }
+        let entry_context =
+            DisasterBinding::context_for(binding.as_ref(), CosePurpose::DisasterLogEntry);
 
         // Step 2: authenticate the officer set ENVELOPE before we
         // trust any of its decoded fields. The signature is over the
@@ -172,14 +262,15 @@ impl Verifier {
         // round (the auth alone is insufficient — an attacker
         // attempting to drive a verifier into disaster mode could
         // mint a single auth without ever declaring a round).
-        let opened_at = verify_round_open_evidence(signed_round_open, &ed_pk, auth.round_id)?;
+        let opened_at =
+            verify_round_open_evidence(signed_round_open, &ed_pk, auth.round_id, entry_context)?;
 
         // Step 4: authenticate the Site root countersignature on the
         // authorization. Per ADMISSION.md §8.4 line 429 this is the
         // direct cryptographic link between the issuing Site and
         // the issuance content; the officer quorum is N-of-M evidence
         // but the Site root sig is non-negotiable.
-        auth.verify_site_root_sig(&root.root_pubkeys)
+        auth.verify_site_root_sig_with_binding(&root.root_pubkeys, binding.as_ref())
             .map_err(VerifierError::DisasterSiteRootSigFailed)?;
 
         let now = time.interval()?;
@@ -200,8 +291,9 @@ impl Verifier {
                 valid_until: auth.target.valid_until,
             });
         }
-        let deadline = verify_officer_quorum_interval(auth, &officer_set, now)
-            .map_err(VerifierError::DisasterQuorumFailed)?;
+        let deadline =
+            verify_officer_quorum_with_binding(auth, &officer_set, now, binding.as_ref())
+                .map_err(VerifierError::DisasterQuorumFailed)?;
 
         check()?;
         self.check_active_root(time.check_interval_until(deadline)?.earliest_ms())?;
@@ -223,6 +315,7 @@ fn verify_round_open_evidence(
     envelope: &Ed25519Envelope,
     site_root_ed25519_pk: &ed25519_dalek::VerifyingKey,
     expected_round_id: [u8; 8],
+    context: CoseContext<'_>,
 ) -> Result<u64, VerifierError> {
     // Use the strict RFC COSE signing/verification API with the operation-selected
     // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
@@ -233,10 +326,7 @@ fn verify_round_open_evidence(
     })?;
 
     (envelope)
-        .verify(
-            prudent_core::codec::CosePurpose::DisasterLogEntry,
-            site_root_ed25519_pk,
-        )
+        .verify(context, site_root_ed25519_pk)
         .map_err(|_| VerifierError::DisasterRoundOpenInvalid {
             reason: "round_open envelope signature did not verify under trusted root",
         })?;

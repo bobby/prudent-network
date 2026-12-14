@@ -33,15 +33,16 @@ use std::sync::Arc;
 
 use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
+use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::credentials::DidUri;
 use prudent_core::disaster::{
-    verify_officer_quorum_interval, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet,
-    EntryType, IssuanceTarget, OfficerSig,
+    verify_officer_quorum_with_binding, DisasterAuthorization, DisasterBinding, DisasterDeployment,
+    DisasterError, DisasterLogEntry, DisasterOfficerSet, EntryType, IssuanceTarget, OfficerSig,
 };
 use prudent_core::identity::SecretKeyBundle;
 
 use super::error::DisasterIssuerError;
-use super::log::DisasterLog;
+use super::log::{DisasterLog, SignedLogEntry};
 
 /// Issuer orchestrator. Holds the Site root signing key, the current
 /// officer set, and the append target log.
@@ -50,6 +51,7 @@ pub struct DisasterIssuer<L: DisasterLog> {
     site_secrets: Arc<SecretKeyBundle>,
     officer_set: DisasterOfficerSet,
     log: Arc<L>,
+    binding: Option<DisasterBinding>,
 }
 
 impl<L: DisasterLog> DisasterIssuer<L> {
@@ -66,7 +68,28 @@ impl<L: DisasterLog> DisasterIssuer<L> {
             site_secrets,
             officer_set,
             log,
+            binding: None,
         }
+    }
+
+    /// Open an issuer with independently provisioned deployment and roster policy.
+    pub fn new_scoped(
+        site_did: DidUri,
+        site_secrets: Arc<SecretKeyBundle>,
+        officer_set: DisasterOfficerSet,
+        log: Arc<L>,
+        deployment: DisasterDeployment,
+    ) -> Result<Self, DisasterIssuerError> {
+        if site_did != officer_set.site_did {
+            return Err(DisasterError::OfficerSetSiteMismatch.into());
+        }
+        if officer_set.generation()? != deployment.officer_generation {
+            return Err(DisasterError::OfficerGenerationMismatch.into());
+        }
+        let binding = deployment.bind(&site_did, site_secrets.public_keys().thumbprint());
+        let mut issuer = Self::new(site_did, site_secrets, officer_set, log);
+        issuer.binding = Some(binding);
+        Ok(issuer)
     }
 
     pub fn site_did(&self) -> &DidUri {
@@ -85,10 +108,13 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         timestamp_ms: u64,
         roughtime_proof: Vec<u8>,
     ) -> Result<u64, DisasterIssuerError> {
+        if let Some(binding) = &self.binding {
+            binding.check_round(round_id)?;
+        }
         let seq = self
             .log
             .append_with_links(&mut |seq, prev_hash, previous| {
-                if let Some(previous) = previous {
+                if let Some((previous, _)) = previous {
                     return Err(if previous.entry_type == EntryType::RoundClose {
                         DisasterIssuerError::RoundAlreadyClosed
                     } else {
@@ -104,7 +130,7 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                     entry_type: EntryType::RoundOpen,
                     payload: vec![],
                 };
-                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                let envelope = self.sign_entry(&entry)?;
                 Ok((entry, envelope))
             })?;
         Ok(seq)
@@ -153,8 +179,13 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         if now.earliest_ms() < authorization.target.valid_from {
             return Err(DisasterIssuerError::AuthorizationNotYetValid);
         }
-        let deadline = verify_officer_quorum_interval(&authorization, &self.officer_set, now)
-            .map_err(DisasterIssuerError::QuorumInvalid)?;
+        let deadline = verify_officer_quorum_with_binding(
+            &authorization,
+            &self.officer_set,
+            now,
+            self.binding.as_ref(),
+        )
+        .map_err(DisasterIssuerError::QuorumInvalid)?;
         time.check_interval_until(deadline)?;
 
         // Per ADMISSION.md §8.4 line 429: after the officer quorum
@@ -164,7 +195,8 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         // officer quorum alone is not a substitute (officers are
         // resolved out-of-band; the inline Site root sig binds the
         // issuer Site directly).
-        let signing_input = authorization.site_root_signing_input();
+        let signing_input =
+            authorization.site_root_signing_input_with_binding(self.binding.as_ref());
         let hybrid = prudent_core::crypto::hybrid::sign_hybrid_44(
             &self.site_secrets.ed25519,
             &self.site_secrets.mldsa,
@@ -176,11 +208,10 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         let seq = self
             .log
             .append_with_links(&mut |seq, prev_hash, previous| {
-                let previous = previous
-                    .filter(|entry| {
-                        entry.entry_type != EntryType::RoundClose && entry.round_id == round_id
-                    })
-                    .ok_or(DisasterIssuerError::RoundNotOpen)?;
+                let previous = self.authenticated_head(previous)?;
+                if previous.round_id != round_id {
+                    return Err(DisasterIssuerError::RoundNotOpen);
+                }
                 let timestamp = time.check_interval_until(deadline)?.earliest_ms();
                 if timestamp < previous.timestamp {
                     return Err(DisasterIssuerError::RoundClockRegression);
@@ -194,7 +225,7 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                     entry_type: EntryType::Issuance,
                     payload: payload.clone(),
                 };
-                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                let envelope = self.sign_entry(&entry)?;
                 time.check_interval_until(deadline)?;
                 Ok((entry, envelope))
             })?;
@@ -216,9 +247,7 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         let seq = self
             .log
             .append_with_links(&mut |seq, prev_hash, previous| {
-                let previous = previous
-                    .filter(|entry| entry.entry_type != EntryType::RoundClose)
-                    .ok_or(DisasterIssuerError::RoundNotOpen)?;
+                let previous = self.authenticated_head(previous)?;
                 if timestamp_ms < previous.timestamp {
                     return Err(DisasterIssuerError::RoundClockRegression);
                 }
@@ -231,22 +260,46 @@ impl<L: DisasterLog> DisasterIssuer<L> {
                     entry_type: EntryType::RoundClose,
                     payload: vec![],
                 };
-                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                let envelope = self.sign_entry(&entry)?;
                 Ok((entry, envelope))
             })?;
         Ok(seq)
     }
-}
 
-/// Use the strict RFC COSE signing/verification API with the operation-selected
-/// expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
-fn sign_entry_envelope(
-    entry: &DisasterLogEntry,
-    site_secrets: &prudent_core::identity::SecretKeyBundle,
-) -> Result<Ed25519Envelope, prudent_core::disaster::DisasterError> {
-    Ok(Ed25519Envelope::sign(
-        entry.encode_payload(),
-        prudent_core::codec::CosePurpose::DisasterLogEntry,
-        &site_secrets.ed25519,
-    )?)
+    fn entry_context(&self) -> CoseContext<'_> {
+        DisasterBinding::context_for(self.binding.as_ref(), CosePurpose::DisasterLogEntry)
+    }
+
+    fn sign_entry(&self, entry: &DisasterLogEntry) -> Result<Ed25519Envelope, DisasterError> {
+        Ok(Ed25519Envelope::sign(
+            entry.encode_payload(),
+            self.entry_context(),
+            &self.site_secrets.ed25519,
+        )?)
+    }
+
+    fn authenticated_head<'a>(
+        &self,
+        previous: Option<&'a SignedLogEntry>,
+    ) -> Result<&'a DisasterLogEntry, DisasterIssuerError> {
+        let (entry, envelope) = previous
+            .filter(|(entry, _)| entry.entry_type != EntryType::RoundClose)
+            .ok_or(DisasterIssuerError::RoundNotOpen)?;
+        if let Some(binding) = &self.binding {
+            binding.check_round(entry.round_id)?;
+        }
+        if envelope.payload != entry.encode_payload() {
+            return Err(DisasterError::LogChainBroken { at_seq: entry.seq }.into());
+        }
+        envelope
+            .verify(
+                self.entry_context(),
+                &self.site_secrets.ed25519.verifying_key(),
+            )
+            .map_err(|source| DisasterError::LogEntrySigFailed {
+                at_seq: entry.seq,
+                source,
+            })?;
+        Ok(entry)
+    }
 }

@@ -918,6 +918,15 @@ DisasterBatch = {
 
 The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate the original entry signatures and the hash chain. A batch starts with one open record and ends with one close record, both with empty payloads. The timestamps must be nondecreasing. Each intervening entry must contain a canonical, Site-countersigned authorization with a unique issuance ID, the same Site and round, and a record timestamp within the authorization window. Officer changes require a separate round until roster history can be authenticated. Audit inclusion leaves credential validity and issuance authority subject to the original authorization checks. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
 
+A provisioned deployment pins the Admission audience, network GID, current
+Site root and SHA-256 of the canonical officer roster independently of any
+presented evidence. Its round records, inline authorization and logged batch
+use the binding in [the scoped identity profile](docs/scoped-identity-wire.md#deployment-scoped-disaster-issuance).
+The Site publishes a Site-signed roster. Every deployment-scoped authorization
+grants exactly `mesh.peer` within that deployment. A roster or authority change
+requires a fresh round. A verifier configured with an Admission audience
+requires the scoped profile for both direct and recovered authorization.
+
 An auditor reconciling against retained records pins the expected Site,
 round, and nonempty prefix fingerprint. A validly logged competing history
 fails reconciliation if its original signed records differ within that

@@ -69,16 +69,20 @@ pub mod chain;
 pub mod log_entry;
 pub mod officer_set;
 pub mod quorum;
+mod scope;
 
 pub use authorization::{
-    officer_signing_input, DisasterAuthorization, IssuanceTarget, OfficerSig,
-    DISASTER_OFFICER_DOMAIN_TAG, DISASTER_SITE_ROOT_DOMAIN_TAG,
+    officer_signing_input, officer_signing_input_scoped, DisasterAuthorization, IssuanceTarget,
+    OfficerSig, DISASTER_OFFICER_DOMAIN_TAG, DISASTER_SITE_ROOT_DOMAIN_TAG,
 };
 pub use batch::{DisasterBatch, DisasterLogRecord};
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
 pub use officer_set::{DisasterOfficerSet, Officer};
-pub use quorum::{verify_officer_quorum, verify_officer_quorum_interval};
+pub use quorum::{
+    verify_officer_quorum, verify_officer_quorum_interval, verify_officer_quorum_with_binding,
+};
+pub use scope::{DisasterBinding, DisasterDeployment};
 
 // --- L7 caps ------------------------------------------------------------
 
@@ -174,6 +178,15 @@ pub enum DisasterError {
     /// The roster names a different Site from the authorization.
     #[error("officer roster Site does not match the disaster authorization")]
     OfficerSetSiteMismatch,
+
+    #[error("disaster officer roster does not match the pinned generation")]
+    OfficerGenerationMismatch,
+
+    #[error("deployment-scoped disaster authorization requires exactly mesh.peer")]
+    DeploymentPeerScope,
+
+    #[error("disaster round does not match the independently selected round")]
+    DeploymentRoundMismatch,
 
     /// The authorized public keys cannot form a four-key thumbprint.
     #[error("disaster authorization has an invalid subject key set: {0}")]

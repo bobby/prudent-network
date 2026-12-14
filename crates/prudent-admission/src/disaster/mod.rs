@@ -28,13 +28,13 @@
 //! # Lifecycle
 //!
 //! ```text
-//! issuer = DisasterIssuer::new(site_did, site_secrets, officer_set, log)
+//! issuer = DisasterIssuer::new_scoped(site_did, site_secrets, officer_set, log, deployment)?
 //! issuer.open_round(...)
 //! issuer.record_issuance(target_a, sigs_a, ...)
 //! issuer.record_issuance(target_b, sigs_b, ...)
 //! issuer.close_round(...)
-//! (batch, envelope) = build_batch(&log, site_did, &site_secrets)
-//! pending = PendingLogged44::prepare(envelope, DisasterBatch, actual_site_keys, log_id, opening, entropy)
+//! (batch, envelope) = build_batch_scoped(&log, site_did, &site_secrets, deployment)?
+//! pending = PendingLogged44::prepare(envelope, binding.context(DisasterBatch), actual_site_keys, log_id, opening, entropy)
 //! logged = pending.submit(&content_log, now_secs).await?  ; retain for authorized audit
 //! ```
 //!
@@ -44,7 +44,7 @@
 //! auth: DisasterAuthorization  ; presented by member or from the disaster log
 //! signed_roster: Ed25519Envelope
 //! signed_round_open: Ed25519Envelope
-//! claim = verifier.verify_disaster_issued(&auth, &signed_roster, &signed_round_open, time)?
+//! claim = verifier.verify_disaster_issued_scoped(&auth, &signed_roster, &signed_round_open, time, deployment)?
 //! ```
 
 pub mod batch;
@@ -56,7 +56,10 @@ mod recovery;
 mod sqlite;
 pub mod verify;
 
-pub use batch::{build_batch, reconcile_logged_batch, verify_logged_batch};
+pub use batch::{
+    build_batch, build_batch_scoped, reconcile_logged_batch, reconcile_logged_batch_scoped,
+    verify_logged_batch, verify_logged_batch_scoped,
+};
 pub use error::DisasterIssuerError;
 pub use issuer::DisasterIssuer;
 pub use log::{DisasterLog, InMemoryDisasterLog};

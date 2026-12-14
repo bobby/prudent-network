@@ -360,8 +360,45 @@ offer ID. Each Site allocates offer IDs uniquely across its deployments, so
 the issuer and offer ID remain the single-use key. Recheck the trusted
 interval and authenticated credential deadline before and after committing.
 
-Additional retained signatures need their own checks. Bind each raw
-officer authorization to the full deployment, round and intended subject.
+### Deployment-scoped disaster issuance
+
+The operator provisions the nonzero 32-byte Admission audience, 5-byte
+network GID, Site DID, current Site key set, expected officer generation and
+active round identifier independently of presented evidence. The generation is SHA-256 of the complete
+canonical `DisasterOfficerSet` payload. The authenticated, Site-signed roster
+must match that exact generation. The 133-byte binding is the concatenation
+below. Every component has a fixed width.
+
+```text
+admission_audience[32] || network_GID[5] ||
+SHA-256(UTF-8(Site_DID))[32] || Site_root_key_set_thumbprint[32] ||
+officer_generation[32]
+```
+
+Use the full binding in the COSE external AAD of each original log entry and
+of the reconciliation batch, including its private content-log commitment.
+The round identifier, timestamps and predecessor remain in the signed entry
+payload. The raw role inputs use the literal tags
+`prudent-disaster-officer-v2\0` and `prudent-disaster-site-root-v2\0`.
+Each tag is followed by the RFC 8949 deterministic claim used by ADR-0143,
+preceded by its u64 big-endian byte length. Append the u64 big-endian binding
+length and the full binding. The signed claim covers the exact round,
+issuance, device key set, capabilities and validity. Deployment-scoped
+issuance requires exactly `mesh.peer`. The existing Site-scoped roster
+signature stays portable across rounds that explicitly pin that generation.
+
+The local SQLite schema version 2 stores the binding beside the Site root
+and round pins. The empty floor still denotes a freshly provisioned store.
+For a nonempty scoped floor, start the hash with the literal
+`prudent-disaster-log-recovery-v2\0` followed by the length-prefixed binding,
+then the original sequence of root thumbprint, round, length-prefixed Site
+DID and exact length-prefixed signed record bytes. A separately retained
+floor and authoritative local policy are required at restart. A closed
+round denies recovered peer access. SQLite schema version 1 files require
+fresh provisioning before use with this pre-release implementation.
+
+### Other retained signatures
+
 The current AEM control frames use the direct network-bound QUIC peer.
 ADR-0145 retires the unused PinSketch failure signing input. #79 tracks the inventory and conformance of raw signing inputs,
 including the remaining digest-based inputs. ADR-0143 specifies the literal

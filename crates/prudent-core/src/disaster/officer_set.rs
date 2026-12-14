@@ -51,6 +51,14 @@ pub struct DisasterOfficerSet {
 }
 
 impl DisasterOfficerSet {
+    /// Fingerprint of the exact, canonical roster to pin as the current generation.
+    pub fn generation(&self) -> Result<[u8; 32], DisasterError> {
+        use sha2::{Digest, Sha256};
+
+        self.validate()?;
+        Ok(Sha256::digest(self.encode_payload()).into())
+    }
+
     pub fn encode_payload(&self) -> Vec<u8> {
         let cbor: CBOR = self.to_map().into();
         cbor.to_cbor_data()

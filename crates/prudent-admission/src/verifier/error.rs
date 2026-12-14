@@ -372,6 +372,9 @@ pub enum VerifierError {
     #[error("recovered disaster authorization grants no local peer access")]
     DisasterPeerScope,
 
+    #[error("disaster verification requires the configured Admission audience")]
+    DisasterDeploymentMismatch,
+
     // --- Phase 1B.5: Disaster Mode (ADR-0022) ---------------------
     /// Verifying a disaster-issued credential's officer quorum failed
     /// — wrapping the underlying [`prudent_core::disaster::DisasterError`]

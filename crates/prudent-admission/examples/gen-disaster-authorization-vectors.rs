@@ -4,14 +4,16 @@ use prudent_admission::{
     verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierError},
 };
 use prudent_core::{
+    address::NetworkGid,
     capability::ScopeSet,
     clock::{DecisionTime, FixedClock},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::DidUri,
+    credentials::{AdmissionAudience, DidUri},
     crypto::{hybrid::sign_hybrid_44, primitives::sign_ed25519},
     disaster::{
-        officer_signing_input, DisasterAuthorization, DisasterError, DisasterLogEntry,
-        DisasterOfficerSet, EntryType, IssuanceTarget, Officer, OfficerSig,
+        officer_signing_input, officer_signing_input_scoped, DisasterAuthorization,
+        DisasterBinding, DisasterDeployment, DisasterError, DisasterLogEntry, DisasterOfficerSet,
+        EntryType, IssuanceTarget, Officer, OfficerSig,
     },
     identity::{derive_keyset_from_seed, KeySetBytes},
 };
@@ -80,6 +82,20 @@ fn main() {
     };
     let signed_open = sign_open(&opening);
     emit(output, "round-open", &signed_open.encode().unwrap());
+    let deployment = DisasterDeployment {
+        audience: AdmissionAudience::new([0xA1; 32]).unwrap(),
+        network: NetworkGid::new([0xB1; 5]),
+        officer_generation: roster.generation().unwrap(),
+        round: [0xAA; 8],
+    };
+    let binding = deployment.bind(&site, site_keys.thumbprint());
+    let scoped_open = Ed25519Envelope::sign(
+        opening.encode_payload(),
+        binding.context(CosePurpose::DisasterLogEntry),
+        &root.ed25519,
+    )
+    .unwrap();
+    emit(output, "scoped-round-open", &scoped_open.encode().unwrap());
     opening.timestamp = NOW + 1;
     let future = sign_open(&opening);
     emit(output, "round-future", &future.encode().unwrap());
@@ -102,8 +118,13 @@ fn main() {
         officer_signatures: vec![],
         site_root_sig: None,
     };
-    let sign = |mut auth: DisasterAuthorization, signers: [usize; 2]| {
-        let message = officer_signing_input(&auth);
+    let sign = |mut auth: DisasterAuthorization,
+                signers: [usize; 2],
+                binding: Option<&DisasterBinding>| {
+        let message = binding.map_or_else(
+            || officer_signing_input(&auth),
+            |scope| officer_signing_input_scoped(&auth, scope),
+        );
         auth.officer_signatures = signers
             .into_iter()
             .map(|i| OfficerSig {
@@ -114,21 +135,25 @@ fn main() {
         auth.site_root_sig = Some(sign_hybrid_44(
             &root.ed25519,
             &root.mldsa,
-            &auth.site_root_signing_input(),
+            &auth.site_root_signing_input_with_binding(binding),
         ));
         auth
     };
-    let auth = sign(unsigned.clone(), [0, 1]);
+    let auth = sign(unsigned.clone(), [0, 1], None);
     emit(output, "authorization", &auth.encode_payload());
-    let duplicate = sign(unsigned.clone(), [0, 0]);
+    let duplicate = sign(unsigned.clone(), [0, 0], None);
     emit(
         output,
         "authorization-duplicate",
         &duplicate.encode_payload(),
     );
+    let mut scoped = unsigned.clone();
+    scoped.target.capabilities = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let scoped = sign(scoped, [0, 1], Some(&binding));
+    emit(output, "scoped-authorization", &scoped.encode_payload());
     let mut wrong_subject = unsigned;
     wrong_subject.target.subject_pubkey_thumbprint[0] ^= 1;
-    let wrong_subject = sign(wrong_subject, [0, 1]);
+    let wrong_subject = sign(wrong_subject, [0, 1], None);
     emit(
         output,
         "authorization-subject",
@@ -156,6 +181,16 @@ fn main() {
             DecisionTime::new(Arc::new(FixedClock::new(millis))),
         )
     };
+    verifier
+        .with_admission_audience(deployment.audience)
+        .verify_disaster_issued_scoped(
+            &scoped,
+            &signed_roster,
+            &scoped_open,
+            DecisionTime::new(Arc::new(FixedClock::new(NOW))),
+            deployment,
+        )
+        .unwrap();
     verify(&auth, &signed_roster, &signed_open, NOW).unwrap();
     verify(&auth, &signed_roster, &signed_open, NOW + 500).unwrap();
     assert!(matches!(

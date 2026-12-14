@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/mldsa"
 	"crypto/sha256"
@@ -23,6 +24,8 @@ const (
 	maxDisasterValidity      = 30 * 24 * 60 * 60 * 1000
 	disasterOfficerTag       = "prudent-disaster-officer-v1\x00"
 	disasterRootTag          = "prudent-disaster-site-root-v1\x00"
+	disasterScopedOfficerTag = "prudent-disaster-officer-v2\x00"
+	disasterScopedRootTag    = "prudent-disaster-site-root-v2\x00"
 )
 
 var (
@@ -286,8 +289,39 @@ func (entry disasterLogEntry) isRoundOpen() bool {
 	return entry.kind == "round_open" && entry.seq == 0 && entry.previous == disasterGenesis && len(entry.payload) == 0
 }
 
+// DisasterDeployment is the independently provisioned audience, network and
+// SHA-256 of the original canonical officer roster.
+type DisasterDeployment struct {
+	Audience          [32]byte
+	Network           [5]byte
+	OfficerGeneration [32]byte
+	Round             [8]byte
+}
+
+func (p DisasterDeployment) binding(site string, keys KeySet) ([]byte, error) {
+	if p.Audience == ([32]byte{}) || !validDID(site) {
+		return nil, ErrDisasterScope
+	}
+	siteHash := sha256.Sum256([]byte(site))
+	root := keys.Thumbprint()
+	out := make([]byte, 0, 133)
+	out = append(out, p.Audience[:]...)
+	out = append(out, p.Network[:]...)
+	out = append(out, siteHash[:]...)
+	out = append(out, root[:]...)
+	return append(out, p.OfficerGeneration[:]...), nil
+}
+
 func disasterSigningInput(tag string, payload []byte) []byte {
 	return append(binary.BigEndian.AppendUint64([]byte(tag), uint64(len(payload))), payload...)
+}
+
+func scopedDisasterSigningInput(unscopedTag, scopedTag string, payload, binding []byte) []byte {
+	if len(binding) == 0 {
+		return disasterSigningInput(unscopedTag, payload)
+	}
+	out := disasterSigningInput(scopedTag, payload)
+	return append(binary.BigEndian.AppendUint64(out, uint64(len(binding))), binding...)
 }
 
 // VerifyDisasterAuthorization authenticates a Site's signed round opening,
@@ -295,6 +329,26 @@ func disasterSigningInput(tag string, payload []byte) []byte {
 // interval. Its result does not change the caller's normal checkpoint policy.
 func VerifyDisasterAuthorization(wire, rosterWire, roundWire []byte, site string, keys KeySet,
 	now roughtime.Interval) (DisasterAuthorization, error) {
+	return verifyDisasterAuthorization(wire, rosterWire, roundWire, site, keys, now, nil)
+}
+
+// VerifyDisasterAuthorizationScoped requires the expected deployment and a
+// mesh.peer-only grant to the device.
+func VerifyDisasterAuthorizationScoped(wire, rosterWire, roundWire []byte, site string, keys KeySet,
+	now roughtime.Interval, deployment DisasterDeployment) (DisasterAuthorization, error) {
+	binding, err := deployment.binding(site, keys)
+	if err != nil {
+		return DisasterAuthorization{}, err
+	}
+	auth, err := verifyDisasterAuthorization(wire, rosterWire, roundWire, site, keys, now, binding)
+	if err == nil && auth.Round != deployment.Round {
+		return DisasterAuthorization{}, ErrDisasterRound
+	}
+	return auth, err
+}
+
+func verifyDisasterAuthorization(wire, rosterWire, roundWire []byte, site string, keys KeySet,
+	now roughtime.Interval, binding []byte) (DisasterAuthorization, error) {
 	auth, err := decodeDisasterAuthorization(wire)
 	if err != nil {
 		return DisasterAuthorization{}, err
@@ -323,6 +377,15 @@ func VerifyDisasterAuthorization(wire, rosterWire, roundWire []byte, site string
 	if roster.site != site {
 		return DisasterAuthorization{}, ErrDisasterRoster
 	}
+	if len(binding) != 0 {
+		generation := sha256.Sum256(rosterEnvelope.Payload)
+		if !bytes.Equal(generation[:], binding[101:]) {
+			return DisasterAuthorization{}, ErrDisasterRoster
+		}
+		if len(auth.Capabilities) != 1 || auth.Capabilities[0] != "mesh.peer" {
+			return DisasterAuthorization{}, ErrDisasterScope
+		}
+	}
 	roundEnvelope, err := cose.Decode(roundWire, cose.Sign1, maxDisasterEntry)
 	if err != nil {
 		return DisasterAuthorization{}, errors.Join(ErrDisasterRound, err)
@@ -330,24 +393,24 @@ func VerifyDisasterAuthorization(wire, rosterWire, roundWire []byte, site string
 	if !disasterEdPoints(keys.Ed25519[:], roundEnvelope.EdSignature) {
 		return DisasterAuthorization{}, ErrDisasterRound
 	}
-	if err := roundEnvelope.Verify("disaster-log-entry", nil, keys.Ed25519[:], nil); err != nil {
+	if err := roundEnvelope.Verify("disaster-log-entry", binding, keys.Ed25519[:], nil); err != nil {
 		return DisasterAuthorization{}, errors.Join(ErrDisasterRound, err)
 	}
 	opening, err := decodeDisasterLogEntry(roundEnvelope.Payload)
 	if err != nil || !opening.isRoundOpen() || opening.round != auth.Round || opening.timestamp > now.EarliestMS {
 		return DisasterAuthorization{}, errors.Join(ErrDisasterRound, err)
 	}
-	if err := auth.verifySiteRoot(keys); err != nil {
+	if err := auth.verifySiteRoot(keys, binding); err != nil {
 		return DisasterAuthorization{}, err
 	}
-	if err := verifyDisasterQuorum(&auth, roster, now); err != nil {
+	if err := verifyDisasterQuorum(&auth, roster, now, binding); err != nil {
 		return DisasterAuthorization{}, err
 	}
 	return auth, nil
 }
 
-func (auth *DisasterAuthorization) verifySiteRoot(keys KeySet) error {
-	message := disasterSigningInput(disasterRootTag, auth.encode(true, false))
+func (auth *DisasterAuthorization) verifySiteRoot(keys KeySet, binding []byte) error {
+	message := scopedDisasterSigningInput(disasterRootTag, disasterScopedRootTag, auth.encode(true, false), binding)
 	mlKey, err := mldsa.NewPublicKey(mldsa.MLDSA44(), keys.MLDSA[:])
 	if err != nil {
 		return errors.Join(ErrDisasterRoot, err)
@@ -360,7 +423,7 @@ func (auth *DisasterAuthorization) verifySiteRoot(keys KeySet) error {
 	return nil
 }
 
-func verifyDisasterQuorum(auth *DisasterAuthorization, roster disasterRoster, now roughtime.Interval) error {
+func verifyDisasterQuorum(auth *DisasterAuthorization, roster disasterRoster, now roughtime.Interval, binding []byte) error {
 	if uint64(len(auth.officers)) < roster.required {
 		return ErrDisasterQuorum
 	}
@@ -368,7 +431,7 @@ func verifyDisasterQuorum(auth *DisasterAuthorization, roster disasterRoster, no
 	for _, officer := range roster.officers {
 		officers[officer.id] = officer
 	}
-	input := disasterSigningInput(disasterOfficerTag, auth.encode(false, false))
+	input := scopedDisasterSigningInput(disasterOfficerTag, disasterScopedOfficerTag, auth.encode(false, false), binding)
 	for _, signature := range auth.officers {
 		officer, ok := officers[signature.id]
 		if !ok || now.EarliestMS < officer.validFrom || now.LatestMS > officer.validUntil ||

@@ -133,6 +133,11 @@ impl<'a> CoseContext<'a> {
         }
     }
 
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_disaster(purpose: CosePurpose, binding: &'a [u8; 133]) -> Self {
+        Self { purpose, binding }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

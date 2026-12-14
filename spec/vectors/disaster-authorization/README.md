@@ -17,3 +17,10 @@ a substituted roster purpose, a future opening, and an incorrect genesis hash.
 cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
 go -C crates/reference-impl-go test -mod=readonly ./credentials -run '^TestIndependentDisasterAuthorization$'
 ```
+
+`scoped-authorization.cbor` and `scoped-round-open.cbor` use the same Site,
+device, officer keys and roster as the base corpus. The audience is 32
+bytes of `a1` and the GID is five bytes of `b1`. The officer-generation
+binding is SHA-256 of the canonical payload inside `roster.cbor`. The
+scoped authorization grants `mesh.peer`. The Rust generator signs both
+fixtures and the Go witness reproduces their bytes before verifying them.

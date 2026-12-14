@@ -1,6 +1,9 @@
 //! Independently retained evidence of the original signed disaster log prefix.
 
-use prudent_core::{credentials::DidUri, disaster::MAX_LOG_ENTRIES_PER_BATCH};
+use prudent_core::{
+    credentials::DidUri,
+    disaster::{DisasterBinding, MAX_LOG_ENTRIES_PER_BATCH},
+};
 use sha2::{Digest, Sha256};
 
 use super::DisasterIssuerError;
@@ -42,9 +45,19 @@ pub(super) struct DisasterLogFingerprint {
 }
 
 impl DisasterLogFingerprint {
-    pub(super) fn new(site: &DidUri, thumbprint: [u8; 32], round: [u8; 8]) -> Self {
+    pub(super) fn new(
+        site: &DidUri,
+        thumbprint: [u8; 32],
+        round: [u8; 8],
+        binding: Option<&DisasterBinding>,
+    ) -> Self {
         let mut digest = Sha256::new();
-        digest.update(b"prudent-disaster-log-recovery-v1\0");
+        if let Some(binding) = binding {
+            digest.update(b"prudent-disaster-log-recovery-v2\0");
+            hash_field(&mut digest, binding.as_bytes());
+        } else {
+            digest.update(b"prudent-disaster-log-recovery-v1\0");
+        }
         digest.update(thumbprint);
         digest.update(round);
         hash_field(&mut digest, site.as_str().as_bytes());

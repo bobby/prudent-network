@@ -15,7 +15,7 @@ use super::DisasterIssuerError;
 pub type BuildLogEntry<'a> = dyn FnMut(
         u64,
         [u8; 32],
-        Option<&DisasterLogEntry>,
+        Option<&SignedLogEntry>,
     ) -> Result<(DisasterLogEntry, Ed25519Envelope), DisasterIssuerError>
     + 'a;
 
@@ -23,7 +23,7 @@ pub type BuildLogEntry<'a> = dyn FnMut(
 /// Site-root Ed25519 envelopes.
 ///
 /// The head and snapshot are observations. An append must sample and validate
-/// the preceding entry inside its write transaction.
+/// the preceding signed entry inside its write transaction.
 pub trait DisasterLog: Send + Sync {
     fn head(&self) -> Result<Option<DisasterLogEntry>, DisasterIssuerError>;
 
@@ -110,11 +110,10 @@ impl RoundLog {
         &self,
         builder: &mut BuildLogEntry<'_>,
     ) -> Result<SignedLogEntry, DisasterIssuerError> {
-        let previous = self.entries.last().map(|(entry, _)| entry);
-        let prev_hash = previous.map_or_else(
-            DisasterLogEntry::genesis_prev_hash,
-            DisasterLogEntry::canonical_hash,
-        );
+        let previous = self.entries.last();
+        let prev_hash = previous.map_or_else(DisasterLogEntry::genesis_prev_hash, |(entry, _)| {
+            entry.canonical_hash()
+        });
         builder(self.entries.len() as u64, prev_hash, previous)
     }
 
