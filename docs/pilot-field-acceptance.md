@@ -271,6 +271,33 @@ establish the authenticated interval or prove that the receiver enforced it.
 Record failures or missing evidence when a deployed receiver cannot
 demonstrate the expected outcome.
 
+### Check publisher behavior during clock loss
+
+In the approved private time policy include the publisher's authenticated
+time configuration. In the worksheet's `publisher_time` entry for each
+Site, exercise the actual publisher service after its time bounds are
+unusable. Use one previously authenticated synthetic withdrawal and a
+second withdrawal staged in the configured source that the verifier has
+not yet accepted. Use separately identifiable synthetic certificates whose
+lifetimes cover both trials.
+
+Record the actual policy digest in `observed_policy_sha256` and the publisher
+status history fingerprints before and after the run in
+`history_before_sha256` and `history_after_sha256`. Count the requests to
+the configured publisher status sources during that run in `status_requests`.
+The count must be zero and the fingerprints must match.
+
+Record `reported_time_unavailable` from the publisher reconciliation
+report. Set `retained_withdrawal_published` and `fresh_withdrawal_published`
+from the verified signed publication. The expected outcomes are true and
+false. After the publisher obtains a fresh bounded observation, repeat
+publication and set `fresh_withdrawal_published_after_recovery` from the
+verified result. Reference the restricted source evidence for both runs in
+`evidence`. Leave all fields null if the observation is incomplete.
+Record receiver application and effective traffic denial separately in the
+withdrawal worksheet.
+
+
 ### Verify retained authority during restoration
 
 The outage worksheet contains four `authority_restore` entries at each

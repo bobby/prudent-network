@@ -316,6 +316,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                     retained_sha256="91" * 32, older_sha256="92" * 32, restored_sha256="91" * 32,
                     older_refused=True, restored_accepted=True, evidence="ev-9803",
                 )
+        for site, row in self.outage["publisher_time"].items():
+            self.assertTrue(all(value is None for value in row.values()))
+            row.update(
+                observed_policy_sha256=self.candidate["site_time_sources"][site]["policy_sha256"],
+                history_before_sha256="d1" * 32, history_after_sha256="d1" * 32, status_requests=0,
+                reported_time_unavailable=True, retained_withdrawal_published=True,
+                fresh_withdrawal_published=False, fresh_withdrawal_published_after_recovery=True,
+                evidence="ev-9804",
+            )
         self.write_outage()
         worksheet = self.invoke("privacy-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
@@ -413,6 +422,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["outage"]["authority_restore"]["pass"], 8)
+        self.assertEqual(summary["outage"]["publisher_time"]["pass"], 2)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
@@ -428,7 +438,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
         approval = self.prepare()["approval_sha256"]
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
-                        "ev-9800", "ev-9801", "ev-9802", "ev-9803", "91" * 32, "92" * 32, str(self.outage_file),
+                        "ev-9800", "ev-9801", "ev-9802", "ev-9803", "ev-9804", "d1" * 32, "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04", "ev-9604", "ev-9605"):
@@ -485,6 +495,26 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(summary["review_checks_pass"])
                 self.assertEqual(summary["outage"]["sites"][failure], 1)
                 self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_requires_retained_only_publication_during_clock_loss(self):
+        options, _, _ = self.prepare_review()
+        observation = self.outage["publisher_time"]["b"].copy()
+        for changes, failure in (
+            ({"status_requests": 1}, "refresh-during-clock-loss"),
+            ({"history_after_sha256": "d2" * 32}, "refresh-during-clock-loss"),
+            ({"fresh_withdrawal_published": True}, "unexpected-publication"),
+            ({"fresh_withdrawal_published_after_recovery": False}, "unexpected-publication"),
+        ):
+            with self.subTest(changes=changes):
+                self.outage["publisher_time"]["b"] = observation | changes
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertEqual(report["outage"]["publisher_time"][failure], 1)
+                self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                self.assertNotIn("ev-9804", result.stdout + result.stderr)
 
     def test_review_requires_restore_evidence_from_both_sites(self):
         options, _, _ = self.prepare_review()

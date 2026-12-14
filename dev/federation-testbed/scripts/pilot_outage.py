@@ -9,6 +9,13 @@ SITES = ("a", "b")
 AUTHORITY_HISTORIES = ("issuer-status", "issuer-slots", "projection-status", "projection-checkpoint")
 RECOVERY_DIGESTS = ("retained_sha256", "older_sha256", "restored_sha256")
 RECOVERY_CHECKS = ("older_refused", "restored_accepted")
+PUBLISHER_CHECKS = {
+    "reported_time_unavailable": True,
+    "retained_withdrawal_published": True,
+    "fresh_withdrawal_published": False,
+    "fresh_withdrawal_published_after_recovery": True,
+}
+PUBLISHER_DIGESTS = ("observed_policy_sha256", "history_before_sha256", "history_after_sha256")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
 # Includes six time cases for up to 64 receivers with four paths each.
 MAX_RESULTS_BYTES = 256 * 1024
@@ -22,6 +29,10 @@ def worksheet(approval_sha256):
         "window_evidence": None,
         "sites": {site: {"outcome": "missing", "evidence": None} for site in SITES},
         "time": pilot_time.worksheet(),
+        "publisher_time": {
+            site: dict.fromkeys((*PUBLISHER_DIGESTS, *PUBLISHER_CHECKS, "status_requests", "evidence"))
+            for site in SITES
+        },
         "authority_restore": {
             site: {
                 history: dict.fromkeys((*RECOVERY_DIGESTS, *RECOVERY_CHECKS, "evidence"))
@@ -78,10 +89,35 @@ def check_authority_restore(sites):
     return {"expected": expected, **totals, "authority_restore_checks_pass": totals["pass"] == expected}
 
 
+def check_publisher_time(sites, time_policies):
+    object_fields(sites, set(SITES), "publisher time Site roster")
+    totals = dict.fromkeys(("pass", "missing", "policy-drift", "refresh-during-clock-loss",
+                            "unexpected-publication"), 0)
+    for site, row in sites.items():
+        object_fields(row, {*PUBLISHER_DIGESTS, *PUBLISHER_CHECKS, "status_requests", "evidence"},
+                      "publisher time observation")
+        if all(value is None for value in row.values()):
+            totals["missing"] += 1
+            continue
+        if (not all(text_pattern(row[key], SHA256) and row[key] != "0" * 64 for key in PUBLISHER_DIGESTS)
+                or any(type(row[key]) is not bool for key in PUBLISHER_CHECKS)
+                or not duration(row["status_requests"]) or not text_pattern(row["evidence"], EVIDENCE)):
+            raise InputError("invalid publisher time observation")
+        if row["observed_policy_sha256"] != time_policies[site]["policy_sha256"]:
+            totals["policy-drift"] += 1
+        elif row["status_requests"] or row["history_before_sha256"] != row["history_after_sha256"]:
+            totals["refresh-during-clock-loss"] += 1
+        elif any(row[key] != expected for key, expected in PUBLISHER_CHECKS.items()):
+            totals["unexpected-publication"] += 1
+        else:
+            totals["pass"] += 1
+    return {"expected": len(SITES), **totals, "publisher_time_checks_pass": totals["pass"] == len(SITES)}
+
+
 def summarize(path, approval_sha256, limits, time_policies, receivers):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
     object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence",
-                            "sites", "time", "authority_restore"}, "outage results")
+                            "sites", "time", "publisher_time", "authority_restore"}, "outage results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
         raise InputError("outage results do not refer to the jointly approved pilot run")
     window = results["window_ms"]
@@ -101,6 +137,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
                 for site in SITES]
     time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
     restore = check_authority_restore(results["authority_restore"])
+    publish = check_publisher_time(results["publisher_time"], time_policies)
     return {
         "window_ms": window,
         "window_result": window_result,
@@ -110,6 +147,8 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
         },
         "time": time,
         "authority_restore": restore,
+        "publisher_time": publish,
         "outage_checks_pass": (window_result == "pass" and all(outcome == "pass" for outcome in outcomes)
-                               and time["time_checks_pass"] and restore["authority_restore_checks_pass"]),
+                               and time["time_checks_pass"] and restore["authority_restore_checks_pass"]
+                               and publish["publisher_time_checks_pass"]),
     }
