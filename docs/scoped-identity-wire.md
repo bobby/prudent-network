@@ -188,6 +188,50 @@ time_floor_ms = 0
   between stores remains open.
 
 
+## Proposed Admission audience profile
+
+Provision an opaque, nonzero 32-byte audience independently at each issuer and
+relying verifier. A Nebula pilot deployment uses its full approved deployment
+identifier as the Admission audience. Sites that deliberately federate into that
+deployment share that audience. Separate deployments have distinct audiences
+even when both trust the same issuer keys. Native Mesh's routing GID and an
+application's correspondent identity each have their own role.
+
+```cddl
+admission-audience = bstr .size 32
+```
+
+For Member VCs, Cross-Site Trust Credentials, Federation Groups and Capability
+Deltas, use the raw audience bytes as the binding in the operation-selected
+COSE context. The purpose labels and CBOR payload schemas stay as registered.
+The exact external AAD is the literal `prudent-cose-v1\0`, the 8-byte
+big-endian purpose length and purpose bytes, then the 8-byte big-endian
+binding length and all 32 audience bytes. The same context enters the private
+transparency commitment for each artifact. Status signatures and public
+checkpoint signatures stay tied to their own publishers. The verifier matches
+status and receipt evidence to the already authenticated claims.
+
+Both the issuer and the relying service derive their context from local
+deployment policy. The relying service checks the entire presented path
+against one expected audience and applies its existing trust anchors,
+capabilities, status checks and log requirements. A proof for a different
+audience, a mixture of audiences, or a proof signed with empty binding fails
+under this profile. The relying verifier does not derive its expectation from
+the signed artifact, a sender-supplied identifier or the DNS name.
+
+Roll out the profile by provisioning the audience, issuing fresh credentials
+and federation objects, and updating wallets, issuers and consumers together.
+A verifier in this profile cannot fall back to empty binding. The existing
+wire encodings remain the same shape. Old signatures and their receipts
+cannot be reused in this profile. Use separate device keys across audiences
+to avoid correlating a device by its public keys in both deployments.
+
+This profile covers the logged membership authority set. A selected
+deployment also needs explicit issuer, wallet, federation publication and
+verifier provisioning, plus independent Rust and Go enforcement. Enrollment
+proofs, reaffirmation challenge and response, application authorization and
+offline issuance have separate entries in the inventory below.
+
 ## Signed scope inventory
 
 The expected binding for an operation comes from the verified request,
