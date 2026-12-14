@@ -357,6 +357,13 @@ pub enum VerifierError {
     #[error("RAC not yet valid: now={now} < issued_at={issued_at}")]
     RacNotYetValid { now: u64, issued_at: u64 },
 
+    #[cfg(feature = "durable-status")]
+    #[error("recovered disaster round rejected: {0}")]
+    DisasterRoundLog(#[source] crate::disaster::DisasterIssuerError),
+    #[cfg(feature = "durable-status")]
+    #[error("recovered disaster authorization grants no local peer access")]
+    DisasterPeerScope,
+
     // --- Phase 1B.5: Disaster Mode (ADR-0022) ---------------------
     /// Verifying a disaster-issued credential's officer quorum failed
     /// — wrapping the underlying [`prudent_core::disaster::DisasterError`]

@@ -224,9 +224,7 @@ evidence = [
   "crates/reference-impl-go/credentials/disaster_batch_test.go",
   "crates/reference-impl-go/credentials/disaster_recovery_test.go",
 ]
-open = [
-  "Demonstrate that the selected recovery and partition-heal procedures make matching authorization decisions across both implementations.",
-]
+open = []
 
 [[contract]]
 name = "Authenticated time"

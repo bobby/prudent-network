@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"errors"
 	"math"
@@ -169,9 +170,16 @@ type disasterRoundHistory struct {
 	opened, timestamp uint64
 	closed            bool
 	issuanceIDs       [][16]byte
+	matchedAt         uint64
+	matched           bool
 }
 
 func verifyDisasterRoundLog(records [][]byte, site string, keys KeySet, round [8]byte) (disasterRoundHistory, error) {
+	return verifyDisasterRoundLogForIssuance(records, site, keys, round, nil)
+}
+
+func verifyDisasterRoundLogForIssuance(records [][]byte, site string, keys KeySet, round [8]byte,
+	authorization []byte) (disasterRoundHistory, error) {
 	if len(records) > maxDisasterRecords || !validDID(site) {
 		return disasterRoundHistory{}, ErrDisasterBatch
 	}
@@ -217,6 +225,9 @@ func verifyDisasterRoundLog(records [][]byte, site string, keys KeySet, round [8
 			}
 			seen[id] = struct{}{}
 			history.issuanceIDs = append(history.issuanceIDs, id)
+			if bytes.Equal(entry.payload, authorization) {
+				history.matched, history.matchedAt = true, entry.timestamp
+			}
 		default:
 			return disasterRoundHistory{}, ErrDisasterBatch
 		}

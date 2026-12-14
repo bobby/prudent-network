@@ -20,7 +20,10 @@
 //! - [`crate::verifier::Verifier::verify_disaster_issued`] extension
 //!   method that validates a disaster-issued credential against the
 //!   supplied officer set, bounded clock and trusted roots. A successful
-//!   claim leaves the ordinary checkpoint policy in force.
+//!   claim leaves the ordinary checkpoint policy in force. When using
+//!   recovered state, `verify_recovered_disaster_peer` also requires the
+//!   exact issuance in the protected log, checks for round close, and
+//!   limits the decision to local peer access.
 //!
 //! # Lifecycle
 //!
