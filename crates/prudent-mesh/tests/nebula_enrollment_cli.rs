@@ -148,6 +148,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     .unwrap();
     let status_id = StatusHistoryId::new([0x41; 32]).unwrap();
     StatusHistory::initialize(&root.join("status.sqlite"), status_id).unwrap();
+    if !online {
+        fs::copy(root.join("status.sqlite"), root.join("older-status.sqlite")).unwrap();
+    }
     let phone_export = root.join("member-credential.cbor");
     fs::write(&phone_export, logged.encode().unwrap()).unwrap();
     checked(
@@ -431,6 +434,14 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     ));
     assert!(recovery_record.exists() && recovery_manifest.exists());
     fs::remove_file(recovery_record).unwrap();
+    if !online {
+        verify_native_restore(
+            root,
+            &config,
+            &history_fingerprint("status-history-fingerprint"),
+            &history_fingerprint("checkpoint-history-fingerprint"),
+        );
+    }
     let manifest: serde_json::Value = serde_json::from_slice(&manifest_bytes).unwrap();
     let name = manifest["name"].as_str().unwrap();
     let mut expected = [0; 32];
@@ -806,6 +817,86 @@ fn write_partial_catalogue(path: &Path, clean: &[u8]) {
         envelope_bytes: vec![0xff],
     });
     fs::write(path, partial.encode()).unwrap();
+}
+
+fn verify_native_restore(root: &Path, projection_config: &Path, status: &str, checkpoint: &str) {
+    use prudent_core::address::NetworkGid;
+    use prudent_mesh::bootstrap::types::BootstrapList;
+
+    let bootstrap = root.join("bootstrap.cbor");
+    fs::write(
+        &bootstrap,
+        BootstrapList {
+            version: 1,
+            network_gid: NetworkGid([0x21; 5]),
+            valid_from: 0,
+            valid_until: u64::MAX,
+            peers: Vec::new(),
+        }
+        .encode(),
+    )
+    .unwrap();
+    let stats = root.join("native.sock");
+    let native_config = root.join("native.toml");
+    let common = fs::read_to_string(projection_config)
+        .unwrap()
+        .replace(
+            "bootstrap_list_path='unused.cbor'",
+            &format!("bootstrap_list_path='{}'", bootstrap.display()),
+        )
+        .replace(
+            "member_vc_paths=[]",
+            &format!(
+                "member_vc_paths=['{}']",
+                root.join("member-credential.cbor").display()
+            ),
+        );
+    let config = format!(
+        "listen='[::1]:0'\ndata_plane='disabled'\nkeys_dir='{}'\nstats_socket='{}'\n{common}",
+        root.join("member-keys").display(),
+        stats.display()
+    );
+    let run = |config: &str, checkpoint: &str| {
+        fs::write(&native_config, config).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+            .args(["run", "--config"])
+            .arg(&native_config)
+            .args([
+                "--expected-status-fingerprint",
+                status,
+                "--expected-checkpoint-fingerprint",
+                checkpoint,
+            ])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stats.exists() && Instant::now() < deadline {
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            sleep(Duration::from_millis(10));
+        }
+        let bound = stats.exists();
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+        }
+        (bound, child.wait_with_output().unwrap())
+    };
+
+    let older = config.replace("status.sqlite", "older-status.sqlite");
+    for (candidate, fingerprint, rejection) in [
+        (&older, checkpoint, "status history differs"),
+        (&config, &"00".repeat(32), "checkpoint history differs"),
+    ] {
+        let (bound, outcome) = run(candidate, fingerprint);
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        assert!(!bound && !outcome.status.success(), "{stderr}");
+        assert!(stderr.contains(rejection), "{stderr}");
+        assert!(!stderr.contains("QUIC endpoint bound"), "{stderr}");
+    }
+    let (bound, outcome) = run(&config, checkpoint);
+    assert!(bound, "{}", String::from_utf8_lossy(&outcome.stderr));
 }
 
 fn checked(output: Output) -> Vec<u8> {

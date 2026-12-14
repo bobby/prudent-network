@@ -41,6 +41,8 @@ use prudent_mesh::daemon::{generate_keys, validate_config, DaemonError};
 
 #[cfg(all(unix, not(madsim)))]
 use prudent_mesh::daemon::run_daemon;
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+use prudent_mesh::daemon::trust_anchors::ExpectedHistoryFingerprints;
 
 #[cfg(all(unix, not(madsim)))]
 #[path = "prudent-meshd/nebula_withdrawals.rs"]
@@ -220,6 +222,9 @@ enum Cmd {
     Run {
         #[arg(long, value_name = "FILE")]
         config: PathBuf,
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        #[command(flatten)]
+        recovery: RecoveryFingerprints,
     },
     /// Generate a fresh four-algorithm PEM keyset into `--out-dir`.
     /// Files: `{ed25519,mldsa,x25519,mlkem}.pem`, each mode 0600.
@@ -328,12 +333,28 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
+    #[command(flatten)]
+    recovery: RecoveryFingerprints,
+}
+
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
+struct RecoveryFingerprints {
     /// Independently retained fingerprint of the restored status history.
-    #[arg(long, value_parser = parse_history_fingerprint, requires = "expected_checkpoint_fingerprint")]
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint, requires = "expected_checkpoint_fingerprint")]
     expected_status_fingerprint: Option<[u8; 32]>,
     /// Independently retained fingerprint of the restored checkpoint history.
-    #[arg(long, value_parser = parse_history_fingerprint, requires = "expected_status_fingerprint")]
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint, requires = "expected_status_fingerprint")]
     expected_checkpoint_fingerprint: Option<[u8; 32]>,
+}
+
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+impl RecoveryFingerprints {
+    fn expected(self) -> Option<ExpectedHistoryFingerprints> {
+        self.expected_status_fingerprint
+            .zip(self.expected_checkpoint_fingerprint)
+            .map(|(status, checkpoint)| ExpectedHistoryFingerprints { status, checkpoint })
+    }
 }
 
 fn init_tracing() {
@@ -563,7 +584,15 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             deployment,
             publisher,
         } => nebula_withdrawals::verify(&snapshot, &deployment, &publisher),
-        Cmd::Run { config } => cmd_run(&config),
+        Cmd::Run {
+            config,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            recovery,
+        } => cmd_run(
+            &config,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            recovery.expected(),
+        ),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),
         Cmd::Stats { socket, query } => cmd_stats(&socket, &query.join(" ")),
@@ -610,8 +639,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         host_key_authorization,
         out,
         authority_time_socket,
-        expected_status_fingerprint,
-        expected_checkpoint_fingerprint,
+        recovery,
     } = request;
     use prudent_admission::agents::{
         nebula::{NebulaAgent, NebulaAgentConfig},
@@ -621,10 +649,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
         identity::PubkeyThumbprint,
     };
-    use prudent_mesh::daemon::{
-        nebula_reconcile,
-        trust_anchors::{verify_nebula_enrollment, ExpectedHistoryFingerprints},
-    };
+    use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
     use std::sync::Arc;
 
     let mut device = [0u8; 32];
@@ -650,15 +675,12 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         ));
     }
     let config = validate_config(&config)?;
-    let expected = expected_status_fingerprint
-        .zip(expected_checkpoint_fingerprint)
-        .map(|(status, checkpoint)| ExpectedHistoryFingerprints { status, checkpoint });
     let verified = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
         PubkeyThumbprint(device),
         clock,
-        expected,
+        recovery.expected(),
     ))?;
     let host_key = nebula_host_key::verify(
         &host_key_authorization,
@@ -780,13 +802,18 @@ fn publish_new_file(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 }
 
 #[cfg(all(unix, not(madsim)))]
-fn cmd_run(config_path: &std::path::Path) -> Result<(), DaemonError> {
+fn cmd_run(
+    config_path: &std::path::Path,
+    #[cfg(feature = "admission-trust")] expected: Option<ExpectedHistoryFingerprints>,
+) -> Result<(), DaemonError> {
+    #[cfg(not(feature = "admission-trust"))]
+    let expected = None;
     let cfg = validate_config(config_path)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
-    rt.block_on(run_daemon(config_path.to_path_buf(), cfg))
+    rt.block_on(run_daemon(config_path.to_path_buf(), cfg, expected))
 }
 
 #[cfg(not(all(unix, not(madsim))))]

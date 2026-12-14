@@ -318,7 +318,10 @@ For the first witnessed Nebula projection after a restore, supply both
 `prudent-meshd project-nebula-enrollment`. Use the matching pair kept by the
 operator outside the restored databases. Projection compares both histories
 before refreshing either source or writing a manifest or withdrawal record.
-Other writers must stay quiesced during the recovery check.
+For a native admission-gated mesh receiver, supply the same pair to
+`prudent-meshd run`. It checks the actual opened stores before refreshing
+either source or binding the listener. Other writers must stay quiesced
+until the recovery check completes.
 
 The command authenticates all records against the configured status pins
 and hashes one consistent snapshot. The digest covers the namespace,

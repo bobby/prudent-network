@@ -114,6 +114,8 @@ pub enum DaemonError {
     #[cfg(feature = "admission-trust")]
     #[error("checkpoint history differs from the independently retained fingerprint")]
     CheckpointHistoryFingerprintMismatch,
+    #[error("history restore requires admission trust and a configured admission snapshot")]
+    HistoryRestoreWithoutAdmissionSnapshot,
     #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
@@ -414,7 +416,11 @@ pub fn validate_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
 /// with [`runtime::RUNTIME_SHUTDOWN_BUDGET`], runs zeroize drops,
 /// returns `Ok(())`.
 #[cfg(all(unix, not(madsim)))]
-pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), DaemonError> {
+pub async fn run_daemon(
+    config_path: PathBuf,
+    cfg: DaemonConfig,
+    expected_history: Option<trust_anchors::ExpectedHistoryFingerprints>,
+) -> Result<(), DaemonError> {
     let worker_threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -497,7 +503,7 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         cfg.checkpoint_history.clone(),
         cfg.status_source,
         prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
-        None,
+        expected_history,
     )
     .await?;
 

@@ -586,6 +586,9 @@ fn build_admission(
     };
     let site_root = &authority.root;
     let Some(path) = snapshot_path else {
+        if expected.is_some() {
+            return Err(DaemonError::HistoryRestoreWithoutAdmissionSnapshot);
+        }
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
@@ -820,14 +823,10 @@ fn build_trust_mode(
     }
     #[cfg(not(feature = "admission-trust"))]
     {
-        let _ = (
-            authority,
-            snapshot,
-            history,
-            checkpoint_history,
-            time,
-            expected,
-        );
+        let _ = (authority, snapshot, history, checkpoint_history, time);
+        if expected.is_some() {
+            return Err(DaemonError::HistoryRestoreWithoutAdmissionSnapshot);
+        }
         if https.is_some() {
             return Err(super::config::ConfigError::HttpsStatusNeedsAdmissionSnapshot.into());
         }
