@@ -207,15 +207,10 @@ mod cose_atomic_tests {
     #[test]
     fn failing_builder_does_not_consume_sequence_or_append() {
         let log = InMemoryDisasterLog::new();
-        let before_hash = log
-            .head()
-            .unwrap()
-            .as_ref()
-            .map(DisasterLogEntry::canonical_hash);
         let err = log
             .append_with_links(&mut |seq, hash, previous| {
                 assert_eq!(seq, 0);
-                assert_eq!(hash, before_hash);
+                assert_eq!(hash, DisasterLogEntry::genesis_prev_hash());
                 assert!(previous.is_none());
                 Err(DisasterIssuerError::EmptyLog)
             })
@@ -223,13 +218,6 @@ mod cose_atomic_tests {
         assert!(matches!(err, DisasterIssuerError::EmptyLog));
         assert!(log.is_empty());
         assert_eq!(log.len(), 0);
-        assert_eq!(
-            log.head()
-                .unwrap()
-                .as_ref()
-                .map(DisasterLogEntry::canonical_hash),
-            before_hash
-        );
         assert_eq!(log.head().unwrap(), None);
     }
 }

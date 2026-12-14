@@ -1529,3 +1529,181 @@ fn durable_round_recovers_with_exact_prefix_and_rejects_replayed_issuance() {
     assert_eq!(batch.log_entries[1].envelope(), &issued_record.1);
     assert_eq!(batch.log_entries[1].entry(), &issued_record.0);
 }
+
+#[cfg(all(feature = "durable-status", unix, not(madsim)))]
+#[test]
+fn durable_round_recovers_from_process_exit_at_append_boundaries() {
+    use prudent_admission::disaster::{
+        log::{BuildLogEntry, SignedLogEntry},
+        DisasterLogFloor, SqliteDisasterLog,
+    };
+    use std::{path::PathBuf, process::Command};
+
+    const CHILD_PATH: &str = "PRUDENT_DISASTER_CRASH_DATABASE";
+    const CHILD_BOUNDARY: &str = "PRUDENT_DISASTER_CRASH_BOUNDARY";
+    const BEFORE_APPEND: i32 = 81;
+    const AFTER_COMMIT: i32 = 82;
+
+    struct CrashLog {
+        durable: SqliteDisasterLog,
+        boundary: i32,
+    }
+
+    impl DisasterLog for CrashLog {
+        fn head(&self) -> Result<Option<DisasterLogEntry>, DisasterIssuerError> {
+            self.durable.head()
+        }
+
+        fn append_with_links(
+            &self,
+            builder: &mut BuildLogEntry<'_>,
+        ) -> Result<u64, DisasterIssuerError> {
+            self.durable
+                .append_with_links(&mut |seq, previous_hash, previous| {
+                    let entry = builder(seq, previous_hash, previous)?;
+                    if self.boundary == BEFORE_APPEND {
+                        // The issuer has finished signing and the transaction owns the log head.
+                        std::process::exit(BEFORE_APPEND);
+                    }
+                    Ok(entry)
+                })?;
+            // SQLite committed. The issuer has yet to make its release decision.
+            std::process::exit(AFTER_COMMIT);
+        }
+
+        fn snapshot(&self) -> Result<Vec<SignedLogEntry>, DisasterIssuerError> {
+            self.durable.snapshot()
+        }
+    }
+
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let root = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: KeySetBytes::from(&site_secrets.public_keys()),
+    };
+    let round = [0xBB; 8];
+    let mut authorization = DisasterAuthorization {
+        issuance_id: [0x74; 16],
+        target: build_target(NOW_MS - 1),
+        site_did: site_did.clone(),
+        round_id: round,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    authorization.officer_signatures = officer_sigs_two_of_three(&authorization, &officer_signing);
+
+    if let Some(path) = std::env::var_os(CHILD_PATH).map(PathBuf::from) {
+        let boundary = std::env::var(CHILD_BOUNDARY).unwrap().parse().unwrap();
+        assert!(matches!(boundary, BEFORE_APPEND | AFTER_COMMIT));
+        let fingerprint = std::fs::read(path.with_extension("floor")).unwrap();
+        let durable = SqliteDisasterLog::open_existing(
+            &path,
+            root,
+            round,
+            DisasterLogFloor {
+                record_count: 1,
+                fingerprint: fingerprint.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+        let issuer = DisasterIssuer::new(
+            site_did,
+            site_secrets,
+            officer_set,
+            Arc::new(CrashLog { durable, boundary }),
+        );
+        let result = issuer.record_issuance(
+            authorization.issuance_id,
+            authorization.target,
+            authorization.officer_signatures,
+            vec![],
+            decision_at(NOW_MS),
+        );
+        panic!("child did not stop at the append boundary: {result:?}");
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crash-round.sqlite");
+    SqliteDisasterLog::initialize(&path, root.clone(), round).unwrap();
+    let open = |floor| {
+        Arc::new(SqliteDisasterLog::open_existing(&path, root.clone(), round, floor).unwrap())
+    };
+    let issuer = |log| {
+        DisasterIssuer::new(
+            site_did.clone(),
+            site_secrets.clone(),
+            officer_set.clone(),
+            log,
+        )
+    };
+    let floor = {
+        let log = open(DisasterLogFloor::EMPTY);
+        issuer(log.clone())
+            .open_round(round, NOW_MS - 100, vec![])
+            .unwrap();
+        log.recovery_floor().unwrap()
+    };
+    std::fs::write(path.with_extension("floor"), floor.fingerprint).unwrap();
+
+    let crash = |boundary: i32| {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "durable_round_recovers_from_process_exit_at_append_boundaries",
+            ])
+            .env(CHILD_PATH, &path)
+            .env(CHILD_BOUNDARY, boundary.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(boundary),
+            "unexpected child outcome: {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    };
+
+    crash(BEFORE_APPEND);
+    assert_eq!(open(floor).recovery_floor().unwrap(), floor);
+
+    crash(AFTER_COMMIT);
+    let log = open(floor);
+    assert_eq!(log.recovery_floor().unwrap().record_count, 2);
+    assert!(matches!(
+        issuer(log.clone()).record_issuance(
+            authorization.issuance_id,
+            authorization.target.clone(),
+            authorization.officer_signatures.clone(),
+            vec![],
+            decision_at(NOW_MS),
+        ),
+        Err(DisasterIssuerError::IssuanceAlreadyRecorded { sequence: 1 })
+    ));
+
+    // A fresh decision clock still cannot write an earlier issuance timestamp
+    // than the committed record recovered from the interrupted process.
+    authorization.issuance_id[0] ^= 1;
+    let new_signatures = officer_sigs_two_of_three(&authorization, &officer_signing);
+    assert!(matches!(
+        issuer(log.clone()).record_issuance(
+            authorization.issuance_id,
+            authorization.target,
+            new_signatures,
+            vec![],
+            decision_at(NOW_MS - 1),
+        ),
+        Err(DisasterIssuerError::RoundClockRegression)
+    ));
+    issuer(log.clone()).close_round(NOW_MS + 1, vec![]).unwrap();
+    let (batch, _) = build_batch(log.as_ref(), site_did, &site_secrets).unwrap();
+    assert_eq!(batch.log_entries.len(), 3);
+    let committed = batch.log_entries[1].entry();
+    assert_eq!(committed.timestamp, NOW_MS);
+    assert_eq!(committed.decode_issuance().unwrap().issuance_id, [0x74; 16]);
+}

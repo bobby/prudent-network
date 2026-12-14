@@ -40,7 +40,7 @@ use prudent_admission::disaster::{build_batch, DisasterIssuer, InMemoryDisasterL
 use prudent_admission::transparency::LogId;
 use prudent_admission::verifier::{TrustedRoot, Verifier, VerifierInput};
 use prudent_core::capability::{Scope, ScopeSet};
-use prudent_core::clock::{Clock, FixedClock};
+use prudent_core::clock::{Clock, DecisionTime, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
 use prudent_core::disaster::{
@@ -522,9 +522,8 @@ fn build_minimal_disaster_batch(
             issuance_id,
             target,
             vec![officer_sig],
-            now_ms,
             vec![],
-            now_ms,
+            DecisionTime::new(Arc::new(FixedClock::new(now_ms))),
         )
         .expect("record issuance");
     disaster_issuer
