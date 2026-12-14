@@ -2,6 +2,7 @@ package credentials
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
@@ -62,12 +63,41 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 		purpose, issuer string
 		seed            byte
 	}
+	memberEnvelope, err := decodeLoggedHybrid44(rust.Member, maxCarrierCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	member, err := DecodeMemberClaim(memberEnvelope.envelope.Payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := CapabilityDeltaClaim{
+		ID: [16]byte{0x62}, MemberID: member.ID, Issuer: member.Issuer,
+		Added: []string{"mesh.gateway"}, Removed: []string{"mesh.bootstrap"},
+		ValidFrom: now, ValidUntil: now + 4*statusValidityMS,
+		Status: StatusReference{URL: "https://d.example/status/1.cbor", Bucket: 1},
+	}
+	payload, err := delta.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ed, ml, _ := fixtureKeys(t, 0x96)
+	deltaEnvelope, err := cose.Sign(cose.Hybrid44, payload, "capability-delta", nil, ed, ml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deltaWire, err := deltaEnvelope.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	deltaCarrier := loggedFixtureBytes(loggedEnvelope{wire: deltaWire, size: 1})
 	artifacts := []artifact{
 		{rust.Member, "member-vc", "did:web:d.example", 0x96},
 		{rust.Chain[0], "x-site-trust", "did:web:a.example", 0x91},
 		{rust.Chain[1], "x-site-trust", "did:web:b.example", 0x92},
 		{rust.Chain[2], "x-site-trust", "did:web:c.example", 0x93},
 		{rust.Groups[0], "federation-group", "did:web:a.example", 0x91},
+		{deltaCarrier, "capability-delta", member.Issuer, 0x96},
 	}
 	keys := map[string]KeySet{}
 	var entries []loggedTestArtifact
@@ -83,22 +113,49 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 			t.Fatal(err)
 		}
 		ref := publicationStatusReference(t, item.purpose, logged.envelope.Payload)
-		payload, err := (StatusBucketClaim{
+		if ref.Index >= 8 {
+			t.Fatalf("fixture status index %d exceeds its bucket", ref.Index)
+		}
+		base := StatusBucketClaim{
 			Issuer: item.issuer, URL: ref.URL, Bucket: ref.Bucket, Size: 8,
 			IssuedAtMS: now, ValidUntilMS: now + statusValidityMS, Compressed: clear,
-		}).Encode()
-		if err != nil {
+		}
+		revoked := base
+		revoked.IssuedAtMS += 2_000
+		revoked.Generation = 1
+		var compressed bytes.Buffer
+		gzipper := gzip.NewWriter(&compressed)
+		if _, err := gzipper.Write([]byte{0x80 >> ref.Index}); err != nil {
 			t.Fatal(err)
 		}
-		status, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, signer, nil)
-		if err != nil {
+		if err := gzipper.Close(); err != nil {
 			t.Fatal(err)
 		}
-		wire, err := status.Encode()
-		if err != nil {
-			t.Fatal(err)
+		revoked.Compressed = compressed.Bytes()
+		renewed := base
+		renewed.Generation = 1
+		renewed.IssuedAtMS += 1_000
+		renewed.ValidUntilMS += statusValidityMS
+		for _, variant := range []struct {
+			prefix string
+			claim  StatusBucketClaim
+		}{
+			{"status", base}, {"revoked", revoked}, {"renewed", renewed},
+		} {
+			payload, err := variant.claim.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			status, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, signer, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire, err := status.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(fmt.Sprintf("%s-%d.cose", variant.prefix, i), wire)
 		}
-		write(fmt.Sprintf("status-%d.cose", i), wire)
 		entries = append(entries, loggedTestArtifact{item.wire, item.purpose, keyset})
 	}
 
@@ -114,6 +171,7 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 	write("checkpoint-floor.json", append(floorWire, '\n'))
 	write("checkpoint.note", note)
 	write("checkpoint-verifier-key.txt", []byte(key+"\n"))
+	write("delta.cbor", logged[5].encode())
 	presentation := Presentation{
 		Member: write("member.cbor", logged[0].encode()),
 		Groups: [][]byte{write("group.cbor", logged[4].encode())},
@@ -152,6 +210,12 @@ func publicationStatusReference(t *testing.T, purpose string, payload []byte) St
 		t.Fatal(err)
 	case "x-site-trust":
 		claim, err := DecodeXSiteClaim(payload)
+		if err == nil {
+			return claim.Status
+		}
+		t.Fatal(err)
+	case "capability-delta":
+		claim, err := DecodeCapabilityDeltaClaim(payload)
 		if err == nil {
 			return claim.Status
 		}
