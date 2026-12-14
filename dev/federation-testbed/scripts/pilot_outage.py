@@ -1,12 +1,13 @@
 """Cross-check the measured two-Site outage with the approved operating limits."""
 
+import pilot_time
 from pilot_evidence import (
     EVIDENCE, InputError, duration, object_fields, read_json, text_pattern, version_one,
 )
 
 SITES = ("a", "b")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
-MAX_RESULTS_BYTES = 4096
+MAX_RESULTS_BYTES = 16 * 1024
 
 
 def worksheet(approval_sha256):
@@ -16,6 +17,7 @@ def worksheet(approval_sha256):
         "window_ms": None,
         "window_evidence": None,
         "sites": {site: {"outcome": "missing", "evidence": None} for site in SITES},
+        "time": pilot_time.worksheet(),
     }
 
 
@@ -38,9 +40,9 @@ def check_site(row, allowed_uncertainty):
     return "pass"
 
 
-def summarize(path, approval_sha256, limits):
+def summarize(path, approval_sha256, limits, time_policies):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
-    object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence", "sites"},
+    object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence", "sites", "time"},
                   "outage results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
         raise InputError("outage results do not refer to the jointly approved pilot run")
@@ -59,6 +61,7 @@ def summarize(path, approval_sha256, limits):
     object_fields(results["sites"], set(SITES), "Site outage observations")
     outcomes = [check_site(results["sites"][site], limits["max_clock_uncertainty_ms"])
                 for site in SITES]
+    time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"])
     return {
         "window_ms": window,
         "window_result": window_result,
@@ -66,5 +69,7 @@ def summarize(path, approval_sha256, limits):
             "expected": len(SITES),
             **{key: outcomes.count(key) for key in ("pass", "missing", "network-mismatch", "clock-over-limit")},
         },
-        "outage_checks_pass": window_result == "pass" and all(outcome == "pass" for outcome in outcomes),
+        "time": time,
+        "outage_checks_pass": (window_result == "pass" and all(outcome == "pass" for outcome in outcomes)
+                               and time["time_checks_pass"]),
     }

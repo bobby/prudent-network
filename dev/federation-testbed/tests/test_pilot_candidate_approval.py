@@ -1,5 +1,6 @@
 """Exercise candidate approval and artifact substitution through the operator CLI."""
 
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
@@ -40,7 +41,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "retained_authority_max_age_ms": 30_000,
                 "max_clock_uncertainty_ms": 100,
             },
-            "site_time_sources": {"a": "synthetic-local-a", "b": "synthetic-local-b"},
+            "site_time_sources": {
+                "a": {"policy_sha256": "75" * 32, "max_holdover_ms": 3000},
+                "b": {"policy_sha256": "76" * 32, "max_holdover_ms": 6000},
+            },
             "site_privacy": {
                 "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
                 "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
@@ -81,7 +85,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         result = self.verify(approval, approval)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), prepared | {"matching_site_digests": 2})
-        for private in ("synthetic-private-topology", "synthetic-local-a", "synthetic-local-b",
+        for private in ("synthetic-private-topology", self.candidate["site_time_sources"]["a"]["policy_sha256"],
                         self.candidate["deployment"], str(self.directory), "candidate-private.json"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
@@ -142,14 +146,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertNotIn(str(self.directory), result.stderr)
 
     def test_prepare_rejects_missing_clock_source_and_invalid_bounds(self):
-        self.candidate["site_time_sources"]["b"] = " "
+        time_policy = self.candidate["site_time_sources"].pop("b")
         self.write_candidate()
         rejected = self.invoke("prepare")
         self.assertEqual(rejected.returncode, 2)
-        self.assertIn("both Sites need", rejected.stderr)
+        self.assertIn("invalid Site time policies", rejected.stderr)
         self.assertEqual(rejected.stdout, "")
 
-        self.candidate["site_time_sources"]["b"] = "synthetic-local-b"
+        self.candidate["site_time_sources"]["b"] = time_policy
+        for key, invalid in (("policy_sha256", "0" * 64), ("max_holdover_ms", True)):
+            good = time_policy[key]
+            time_policy[key] = invalid
+            self.write_candidate()
+            rejected = self.invoke("prepare")
+            self.assertEqual(rejected.returncode, 2, rejected.stderr)
+            self.assertIn("invalid Site time policy digest or holdover limit", rejected.stderr)
+            self.assertEqual(rejected.stdout, "")
+            time_policy[key] = good
         limits = self.candidate["operating_limits"]
         for field, value, reason in (
             ("retained_authority_max_age_ms", limits["signed_status_max_age_ms"] + 1, "retained authority bound"),
@@ -236,6 +249,30 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "uplinks_disconnected": True, "cellular_disconnected": True,
                 "local_service_reachable": True, "clock_uncertainty_ms": 100,
             }
+        fail_closed = {"new_access": False, "existing_traffic": False,
+                       "issuance": False, "local_withdrawal": True}
+        for site in ("a", "b"):
+            policy = self.candidate["site_time_sources"][site]
+            cap = policy["max_holdover_ms"]
+            examples = {
+                "holdover": (cap, 100, False, {"new_access": True, "existing_traffic": True}),
+                "holdover-expired": (cap + 1, 100, False, fail_closed),
+                "uncertainty-exceeded": (cap, 101, False, fail_closed),
+                "clock-discontinuity": (None, None, False, fail_closed),
+                "restart-without-time": (None, None, False, {
+                    "new_access": False, "issuance": False, "local_withdrawal": True,
+                }),
+                "fresh-time-recovery": (1, 90, True, {"new_access": True, "withdrawn_access": False}),
+            }
+            self.assertEqual(set(self.outage["time"][site]), set(examples))
+            for case, (age, width, renewed, probes) in examples.items():
+                self.assertEqual(self.outage["time"][site][case], {"outcome": "missing", "evidence": None})
+                self.outage["time"][site][case] = {
+                    "outcome": "observed", "evidence": "ev-9802",
+                    "observed_policy_sha256": policy["policy_sha256"],
+                    "observation_age_upper_ms": age, "clock_uncertainty_ms": width,
+                    "new_observation": renewed, "probes": probes.copy(),
+                }
         self.write_outage()
         worksheet = self.invoke("privacy-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
@@ -283,6 +320,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["review_checks_pass"])
         self.assertTrue(summary["outage"]["outage_checks_pass"])
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
+        self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
@@ -290,7 +328,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
         approval = self.prepare()["approval_sha256"]
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
-                        "ev-9800", "ev-9801", str(self.outage_file), "ev-9901", "ev-9904",
+                        "ev-9800", "ev-9801", "ev-9802", str(self.outage_file),
+                        self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
             self.assertNotIn(private, result.stdout + result.stderr)
@@ -346,6 +385,56 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(summary["review_checks_pass"])
                 self.assertEqual(summary["outage"]["sites"][failure], 1)
                 self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_rejects_time_policy_drift_and_missing_site_evidence(self):
+        options, _, _ = self.prepare_review()
+        self.outage["time"]["a"]["holdover"]["observed_policy_sha256"] = (
+            self.candidate["site_time_sources"]["b"]["policy_sha256"]
+        )
+        self.outage["time"]["b"]["restart-without-time"] = {"outcome": "missing", "evidence": None}
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["review_checks_pass"])
+        self.assertEqual(summary["outage"]["sites"]["pass"], 2)
+        self.assertEqual(summary["outage"]["time"]["policy-drift"], 1)
+        self.assertEqual(summary["outage"]["time"]["missing"], 1)
+        self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_requires_independent_time_boundaries_and_fresh_recovery(self):
+        options, _, _ = self.prepare_review()
+        time = deepcopy(self.outage["time"])
+        cap = self.candidate["site_time_sources"]["a"]["max_holdover_ms"]
+        for case, changed, result_type in (
+            ("holdover", {"new_observation": True}, "time-boundary-unproven"),
+            ("holdover-expired", {"observation_age_upper_ms": cap}, "time-boundary-unproven"),
+            ("holdover-expired", {"clock_uncertainty_ms": 101}, "time-boundary-unproven"),
+            ("uncertainty-exceeded", {"observation_age_upper_ms": cap + 1}, "time-boundary-unproven"),
+            ("fresh-time-recovery", {"new_observation": False}, "time-boundary-unproven"),
+            ("fresh-time-recovery", {"probes": {"new_access": True, "withdrawn_access": True}}, "unexpected-access"),
+            ("clock-discontinuity", {"probes": {"new_access": False, "existing_traffic": True,
+                                                 "issuance": False, "local_withdrawal": True}}, "unexpected-access"),
+        ):
+            with self.subTest(case=case, changed=changed):
+                self.outage["time"] = deepcopy(time)
+                self.outage["time"]["a"][case].update(changed)
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertFalse(summary["review_checks_pass"])
+                self.assertEqual(summary["outage"]["time"][result_type], 1)
+
+    def test_review_rejects_malformed_time_cases(self):
+        options, _, _ = self.prepare_review()
+        self.outage["time"]["b"]["clock-discontinuity"]["clock_uncertainty_ms"] = 0
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("must leave both measurements null", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("ev-9802", result.stderr)
 
     def test_review_rejects_route_observation_longer_than_measured_overlap(self):
         options, delivery, _ = self.prepare_review()

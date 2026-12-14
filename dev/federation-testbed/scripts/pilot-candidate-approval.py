@@ -11,6 +11,7 @@ import sys
 
 import pilot_outage
 import pilot_privacy
+import pilot_time
 from pilot_evidence import (
     SHA256, InputError, duration, invalid_constant, object_fields, read_json,
     text_pattern, unique_object, version_one,
@@ -18,7 +19,6 @@ from pilot_evidence import (
 
 MAX_CHECK_REPORT_BYTES = 64 * 1024
 MAX_PRIVATE_RECORD_CHARS = 64 * 1024
-MAX_TIME_SOURCE_CHARS = 512
 GIT_TREE = re.compile(r"[0-9a-f]{40}")
 
 
@@ -34,11 +34,7 @@ def candidate_from(path):
     if (not isinstance(private_record, str) or len(private_record) > MAX_PRIVATE_RECORD_CHARS
             or not private_record.strip()):
         raise InputError("missing or overlong private candidate record")
-    sources = candidate["site_time_sources"]
-    object_fields(sources, {"a", "b"}, "Site time sources")
-    if any(not isinstance(source, str) or len(source) > MAX_TIME_SOURCE_CHARS
-           or not source.strip() for source in sources.values()):
-        raise InputError("both Sites need a bounded time source description")
+    pilot_time.validate_site_policies(candidate["site_time_sources"])
     limits = candidate["operating_limits"]
     object_fields(limits, {"planned_outage_ms", "signed_status_max_age_ms",
                            "retained_authority_max_age_ms", "max_clock_uncertainty_ms"}, "operating limits")
@@ -78,7 +74,7 @@ def candidate_binding(args):
     limits = candidate["operating_limits"] | {
         "minimum_isolation_ms": deadlines["outage-isolated"]["observation"],
     }
-    return binding, limits, candidate["site_privacy"]
+    return binding, limits, candidate
 
 
 def verify_site_digests(args, binding):
@@ -120,10 +116,10 @@ def validated_plan(kind, path, *arguments):
     return digest, plan
 
 
-def review_evidence(args, binding, limits, policies):
+def review_evidence(args, binding, limits, candidate):
     approval = binding["approval_sha256"]
-    outage = pilot_outage.summarize(args.outage_results, approval, limits)
-    privacy = pilot_privacy.summarize(args.privacy_results, approval, policies)
+    outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"])
+    privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
     maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
     common = ("--approval-sha256", approval)
     delivery_pass, delivery = check_report(
@@ -177,7 +173,7 @@ def main(argv=None):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        binding, limits, policies = candidate_binding(args)
+        binding, limits, candidate = candidate_binding(args)
         if args.command == "prepare":
             status, report = 0, binding
         else:
@@ -187,9 +183,9 @@ def main(argv=None):
             elif args.command == "outage-worksheet":
                 status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
             elif args.command == "privacy-worksheet":
-                status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], policies)
+                status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
             else:
-                status, report = review_evidence(args, binding, limits, policies)
+                status, report = review_evidence(args, binding, limits, candidate)
     except InputError as error:
         print(f"invalid pilot candidate approval: {error}", file=sys.stderr)
         return 2

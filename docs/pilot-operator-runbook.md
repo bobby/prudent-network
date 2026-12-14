@@ -239,7 +239,14 @@ and status authority changes in the field acceptance record.
    Use the [outage worksheet](pilot-field-acceptance.md#record-the-measured-two-site-outage)
    to capture the shared disconnection interval, each Site's local connectivity
    and both clock uncertainty bounds.
-2. Use an unexpired certificate as a control against a certificate that expires
+2. At each Site, compare the running issuer and receiver clock configuration
+   with the approved time policy digest. Test source loss within holdover,
+   crossing each approved time bound, clock discontinuity, a restart
+   without time, and recovery with a new authenticated observation. Use
+   the [time cases](pilot-field-acceptance.md#verify-the-time-policy-at-each-site)
+   in the same worksheet. Verify both established and new traffic where
+   the case calls for them.
+3. Use an unexpired certificate as a control against a certificate that expires
    during publisher loss. Measure authorization and traffic outcomes against
    the approved time policy. Publish a withdrawal while one site is isolated.
    Keep the Site's local application path available when isolating its
@@ -248,7 +255,7 @@ and status authority changes in the field acceptance record.
    On reconnect, measure time to apply and time until established and fresh
    access are denied. Confirm unaffected local traffic at each stage.
    [Isolated receiver rehearsal](../dev/federation-testbed/README.md#verify-snapshots-distributed-between-hosts)
-3. If delivery, effective denial, or correspondent verification fails, stop
+4. If delivery, effective denial, clock enforcement, or correspondent verification fails, stop
    expanding the trial and preserve the last applied receiver blocklists.
    Keep observations for the second operator and reviewer in restricted
    storage. The [field record](pilot-field-acceptance.md) defines what to share.

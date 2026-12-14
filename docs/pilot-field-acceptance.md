@@ -31,9 +31,19 @@ All durations are in integer milliseconds.
 | `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the commit and separate app, device and relay artifact hashes in the private record. |
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
 | `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
-| `site_time_sources` | An object with strings `a` and `b`. Each operator records the approved time source and what they will check when the Site loses access to it. Use at most 512 characters per Site. |
+| `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
+
+Each Site's private time policy identifies its approved sources and operator
+ownership, the clock profile actually used by the issuer and each receiver,
+the uncertainty and holdover limits, and behavior on source loss, clock
+discontinuity, and restart. Include enough configuration evidence for the
+second operator to reproduce the clock checks on the deployed versions.
+Record which devices enforce the time bounds and how affected traffic is
+stopped. Both operators review the policy files before approving the
+candidate. Keep source addresses, keys, device identifiers, and policy files
+in restricted storage.
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
 and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
@@ -177,8 +187,56 @@ The joint review compares the shared outage interval with the approved
 minimum isolation observation and planned outage cap. It rejects isolation
 route observations longer than the shared interval and requires both Site
 observations to meet the approved clock uncertainty bound. Keep the source
-measurements private. The separate expiry, clock-change and recovery drills
-still require observations of authority and traffic outcomes.
+measurements private.
+
+### Verify the time policy at each Site
+
+The outage worksheet also contains a `time` object with six cases for each
+Site. Exercise them with synthetic members on the approved deployment.
+Record the actual time evidence from the issuer and affected receivers and
+test the access paths defined in the private policy. Use current credentials
+and signed status whose original validity covers the trial. This helps
+distinguish a clock decision from independent credential or status expiry.
+Record the clock and traffic evidence under a restricted reference. Apply
+clock changes only to approved test hosts.
+
+| Case | Required time observation | Required `probes` booleans |
+| --- | --- | --- |
+| `holdover` | Disconnect the time sources. The original authenticated observation remains within both approved limits, with no replacement observation. | `new_access: true`, `existing_traffic: true` |
+| `holdover-expired` | With the sources still unavailable, observe an age upper bound above `max_holdover_ms` while uncertainty stays within its limit. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
+| `uncertainty-exceeded` | Observe uncertainty above its bound while the age upper bound is still within the holdover limit. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
+| `clock-discontinuity` | Introduce a discontinuity that leaves the authority path without a trustworthy time interval. | `new_access: false`, `existing_traffic: false`, `issuance: false`, `local_withdrawal: true` |
+| `restart-without-time` | Restart the relevant receiver and issuance service without fresh usable time. Verify the startup policy with the same credentials and retained authority. | `new_access: false`, `issuance: false`, `local_withdrawal: true` |
+| `fresh-time-recovery` | Restore the approved sources and observe a new authenticated sample within both limits. Recheck a retained member and a device withdrawn before recovery. | `new_access: true`, `withdrawn_access: false` |
+
+For an observed case, record `"outcome":"observed"`, its opaque `evidence`
+reference, and `observed_policy_sha256` for the actual Site time policy used
+in that case. Record the measured upper age as `observation_age_upper_ms`,
+the maximum interval width as `clock_uncertainty_ms`, and the observed
+traffic and authority outcomes as `probes`. At the expiry and uncertainty
+boundaries, record the rejected bounds from the underlying measurement.
+For `clock-discontinuity` and `restart-without-time`, supply null for both
+measurements. Set `new_observation` to true only when a newly authenticated
+observation was obtained, as required for `fresh-time-recovery`.
+
+For a failed case without complete measurements, use `"outcome":"failed"`
+with its evidence reference. Leave an unobserved case at
+`"outcome":"missing"`. The joint review requires all cases at both Sites
+and reports aggregate counts for policy drift, missing or failed cases,
+unproven time boundaries, and unexpected access. A passing report requires
+the underlying field observations and policy provenance to be reviewed.
+
+For Prudent builds that expose the private operator time endpoint, retain
+the original observation before disconnecting its sources. Sample the same
+boot clock at the boundary and derive the age upper bound from the oldest
+contributing receipt, including clock resolution and the approved drift.
+The uncertainty is the width of the projected interval at that observation,
+including the approved drift. Keep those inputs with the private evidence.
+A stock Nebula receiver's ordinary host-clock reading alone does not
+establish the authenticated interval or prove that the receiver enforced it.
+Record failures or missing evidence when a deployed receiver cannot
+demonstrate the expected outcome.
+
 
 ## Record privacy and retention at each Site
 
@@ -519,7 +577,8 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   > pilot-evidence-summary.json
 ```
 
-The command returns 0 if all four checks pass, 1 for incomplete or failed
+The command returns 0 if privacy, outage including the time cases, delivery,
+and withdrawal pass, 1 for incomplete or failed
 observations, and 2 for invalid approvals or inputs. For valid inputs the
 summary contains four aggregate reports. Use the worksheets and individual
 checkers to diagnose invalid evidence. Recovery and independent review still
