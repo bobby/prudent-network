@@ -89,6 +89,8 @@ fn main() {
         vec![opening.entry().clone(), issue.clone(), close.clone()],
         &root,
     );
+    #[cfg(all(feature = "durable-status", unix))]
+    emit_prefix_floors(&dir, &good, &KeySetBytes::from(&keys));
     let log = InMemoryDisasterLog::new();
     for record in &good.log_entries {
         log.append_with_links(&mut |_, _, _| {
@@ -217,4 +219,40 @@ fn main() {
         }
         fs::write(dir.join(format!("{name}.cbor")), item.encode().unwrap()).unwrap();
     }
+}
+
+#[cfg(all(feature = "durable-status", unix))]
+fn emit_prefix_floors(dir: &Path, batch: &DisasterBatch, keys: &KeySetBytes) {
+    use prudent_admission::disaster::{DisasterLogFloor, SqliteDisasterLog};
+
+    let protected = tempfile::tempdir().unwrap();
+    let path = protected.path().join("round.sqlite");
+    let root = TrustedRoot {
+        site: batch.site_did.clone(),
+        root_pubkeys: keys.clone(),
+    };
+    SqliteDisasterLog::initialize(&path, root.clone(), batch.round_id).unwrap();
+    let store =
+        SqliteDisasterLog::open_existing(&path, root, batch.round_id, DisasterLogFloor::EMPTY)
+            .unwrap();
+    let mut floors = vec![store.recovery_floor().unwrap()];
+    for record in &batch.log_entries {
+        store
+            .append_with_links(&mut |_, _, _| {
+                Ok((record.entry().clone(), record.envelope().clone()))
+            })
+            .unwrap();
+        floors.push(store.recovery_floor().unwrap());
+    }
+    let mut text = String::new();
+    for floor in floors {
+        use std::fmt::Write as _;
+
+        write!(&mut text, "{} ", floor.record_count).unwrap();
+        for byte in floor.fingerprint {
+            write!(&mut text, "{byte:02x}").unwrap();
+        }
+        text.push('\n');
+    }
+    fs::write(dir.join("recovery-floors.txt"), text).unwrap();
 }

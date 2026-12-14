@@ -186,5 +186,7 @@ interval. [Disaster authorization fixtures](../../spec/vectors/disaster-authoriz
 The disaster reconciliation witness authenticates the signed checkpoint,
 the private receipt and each original signed record. Go reproduces the
 complete positive batch and all inclusion receipts, and rejects invalid
-links, duplicate issuances and receipt changes.
+links, duplicate issuances and receipt changes. Go also reproduces the
+recovery fingerprints emitted by the protected SQLite log and checks the
+retained signed prefix before accepting a recovered suffix.
 [Disaster reconciliation fixtures](../../spec/vectors/disaster-batch/README.md)

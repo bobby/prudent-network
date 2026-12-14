@@ -22,8 +22,14 @@ test checks the same rejection cases through the receipt verification API.
 The receipt attests to the recorded history and leaves current admission
 authority to the separate authorization verifier.
 
+The protected SQLite log emits `recovery-floors.txt` after provisioning and
+after each append in the valid round. Each line records the record count
+and the fingerprint of its exact original signed prefix in hex. Go
+independently verifies these floors and rejects shortened or divergent
+recovery histories.
+
 ```sh
 cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
-cargo run --locked -p prudent-admission --example gen-disaster-batch-vectors
+cargo run --locked -p prudent-admission --features durable-status --example gen-disaster-batch-vectors
 go -C crates/reference-impl-go test -mod=readonly ./credentials -run '^TestIndependentDisasterBatch$'
 ```

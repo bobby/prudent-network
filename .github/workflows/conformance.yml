@@ -257,7 +257,7 @@ jobs:
       - name: Disaster authorization and reconciliation witness regeneration
         run: |
           cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
-          cargo run --locked -p prudent-admission --example gen-disaster-batch-vectors
+          cargo run --locked -p prudent-admission --features durable-status --example gen-disaster-batch-vectors
       - name: Verify and regenerate the RFC 10049 probe witnesses
         # The full Go race suite above checks the same locked witnesses.
         run: |

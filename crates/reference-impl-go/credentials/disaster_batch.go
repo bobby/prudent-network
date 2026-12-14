@@ -119,70 +119,93 @@ func VerifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log Creden
 }
 
 func (batch *DisasterBatch) verifyEntries(keys KeySet) error {
-	previous := disasterGenesis
-	timestamp := batch.Opened
-	seen := make(map[[16]byte]struct{}, len(batch.records)-2)
-	for i, record := range batch.records {
-		envelope, err := cose.Decode(record, cose.Sign1, maxDisasterRecord)
-		if err != nil {
-			return errors.Join(ErrDisasterBatch, err)
-		}
-		if !disasterEdPoints(keys.Ed25519[:], envelope.EdSignature) {
-			return ErrDisasterBatch
-		}
-		if err := envelope.Verify("disaster-log-entry", nil, keys.Ed25519[:], nil); err != nil {
-			return errors.Join(ErrDisasterBatch, err)
-		}
-		entry, err := decodeDisasterLogEntry(envelope.Payload)
-		if err != nil {
-			return errors.Join(ErrDisasterBatch, err)
-		}
-		if entry.seq != uint64(i) || entry.previous != previous || entry.round != batch.Round ||
-			entry.timestamp < timestamp || entry.timestamp > batch.Closed {
-			return ErrDisasterBatch
-		}
-		switch i {
-		case 0:
-			if !entry.isRoundOpen() || entry.timestamp != batch.Opened {
-				return ErrDisasterBatch
-			}
-		case len(batch.records) - 1:
-			if entry.kind != "round_close" || len(entry.payload) != 0 || entry.timestamp != batch.Closed {
-				return ErrDisasterBatch
-			}
-		default:
-			if err := batch.verifyIssuance(entry, keys, seen); err != nil {
-				return err
-			}
-		}
-		previous = sha256.Sum256(envelope.Payload)
-		timestamp = entry.timestamp
+	history, err := verifyDisasterRoundLog(batch.records, batch.Site, keys, batch.Round)
+	if err != nil {
+		return err
 	}
-	if previous != batch.Head {
+	if !history.closed || history.opened != batch.Opened || history.timestamp != batch.Closed || history.head != batch.Head {
 		return ErrDisasterBatch
 	}
+	batch.IssuanceIDs = history.issuanceIDs
 	return nil
 }
 
-func (batch *DisasterBatch) verifyIssuance(entry disasterLogEntry, keys KeySet, seen map[[16]byte]struct{}) error {
-	if entry.kind != "issuance" {
-		return ErrDisasterBatch
+type disasterRoundHistory struct {
+	head              [32]byte
+	opened, timestamp uint64
+	closed            bool
+	issuanceIDs       [][16]byte
+}
+
+func verifyDisasterRoundLog(records [][]byte, site string, keys KeySet, round [8]byte) (disasterRoundHistory, error) {
+	if len(records) > maxDisasterRecords || !validDID(site) {
+		return disasterRoundHistory{}, ErrDisasterBatch
 	}
+	history := disasterRoundHistory{head: disasterGenesis}
+	seen := make(map[[16]byte]struct{}, len(records))
+	for i, record := range records {
+		envelope, err := cose.Decode(record, cose.Sign1, maxDisasterRecord)
+		if err != nil {
+			return disasterRoundHistory{}, errors.Join(ErrDisasterBatch, err)
+		}
+		if !disasterEdPoints(keys.Ed25519[:], envelope.EdSignature) {
+			return disasterRoundHistory{}, ErrDisasterBatch
+		}
+		if err := envelope.Verify("disaster-log-entry", nil, keys.Ed25519[:], nil); err != nil {
+			return disasterRoundHistory{}, errors.Join(ErrDisasterBatch, err)
+		}
+		entry, err := decodeDisasterLogEntry(envelope.Payload)
+		if err != nil {
+			return disasterRoundHistory{}, errors.Join(ErrDisasterBatch, err)
+		}
+		if entry.seq != uint64(i) || entry.previous != history.head || entry.round != round ||
+			entry.timestamp < history.timestamp || history.closed {
+			return disasterRoundHistory{}, ErrDisasterBatch
+		}
+		switch {
+		case i == 0:
+			if !entry.isRoundOpen() {
+				return disasterRoundHistory{}, ErrDisasterBatch
+			}
+			history.opened = entry.timestamp
+		case entry.kind == "round_close":
+			if len(entry.payload) != 0 {
+				return disasterRoundHistory{}, ErrDisasterBatch
+			}
+			history.closed = true
+		case entry.kind == "issuance":
+			id, err := verifyLoggedDisasterIssuance(entry, site, keys)
+			if err != nil {
+				return disasterRoundHistory{}, err
+			}
+			if _, exists := seen[id]; exists {
+				return disasterRoundHistory{}, ErrDisasterBatch
+			}
+			seen[id] = struct{}{}
+			history.issuanceIDs = append(history.issuanceIDs, id)
+		default:
+			return disasterRoundHistory{}, ErrDisasterBatch
+		}
+		history.head = sha256.Sum256(envelope.Payload)
+		history.timestamp = entry.timestamp
+	}
+	if !history.closed && len(records) == maxDisasterRecords {
+		return disasterRoundHistory{}, ErrDisasterBatch
+	}
+	return history, nil
+}
+
+func verifyLoggedDisasterIssuance(entry disasterLogEntry, site string, keys KeySet) ([16]byte, error) {
 	auth, err := decodeDisasterAuthorization(entry.payload)
 	if err != nil {
-		return errors.Join(ErrDisasterBatch, err)
+		return [16]byte{}, errors.Join(ErrDisasterBatch, err)
 	}
-	if auth.Site != batch.Site || auth.Round != entry.round || entry.timestamp < auth.ValidFrom ||
+	if auth.Site != site || auth.Round != entry.round || entry.timestamp < auth.ValidFrom ||
 		entry.timestamp >= auth.ValidUntil || auth.ValidUntil-auth.ValidFrom > maxDisasterValidity {
-		return ErrDisasterBatch
-	}
-	if _, exists := seen[auth.ID]; exists {
-		return ErrDisasterBatch
+		return [16]byte{}, ErrDisasterBatch
 	}
 	if err := auth.verifySiteRoot(keys); err != nil {
-		return err
+		return [16]byte{}, err
 	}
-	seen[auth.ID] = struct{}{}
-	batch.IssuanceIDs = append(batch.IssuanceIDs, auth.ID)
-	return nil
+	return auth.ID, nil
 }
