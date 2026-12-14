@@ -20,6 +20,19 @@ pub enum OfferError {
     #[error("offer payload decode failed: {0}")]
     PayloadDecode(#[from] CredentialError),
 
+    #[error("offline offer requires a configured deployment and a trusted direct Site issuer")]
+    DeploymentPolicy,
+    #[error("offline offer does not carry a Member VC issued by the offer's Site")]
+    CredentialIssuerMismatch,
+    #[error("offline offer carries a credential for a different device")]
+    CredentialDeviceMismatch,
+    #[error("offline offer's logged credential could not be decoded: {0}")]
+    LoggedCredential(#[from] prudent_core::transparency::BundleError),
+    #[error("offline offer's member signature failed: {0}")]
+    MemberSignature(#[from] prudent_core::codec::cose::EnvelopeError),
+    #[error("offline offer's retained membership evidence failed: {0}")]
+    Membership(#[from] crate::verifier::VerifierError),
+
     /// The offer's `issuer_did` doesn't match the DID the caller
     /// pinned for the expected issuer pubkey. Defends against an
     /// offer that's validly signed by some Site but a *different*

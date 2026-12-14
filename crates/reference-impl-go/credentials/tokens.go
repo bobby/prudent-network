@@ -196,6 +196,19 @@ func (claim *OfflineOfferClaim) Encode() ([]byte, error) {
 // VerifyOfflineOffer checks the signed delivery claim. Redemption still
 // requires a replay check and separate validation of the embedded credential.
 func VerifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64) (*OfflineOfferClaim, error) {
+	return verifyOfflineOffer(wire, issuer, edPublic, now, nil)
+}
+
+// VerifyOfflineOfferForAudience checks the delivery signature against a
+// provisioned deployment. The credential and redemption require separate checks.
+func VerifyOfflineOfferForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*OfflineOfferClaim, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
+	return verifyOfflineOffer(wire, issuer, edPublic, now, audience[:])
+}
+
+func verifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64, binding []byte) (*OfflineOfferClaim, error) {
 	env, err := cose.Decode(wire, cose.Sign1, maxOfferEnvelope)
 	if err != nil {
 		return nil, err
@@ -207,7 +220,7 @@ func VerifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64)
 	if claim.Issuer != issuer {
 		return nil, ErrIssuer
 	}
-	if err := env.Verify("offline-offer", nil, edPublic, nil); err != nil {
+	if err := env.Verify("offline-offer", binding, edPublic, nil); err != nil {
 		return nil, err
 	}
 	if now > claim.ExpiresAt {

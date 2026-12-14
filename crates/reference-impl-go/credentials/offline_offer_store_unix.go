@@ -140,6 +140,54 @@ func (store *OfflineOfferStore) Redeem(wire []byte, issuer string, key [32]byte,
 // successful commit can withhold the credential but cannot erase the claim.
 func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [32]byte,
 	clock func() (roughtime.Interval, error)) (*OfflineOfferClaim, error) {
+	return store.redeemWithTime(clock, func(start roughtime.Interval) (*OfflineOfferClaim, *VerifiedMembership, error) {
+		claim, err := VerifyOfflineOffer(wire, issuer, key[:], start.LatestMS)
+		return claim, nil, err
+	})
+}
+
+// RedeemForDeploymentWithTime authenticates the delivery offer, exact device
+// and logged direct membership before recording the issuer's single-use claim.
+// Configure sources from independently retained status and checkpoint history.
+func (store *OfflineOfferStore) RedeemForDeploymentWithTime(wire []byte, issuer string, device [32]byte,
+	verifier *MembershipVerifier, sources MembershipSources,
+	clock func() (roughtime.Interval, error)) (*OfflineOfferClaim, error) {
+	if verifier == nil || verifier.audience == nil {
+		return nil, ErrMembershipPolicy
+	}
+	root, ok := verifier.roots[issuer]
+	if !ok {
+		return nil, ErrMembershipPolicy
+	}
+	return store.redeemWithTime(clock, func(start roughtime.Interval) (*OfflineOfferClaim, *VerifiedMembership, error) {
+		offer, err := VerifyOfflineOfferForAudience(wire, issuer, root.Ed25519[:], start.LatestMS, *verifier.audience)
+		if err != nil {
+			return nil, nil, err
+		}
+		if start.LatestMS >= offer.ExpiresAt {
+			return nil, nil, ErrTime
+		}
+		logged, err := decodeLoggedHybrid44(offer.Credential, maxOfferCredential)
+		if err != nil {
+			return nil, nil, err
+		}
+		claim, err := DecodeMemberClaim(logged.envelope.Payload)
+		if err != nil {
+			return nil, nil, err
+		}
+		if claim.Issuer != issuer || claim.Thumbprint != device {
+			return nil, nil, ErrCredentialReference
+		}
+		member, err := verifier.verifyPresentation(Presentation{Member: offer.Credential}, nil, sources, start.EarliestMS)
+		if err != nil {
+			return nil, nil, err
+		}
+		return offer, &member, nil
+	})
+}
+
+func (store *OfflineOfferStore) redeemWithTime(clock func() (roughtime.Interval, error),
+	authenticate func(roughtime.Interval) (*OfflineOfferClaim, *VerifiedMembership, error)) (*OfflineOfferClaim, error) {
 	if clock == nil {
 		return nil, ErrTime
 	}
@@ -150,7 +198,7 @@ func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [
 	if start.EarliestMS > start.LatestMS {
 		return nil, ErrTime
 	}
-	claim, err := VerifyOfflineOffer(wire, issuer, key[:], start.LatestMS)
+	claim, member, err := authenticate(start)
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +216,12 @@ func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [
 			return ErrTime
 		}
 		previous = at
+		if member != nil {
+			if err := member.CheckTime(at.EarliestMS); err != nil {
+				return err
+			}
+			return member.CheckTime(at.LatestMS)
+		}
 		return nil
 	}
 	if err := check(); err != nil {

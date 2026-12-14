@@ -281,6 +281,9 @@ impl AuthenticatedMembership {
     pub fn check_time(&self) -> Result<u64, VerifierError> {
         self.validity.check()
     }
+    pub(crate) fn check_interval(&self) -> Result<TimeInterval, VerifierError> {
+        self.validity.check_interval()
+    }
     pub fn authority_valid_until(&self) -> u64 {
         self.authority_valid_until
     }

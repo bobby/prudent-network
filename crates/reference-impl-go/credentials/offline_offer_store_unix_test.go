@@ -4,6 +4,7 @@ package credentials
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
 var offlineOfferFixtureStoreID = [32]byte(bytes.Repeat([]byte{0xb3}, 32))
@@ -111,6 +113,128 @@ func TestOfflineOfferCommitSurvivesWorkerExit(t *testing.T) {
 	}
 	if _, err := store.Redeem(otherWire, offer.Issuer, keys.Ed25519, federationFixtureTime); err != nil {
 		t.Fatalf("another issuer's offer with the same ID: %v", err)
+	}
+}
+
+func TestOfflineOfferDeploymentChecksBeforeDurableRedemption(t *testing.T) {
+	const now = issuerTestTime
+	const statusDeadline = now + 10_000
+	audience := repeatedBytes32(0x31)
+	otherAudience := audience
+	otherAudience[31] ^= 1
+	key, _, keys := fixtureKeys(t, 0x50)
+	member, err := os.ReadFile(filepath.Join("../../../spec/vectors/reaffirmation/positive", "deployment-member.cbor"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := decodeReaffirmingMember(member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged, pin, receipt, _, _ := signedLoggedTestCorpusBinding(t, now, []loggedTestArtifact{
+		{loggedFixtureBytes(loggedEnvelope{wire: member, size: 1}), "member-vc", keys},
+	}, audience[:])
+	verifier, err := NewMembershipVerifier(map[string]KeySet{claim.Issuer: keys}, pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreign, err := verifier.WithAdmissionAudience(otherAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err = verifier.WithAdmissionAudience(audience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bits bytes.Buffer
+	zip := gzip.NewWriter(&bits)
+	if _, err := zip.Write(make([]byte, claim.Status.Index/8+1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zip.Close(); err != nil {
+		t.Fatal(err)
+	}
+	status := StatusBucketClaim{
+		Issuer: claim.Issuer, URL: claim.Status.URL, Bucket: claim.Status.Bucket,
+		Size: claim.Status.Index + 1, IssuedAtMS: now, ValidUntilMS: statusDeadline, Compressed: bits.Bytes(),
+	}
+	payload, err := status.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := cose.Sign(cose.Sign1, payload, "status-bucket", nil, key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	statusWire, err := env.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sources := NewMembershipSources(
+		func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
+			if ref != receipt.Reference() {
+				return transparency.CheckpointReceipt{}, ErrCredentialReceipt
+			}
+			return receipt, nil
+		},
+		func(issuer string, ref StatusReference, at uint64) (StatusObservation, error) {
+			return VerifyStatusBucket(statusWire, issuer, ref, keys.Ed25519, at, nil)
+		},
+	)
+	offer := OfflineOfferClaim{
+		Issuer: claim.Issuer, Credential: loggedFixtureBytes(logged[0]),
+		ID: [16]byte{0x73}, ExpiresAt: now + 60_000,
+	}
+	payload, err = offer.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeWire := func(audience [32]byte) []byte {
+		t.Helper()
+		envelope, err := cose.Sign(cose.Sign1, payload, "offline-offer", audience[:], key, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := envelope.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	wire := makeWire(audience)
+	contained := makeWire(otherAudience)
+	dir, store := initializeOfflineOfferFixture(t)
+	at := func(latest uint64) func() (roughtime.Interval, error) {
+		return func() (roughtime.Interval, error) {
+			return roughtime.Interval{EarliestMS: now, LatestMS: latest}, nil
+		}
+	}
+	otherDevice := claim.Thumbprint
+	otherDevice[31] ^= 1
+	for _, test := range []struct {
+		wire     []byte
+		device   [32]byte
+		verifier *MembershipVerifier
+		latest   uint64
+	}{
+		{wire, claim.Thumbprint, foreign, now + 1},
+		{contained, claim.Thumbprint, foreign, now + 1},
+		{wire, otherDevice, verifier, now + 1},
+		{wire, claim.Thumbprint, verifier, statusDeadline},
+	} {
+		if _, err := store.RedeemForDeploymentWithTime(
+			test.wire, claim.Issuer, test.device, test.verifier, sources, at(test.latest),
+		); err == nil {
+			t.Fatal("redeemed an offer outside its audience, device or authority interval")
+		}
+	}
+	redeemed, err := store.RedeemForDeploymentWithTime(wire, claim.Issuer, claim.Thumbprint, verifier, sources, at(now+1))
+	if err != nil || !bytes.Equal(redeemed.Credential, offer.Credential) {
+		t.Fatalf("earlier refusal consumed the valid offer: %v", err)
+	}
+	reopened := openOfflineOfferFixture(t, dir)
+	if _, err := reopened.RedeemForDeploymentWithTime(wire, claim.Issuer, claim.Thumbprint, verifier, sources, at(now+1)); !errors.Is(err, ErrOfflineOfferReplayed) {
+		t.Fatalf("redemption did not survive reopening: %v", err)
 	}
 }
 

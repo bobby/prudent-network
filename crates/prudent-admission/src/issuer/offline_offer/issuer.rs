@@ -19,8 +19,11 @@
 //! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use ed25519_dalek::SigningKey;
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::OfflineCredentialOffer;
+use prudent_core::{
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
+    credentials::{AdmissionAudience, OfflineCredentialOffer},
+    identity::SecretKeyBundle,
+};
 
 /// Sign an offer payload with the Site root Ed25519 signing key and
 /// return the envelope ready for QR transport.
@@ -30,7 +33,27 @@ pub fn build_offer(
 ) -> Result<Ed25519Envelope, super::error::OfferError> {
     Ok(Ed25519Envelope::sign(
         offer.encode_payload(),
-        prudent_core::codec::CosePurpose::OfflineOffer,
+        CosePurpose::OfflineOffer,
         site_signing_key,
+    )?)
+}
+
+/// Sign an offer carrying a logged direct Member VC for the approved deployment.
+pub fn build_offer_for_deployment(
+    offer: &OfflineCredentialOffer,
+    site: &SecretKeyBundle,
+    audience: &AdmissionAudience,
+) -> Result<Ed25519Envelope, super::OfferError> {
+    let (logged, _) = super::logged_offer_member(offer)?;
+    let keys = site.public_keys();
+    logged.envelope.verify(
+        audience.context(CosePurpose::MemberVc),
+        &keys.ed25519,
+        &keys.mldsa,
+    )?;
+    Ok(Ed25519Envelope::sign(
+        offer.encode_payload(),
+        audience.context(CosePurpose::OfflineOffer),
+        &site.ed25519,
     )?)
 }

@@ -8,14 +8,18 @@
 //! a fixed byte pattern rather than re-deriving the full MemberVC
 //! issuance flow (which is already covered by `verifier_e2e.rs`).
 
+#[path = "support/rac_world.rs"]
+mod support;
+
 use ed25519_dalek::SigningKey;
 use prudent_admission::issuer::offline_offer::{
-    build_offer, decode_qr, encode_qr, validate_offer, InMemoryReplayCache, OfferError,
-    ReplayCache, ReplayCacheError, MAX_REDEEMED_OFFERS,
+    build_offer, build_offer_for_deployment, decode_qr, encode_qr, validate_offer,
+    validate_offer_for_deployment, InMemoryReplayCache, OfferError, ReplayCache, ReplayCacheError,
+    MAX_REDEEMED_OFFERS,
 };
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::offline_offer::MAX_OFFER_CREDENTIAL_BYTES;
-use prudent_core::credentials::{DidUri, OfflineCredentialOffer};
+use prudent_core::credentials::{AdmissionAudience, DidUri, OfflineCredentialOffer};
 use prudent_core::identity::derive_keyset_from_seed;
 
 const NOW_MS: u64 = 1_700_500_000_000;
@@ -57,6 +61,120 @@ fn happy_path_round_trip_through_qr() {
     assert_eq!(validated.offer, offer);
     assert_eq!(validated.credential_bytes(), &offer.credential[..]);
     assert_eq!(replay.len().unwrap(), 1);
+}
+
+#[test]
+fn scoped_offline_offer_authenticates_delivery_and_membership_before_redemption() {
+    use prudent_core::{clock::FixedClock, codec::CosePurpose, identity::PubkeyThumbprint};
+
+    let audience = AdmissionAudience::new([0x36; 32]).unwrap();
+    let mut other = *audience.as_bytes();
+    other[31] ^= 1;
+    let other = AdmissionAudience::new(other).unwrap();
+    let mut world = support::World::new(0);
+    world.publish_for_audience(NOW_MS, Some(&audience));
+    let site = &world.sites[0];
+    let device = world.vc.subject_pubkey_thumbprint;
+    let verifier = world.verifier.with_admission_audience(audience);
+    let foreign = world.verifier.with_admission_audience(other);
+    let replay = InMemoryReplayCache::new();
+    let time = || FixedClock::new(NOW_MS).decision();
+    let offer = OfflineCredentialOffer {
+        issuer_did: site.did.clone(),
+        credential: world.evidence.envelope.encode().unwrap(),
+        offer_id: [0x73; 16],
+        expires_at: EXPIRES_MS,
+    };
+    let wire = decode_qr(&encode_qr(
+        &build_offer_for_deployment(&offer, &site.secret, &audience)
+            .unwrap()
+            .encode()
+            .unwrap(),
+    ))
+    .unwrap();
+    assert!(matches!(
+        validate_offer_for_deployment(&wire, &site.did, &device, &foreign, time(), &replay),
+        Err(OfferError::EnvelopeDecode(_))
+    ));
+    let mut wrong_device = device.0;
+    wrong_device[31] ^= 1;
+    assert!(matches!(
+        validate_offer_for_deployment(
+            &wire,
+            &site.did,
+            &PubkeyThumbprint(wrong_device),
+            &verifier,
+            time(),
+            &replay,
+        ),
+        Err(OfferError::CredentialDeviceMismatch)
+    ));
+    assert!(matches!(
+        build_offer_for_deployment(&offer, &site.secret, &other),
+        Err(OfferError::MemberSignature(_))
+    ));
+    // An issuer can produce an internally inconsistent offer. Delivery
+    // authentication alone does not authorize the embedded credential.
+    let mismatched = Ed25519Envelope::sign(
+        offer.encode_payload(),
+        other.context(CosePurpose::OfflineOffer),
+        &site.secret.ed25519,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        validate_offer_for_deployment(&mismatched, &site.did, &device, &foreign, time(), &replay),
+        Err(OfferError::Membership(_))
+    ));
+    let mut broken = world.evidence.envelope.clone();
+    broken.receipt.inclusion.checkpoint.root_hash[31] ^= 1;
+    let invalid = build_offer_for_deployment(
+        &OfflineCredentialOffer {
+            credential: broken.encode().unwrap(),
+            ..offer.clone()
+        },
+        &site.secret,
+        &audience,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert!(matches!(
+        validate_offer_for_deployment(&invalid, &site.did, &device, &verifier, time(), &replay),
+        Err(OfferError::Membership(_))
+    ));
+    assert!(replay.is_empty().unwrap());
+    let redeemed =
+        validate_offer_for_deployment(&wire, &site.did, &device, &verifier, time(), &replay)
+            .unwrap();
+    assert_eq!(redeemed.credential_bytes(), offer.credential);
+    assert!(matches!(
+        validate_offer_for_deployment(&wire, &site.did, &device, &verifier, time(), &replay),
+        Err(OfferError::Replayed)
+    ));
+    let mut cutover = support::World::new(0);
+    cutover.publish_for_audience(NOW_MS, Some(&other));
+    let reissued = OfflineCredentialOffer {
+        credential: cutover.evidence.envelope.encode().unwrap(),
+        ..offer
+    };
+    let reissued = build_offer_for_deployment(&reissued, &cutover.sites[0].secret, &other)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let cutover_verifier = cutover.verifier.with_admission_audience(other);
+    assert!(matches!(
+        validate_offer_for_deployment(
+            &reissued,
+            &site.did,
+            &device,
+            &cutover_verifier,
+            time(),
+            &replay
+        ),
+        Err(OfferError::Replayed)
+    ));
 }
 
 #[test]

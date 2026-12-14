@@ -579,6 +579,16 @@ processes or restart share a durable store with atomic claims. On a single
 host, the SDK's SQLite replay cache can supply that store under the
 `durable-status` feature. See ADR-0139 and ADR-0140.
 
+For an offline offer in a provisioned deployment, use the full Admission
+audience as the COSE external binding and put the logged Member VC carrier
+in `credential`. Before recording redemption, the receiver MUST authenticate
+that carrier for the same issuing Site and audience against its retained
+status and checkpoint policy, and check the full expected device thumbprint.
+The receiver checks the trusted time interval against the offer and membership
+deadlines immediately before and after recording redemption. A decision that
+expires after commit leaves the offer claimed. The Site allocates offer IDs
+uniquely across its deployments.
+
 The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
 
 ### 6.3 Member key generation requirements

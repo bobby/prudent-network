@@ -324,7 +324,7 @@ isolation.
 | `federation-group` | Bind the authorized federation audience and exact group under the configured authority. Check membership and capability ceilings on the receiving path. |
 | `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
 | `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
-| `offline-offer` | Verify the intended issuer, audience and issuance action against the local officer/issuer policy before redemption. Keep single-use storage bound to that authorized issuer and offer identity. |
+| `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
 | `meshcore-psk` | Verify the expected Site, full recipient and exact LoRa group. Apply the local group and generation checks before installing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
 | `status-snapshot` | Bind the pinned publisher and catalogue, and use a configured audience where the snapshot carries authorization policy. An issuer's shared snapshot may serve several authorized domains without authorizing admission to any of them. |
@@ -352,6 +352,13 @@ length-prefixed audience, under the literal `prudent-rac-proof-v3\0` tag.
 The Site keeps each challenge with its issuing Site, signing key, and
 audience and checks them before redemption. The verifier checks the RAC under the
 currently authenticated membership's policy and original authority ceiling.
+
+An offline offer for a provisioned deployment carries the complete logged
+Member VC. Use the deployment's retained authenticated status and checkpoint
+sources. Verify the offer and device binding before consuming the issuer's
+offer ID. Each Site allocates offer IDs uniquely across its deployments, so
+the issuer and offer ID remain the single-use key. Recheck the trusted
+interval and authenticated credential deadline before and after committing.
 
 Additional retained signatures need their own checks. Bind each raw
 officer authorization to the full deployment, round and intended subject.

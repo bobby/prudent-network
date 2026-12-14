@@ -50,12 +50,29 @@ pub mod qr;
 mod sqlite;
 pub mod validator;
 
+use prudent_core::{
+    credentials::{offline_offer::MAX_OFFER_CREDENTIAL_BYTES, MemberVC, OfflineCredentialOffer},
+    transparency::LoggedEnvelope44,
+};
+
+fn logged_offer_member(
+    offer: &OfflineCredentialOffer,
+) -> Result<(LoggedEnvelope44, MemberVC), OfferError> {
+    let logged =
+        LoggedEnvelope44::decode_with_limit(&offer.credential, MAX_OFFER_CREDENTIAL_BYTES)?;
+    let member = MemberVC::decode_from_envelope(&logged.envelope)?;
+    if member.issuer != offer.issuer_did {
+        return Err(OfferError::CredentialIssuerMismatch);
+    }
+    Ok((logged, member))
+}
+
 pub use error::OfferError;
-pub use issuer::build_offer;
+pub use issuer::{build_offer, build_offer_for_deployment};
 pub use qr::{decode_qr, encode_qr};
 #[cfg(feature = "durable-status")]
 pub use sqlite::{SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS};
 pub use validator::{
-    validate_offer, validate_offer_with_time, InMemoryReplayCache, ReplayCache, ReplayCacheError,
-    ValidatedOffer, MAX_REDEEMED_OFFERS,
+    validate_offer, validate_offer_for_deployment, validate_offer_with_time, InMemoryReplayCache,
+    ReplayCache, ReplayCacheError, ValidatedOffer, MAX_REDEEMED_OFFERS,
 };
