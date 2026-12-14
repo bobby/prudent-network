@@ -1,0 +1,161 @@
+//go:build linux || darwin
+
+package credentials
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"sort"
+	"sync/atomic"
+	"time"
+
+	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+)
+
+const (
+	offlineOfferClaimDomain = "prudent-offline-offer-claim-v1\x00"
+	offlineOfferStoreMagic  = "prudent-offline-offer-redemptions-v1\x00"
+	offlineOfferStoreHeader = len(offlineOfferStoreMagic) + 32
+	offlineOfferRecordName  = "offline-offer-claims"
+	offlineOfferLockName    = "offline-offer-claims.lock"
+	maxOfflineOfferClaims   = 262_144
+	maxOfflineOfferStore    = offlineOfferStoreHeader + maxOfflineOfferClaims*sha256.Size
+	offlineOfferLockTimeout = 250 * time.Millisecond
+)
+
+var (
+	ErrOfflineOfferReplayed    = errors.New("offline offer was already redeemed")
+	ErrOfflineOfferCapacity    = errors.New("offline offer store is at capacity")
+	ErrOfflineOfferUnavailable = errors.New("offline offer store is unavailable")
+)
+
+// OfflineOfferStore shares durable redemption decisions across workers on one
+// host. It stores only claim digests and the separately provisioned store ID.
+type OfflineOfferStore struct {
+	file     *protectedfile.Store
+	id       [32]byte
+	poisoned atomic.Bool
+}
+
+// InitializeOfflineOfferStore creates a new store in a protected directory.
+// An existing store is preserved.
+func InitializeOfflineOfferStore(directory string, id [32]byte) error {
+	file, err := openOfflineOfferFile(directory, id)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	return file.Initialize(append([]byte(offlineOfferStoreMagic), id[:]...))
+}
+
+// OpenOfflineOfferStore opens a provisioned record with the expected store ID.
+func OpenOfflineOfferStore(directory string, id [32]byte) (*OfflineOfferStore, error) {
+	file, err := openOfflineOfferFile(directory, id)
+	if err != nil {
+		return nil, err
+	}
+	store := &OfflineOfferStore{file: file, id: id}
+	if err := file.WithLockFor(false, offlineOfferLockTimeout, func(record *protectedfile.Record) error {
+		_, err := readOfflineOfferClaims(record, id)
+		return err
+	}); err != nil {
+		file.Close()
+		return nil, fmt.Errorf("%w: %w", ErrOfflineOfferUnavailable, err)
+	}
+	return store, nil
+}
+
+func openOfflineOfferFile(directory string, id [32]byte) (*protectedfile.Store, error) {
+	if id == ([32]byte{}) {
+		return nil, ErrOfflineOfferUnavailable
+	}
+	return protectedfile.Open(directory, offlineOfferRecordName, offlineOfferLockName, maxOfflineOfferStore)
+}
+
+func (store *OfflineOfferStore) Close() error {
+	return store.file.Close()
+}
+
+// Redeem authenticates the offer before committing its issuer-scoped claim.
+// The returned credential must still pass the ordinary Admission verifier.
+func (store *OfflineOfferStore) Redeem(wire []byte, issuer string, key [32]byte, nowMS uint64) (*OfflineOfferClaim, error) {
+	claim, err := VerifyOfflineOffer(wire, issuer, key[:], nowMS)
+	if err != nil {
+		return nil, err
+	}
+	if store == nil || store.file == nil || store.poisoned.Load() {
+		return nil, ErrOfflineOfferUnavailable
+	}
+	digest := offlineOfferClaimKey(claim.Issuer, claim.ID)
+	err = store.file.WithLockFor(true, offlineOfferLockTimeout, func(record *protectedfile.Record) error {
+		if store.poisoned.Load() {
+			return ErrOfflineOfferUnavailable
+		}
+		state, err := readOfflineOfferClaims(record, store.id)
+		if err != nil {
+			return err
+		}
+		count := (len(state) - offlineOfferStoreHeader) / sha256.Size
+		index := sort.Search(count, func(i int) bool {
+			return bytes.Compare(offlineOfferClaimAt(state, i), digest[:]) >= 0
+		})
+		if index < count && bytes.Equal(offlineOfferClaimAt(state, index), digest[:]) {
+			return ErrOfflineOfferReplayed
+		}
+		if count == maxOfflineOfferClaims {
+			return ErrOfflineOfferCapacity
+		}
+		offset := offlineOfferStoreHeader + index*sha256.Size
+		state = append(state, make([]byte, sha256.Size)...)
+		copy(state[offset+sha256.Size:], state[offset:len(state)-sha256.Size])
+		copy(state[offset:offset+sha256.Size], digest[:])
+		if err := record.Write(state); err != nil {
+			store.poisoned.Store(true)
+			return err
+		}
+		return nil
+	})
+	if errors.Is(err, ErrOfflineOfferReplayed) || errors.Is(err, ErrOfflineOfferCapacity) {
+		return nil, err
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrOfflineOfferUnavailable, err)
+	}
+	return claim, nil
+}
+
+func readOfflineOfferClaims(record *protectedfile.Record, id [32]byte) ([]byte, error) {
+	wire, err := record.Read()
+	if err != nil {
+		return nil, err
+	}
+	if len(wire) < offlineOfferStoreHeader || (len(wire)-offlineOfferStoreHeader)%sha256.Size != 0 ||
+		!bytes.HasPrefix(wire, []byte(offlineOfferStoreMagic)) ||
+		!bytes.Equal(wire[len(offlineOfferStoreMagic):offlineOfferStoreHeader], id[:]) {
+		return nil, protectedfile.ErrProtection
+	}
+	total := (len(wire) - offlineOfferStoreHeader) / sha256.Size
+	for i := 1; i < total; i++ {
+		if bytes.Compare(offlineOfferClaimAt(wire, i-1), offlineOfferClaimAt(wire, i)) >= 0 {
+			return nil, protectedfile.ErrProtection
+		}
+	}
+	return wire, nil
+}
+
+func offlineOfferClaimAt(wire []byte, index int) []byte {
+	start := offlineOfferStoreHeader + index*sha256.Size
+	return wire[start : start+sha256.Size]
+}
+
+func offlineOfferClaimKey(issuer string, id [16]byte) [32]byte {
+	hash := sha256.New()
+	hash.Write([]byte(offlineOfferClaimDomain))
+	hash.Write(binary.BigEndian.AppendUint32(nil, uint32(len(issuer)+len(id))))
+	hash.Write([]byte(issuer))
+	hash.Write(id[:])
+	return [32]byte(hash.Sum(nil))
+}
