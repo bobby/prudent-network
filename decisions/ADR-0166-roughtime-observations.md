@@ -52,14 +52,28 @@ A large disagreement can make the result too wide to use. Age is measured
 from the oldest response so a long measurement spends part of its holdover
 budget before issuance can use it.
 
-## Remaining deployment policy
+## Enrollment service
 
-Select independently operated time sources and approve delay, uncertainty,
-holdover and restart limits before enabling a trusted-time source for a Site.
-Configure the stock services to require and consume the approved source.
-The process continuity check from ADR-0141 keeps its separate role. Network
-polling, retry scheduling, and binding the measurements to the configured
-Site sources remain deployment work. The measurement requires no external
-reporting or modification of the host clock.
+The Linux Site enrollment service accepts exactly three configured TCP
+addresses with distinct pinned keys. It randomizes their order for each
+measurement and bounds TCP connection and response time, framed response
+size, measurement age, and interval width. A failed attempt preserves the
+last usable measurement and triggers exponential retry backoff. Conflicting
+consecutive measurements are rejected while the preceding one is usable.
+The poller emits local diagnostics about refresh and causal conflicts.
+It sends only Roughtime requests to the configured sources.
+
+The service waits for new evidence after each restart and ages observations
+with a suspend-inclusive Linux clock. The operator route and both wallet
+routes use the same authenticated interval source. HTTPS status refresh
+checks both endpoints before adopting signed status. History uses the lower
+bound as the durable observation-time floor. The enrollment authority clock
+and point-clock continuity mode are mutually exclusive configuration choices.
+TLS certificate verification continues to rely on the host clock.
+
+Site operators still select and approve the independent sources and operating
+bounds. Native Mesh and the standalone Nebula enforcement tools require their
+own integration and field evidence. See [Site enrollment service
+configuration](../docs/site-enrollment-service.md).
 
 Lessons L1, L7, L9, L12, L18 and L26.

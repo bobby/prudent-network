@@ -259,10 +259,11 @@ impl StatusHistory {
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,
-        now: u64,
+        now: prudent_core::clock::TimeInterval,
     ) -> Result<StatusListBucket, StatusError> {
-        self.with_selected(issuer, reference, now, |observation| {
-            observation.bucket.validate_at(now)?;
+        self.with_selected(issuer, reference, now.earliest_ms(), |observation| {
+            observation.bucket.validate_at(now.earliest_ms())?;
+            observation.bucket.validate_at(now.latest_ms())?;
             Ok(observation.bucket.clone())
         })
     }
@@ -321,13 +322,29 @@ impl StatusHistory {
         reference: &StatusListRef,
         now: u64,
     ) -> Result<StatusListBucket, StatusError> {
+        self.check_and_observe_interval(
+            envelope,
+            issuer,
+            reference,
+            prudent_core::clock::TimeInterval::at(now),
+        )
+    }
+
+    pub(crate) fn check_and_observe_interval(
+        &self,
+        envelope: Ed25519Envelope,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: prudent_core::clock::TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
         let next = Observation::authenticate(
             envelope,
             &self.0.pins,
-            now,
+            now.earliest_ms(),
             None,
             Some((issuer, reference)),
         )?;
+        next.bucket.validate_at(now.latest_ms())?;
         let key = next.identity();
         let bucket = next.bucket.clone();
         match &self.0.backend {

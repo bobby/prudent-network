@@ -46,6 +46,10 @@ use tokio::{
 #[path = "support/local_tls.rs"]
 mod local_tls;
 
+#[cfg(target_os = "linux")]
+#[path = "support/roughtime.rs"]
+mod roughtime;
+
 const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
 const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
@@ -489,6 +493,31 @@ log_verifier_key = "{key}"
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stock_service_refreshes_status_independently_and_retains_it_during_outage() {
+    exercise_online_status(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_service_requires_fresh_authenticated_time_after_expiry_and_restart() {
+    exercise_online_status(true).await;
+}
+
+async fn exercise_online_status(use_authenticated_time: bool) {
+    #[cfg(target_os = "linux")]
+    let time_servers = if use_authenticated_time {
+        Some(roughtime::TimeServers::start().await)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let time_config = time_servers.as_ref().map(roughtime::TimeServers::config);
+    #[cfg(not(target_os = "linux"))]
+    let time_config: Option<String> = None;
+    let continuity_config = if time_config.is_some() {
+        ""
+    } else {
+        "max_clock_deviation_ms = 1000"
+    };
     let directory = tempfile::tempdir().expect("fixture directory");
     let root = directory.path();
     for name in ["private", "wallet", "slots", "keys"] {
@@ -575,16 +604,18 @@ status_url = "{status_url}"
 status_bucket = 0
 status_capacity = 8
 status_tls_root_der = "{root}/tls.der"
-max_clock_deviation_ms = 1000
+{continuity_config}
 status_history = "{root}/status.sqlite"
 status_history_id = "{history_id}"
 log_submit_url = "https://{address}/api/v2/log/entries"
 log_tls_root_der = "{root}/tls.der"
 log_origin = "{ORIGIN}"
 log_verifier_key = "{log_pin}"
+{time_config}
 "#,
             root = root.display(),
             history_id = hex::encode(history_id.as_bytes()),
+            time_config = time_config.as_deref().unwrap_or(""),
         ),
     )
     .expect("issuer configuration");
@@ -602,7 +633,9 @@ log_verifier_key = "{log_pin}"
         }
     };
     let service = start(root).await;
-    wait_for_requests(1).await;
+    if !use_authenticated_time {
+        wait_for_requests(1).await;
+    }
     let admin = unix_client(&root.join("private/admin.sock"));
     let submit = |slot: u32| {
         admin
@@ -615,11 +648,13 @@ log_verifier_key = "{log_pin}"
         submit(1).await.expect("cold-start offer").status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    assert_eq!(
-        requests.load(Ordering::SeqCst),
-        1,
-        "offers do not fetch status"
-    );
+    if !use_authenticated_time {
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "offers do not fetch status"
+        );
+    }
 
     *body.lock().expect("fixture response") = Some(sign_status(
         &status_url,
@@ -630,13 +665,14 @@ log_verifier_key = "{log_pin}"
         false,
         SystemClock.now_ms(),
     ));
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let offer = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            let status = submit(1).await.expect("offer after refresh").status();
-            if status == StatusCode::OK {
-                break;
+            let response = submit(1).await.expect("offer after refresh");
+            if response.status() == StatusCode::OK {
+                let bytes = response.bytes().await.expect("offer body");
+                break serde_json::from_slice::<CredentialOffer>(&bytes).expect("offer document");
             }
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
@@ -646,22 +682,69 @@ log_verifier_key = "{log_pin}"
         submit(3).await.expect("revoked slot").status(),
         StatusCode::CONFLICT
     );
-    assert_eq!(
-        requests.load(Ordering::SeqCst),
-        2,
-        "the catalogue request stays independent"
-    );
+    if !use_authenticated_time {
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the catalogue request stays independent"
+        );
+    }
 
+    if use_authenticated_time {
+        #[cfg(target_os = "linux")]
+        time_servers.as_ref().unwrap().set_available(false);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert_eq!(
+            submit(2).await.expect("offer after holdover").status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        let code = offer.grants.pre_authorized_code.pre_authorized_code;
+        let token = unix_client(&root.join("wallet/wallet.sock"))
+            .post("http://localhost/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={code}"
+            ))
+            .send()
+            .await
+            .expect("token request after holdover");
+        assert_eq!(token.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
     drop(service);
     for socket in ["wallet/wallet.sock", "private/admin.sock"] {
         fs::remove_file(root.join(socket)).expect("remove socket after process exit");
     }
     *body.lock().expect("fixture response") = None;
     let _restarted = start(root).await;
-    wait_for_requests(3).await;
-    assert!(run_offer(root, &thumbprint, 2, "retained.json")
-        .status
-        .success());
+    #[cfg(target_os = "linux")]
+    if let Some(time_servers) = &time_servers {
+        assert_eq!(
+            submit(2)
+                .await
+                .expect("offer after time-less restart")
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        time_servers.set_available(true);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let status = submit(2).await.expect("offer after time recovery").status();
+                if status == StatusCode::OK {
+                    break;
+                }
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("authenticated time permits use of retained status");
+    }
+    if !use_authenticated_time {
+        wait_for_requests(3).await;
+        assert!(run_offer(root, &thumbprint, 2, "retained.json")
+            .status
+            .success());
+    }
     assert_eq!(
         submit(3).await.expect("retained revocation").status(),
         StatusCode::CONFLICT

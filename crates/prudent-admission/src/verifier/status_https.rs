@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
-use prudent_core::clock::Clock;
+use prudent_core::clock::{Clock, DecisionTimeSource, TimeInterval};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::status_list::StatusListBucket;
@@ -43,7 +43,7 @@ pub struct HttpsStatusProvider {
     client: Client,
     refresh_lock: Mutex<()>,
     history: StatusHistory,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
     observed_time: Arc<AtomicU64>,
     retain_uncatalogued_denials: bool,
 }
@@ -74,7 +74,7 @@ impl HttpsStatusProvider {
         issuer: DidUri,
         mut reference: StatusListRef,
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
         root: Certificate,
     ) -> Result<Self, StatusError> {
         if history.pinned_signing_key(&issuer).is_none() {
@@ -110,7 +110,13 @@ impl HttpsStatusProvider {
                 return Err(transport("duplicate configured status URL"));
             }
         }
-        Self::with_catalogue(catalogue, history, clock, false, root)
+        Self::with_catalogue(
+            catalogue,
+            history,
+            DecisionTimeSource::Point(clock),
+            false,
+            root,
+        )
     }
 
     /// Build a provider for negative-only reconciliation of previously verified
@@ -138,7 +144,13 @@ impl HttpsStatusProvider {
         }
         let rejected = seeds.len() - catalogue.len();
         Ok((
-            Self::with_catalogue(catalogue, history, clock, true, None)?,
+            Self::with_catalogue(
+                catalogue,
+                history,
+                DecisionTimeSource::Point(clock),
+                true,
+                None,
+            )?,
             rejected,
         ))
     }
@@ -146,7 +158,7 @@ impl HttpsStatusProvider {
     fn with_catalogue(
         catalogue: BTreeMap<String, CatalogueEntry>,
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
         retain_uncatalogued_denials: bool,
         root: Option<Certificate>,
     ) -> Result<Self, StatusError> {
@@ -203,7 +215,7 @@ impl HttpsStatusProvider {
         &self,
         entry: &CatalogueEntry,
     ) -> Result<(Ed25519Envelope, u64), StatusError> {
-        let started_at = local_time(self.clock.as_ref(), &self.observed_time, 0)?;
+        let started_at = local_time(&self.clock, &self.observed_time, 0)?.earliest_ms();
         let envelope = fetch_envelope(self.client.clone(), entry.url.clone()).await?;
         Ok((envelope, started_at))
     }
@@ -219,8 +231,13 @@ impl HttpsStatusProvider {
         let clock = self.clock.clone();
         let floor = self.observed_time.clone();
         tokio::task::spawn_blocking(move || {
-            let observed_at = local_time(clock.as_ref(), &floor, started_at)?;
-            history.check_and_observe(envelope, &expected.issuer, &expected.reference, observed_at)
+            let observed_at = local_time(&clock, &floor, started_at)?;
+            history.check_and_observe_interval(
+                envelope,
+                &expected.issuer,
+                &expected.reference,
+                observed_at,
+            )
         })
         .await
         .map_err(|_| StatusError::HistoryUnavailable)?
@@ -307,9 +324,9 @@ impl StatusBucketProvider for HttpsStatusProvider {
         if !self.retain_uncatalogued_denials {
             self.require_configured_identity(issuer, reference)?;
         }
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
         self.history
-            .retained_withdrawals(issuer, reference, now)
+            .retained_withdrawals(issuer, reference, now.earliest_ms())
             .map(Some)
     }
 
@@ -323,8 +340,8 @@ impl StatusBucketProvider for HttpsStatusProvider {
                 "withdrawal reconciliation cannot authorize admission",
             ));
         }
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
-        self.history.check_known(references, now)
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
+        self.history.check_known(references, now.earliest_ms())
     }
 
     fn fetch(
@@ -334,17 +351,22 @@ impl StatusBucketProvider for HttpsStatusProvider {
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError> {
         self.require_configured_identity(issuer, reference)?;
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
         self.history.read_current(issuer, reference, now)
     }
 }
 
 // Observe time across operations without making a durable write for each
 // member request. The durable history checks its committed floor separately.
-fn local_time(clock: &dyn Clock, floor: &AtomicU64, minimum: u64) -> Result<u64, StatusError> {
-    let now = clock.checked_now_ms()?;
-    let previous = floor.fetch_max(now, Ordering::SeqCst);
-    if now < minimum.max(previous) {
+fn local_time(
+    clock: &DecisionTimeSource,
+    floor: &AtomicU64,
+    minimum: u64,
+) -> Result<TimeInterval, StatusError> {
+    let now = clock.sample()?;
+    let earliest = now.earliest_ms();
+    let previous = floor.fetch_max(earliest, Ordering::SeqCst);
+    if earliest < minimum.max(previous) {
         return Err(StatusError::Rollback(StatusRollback::ObservationTime));
     }
     Ok(now)

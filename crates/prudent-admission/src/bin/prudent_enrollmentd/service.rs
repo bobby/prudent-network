@@ -23,7 +23,7 @@ use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
 use prudent_admission::{
     issuer::oid4vci::{
-        http::{wallet_routes, CredentialMaterial, RequestMaterial, TokenMaterial},
+        http::{wallet_routes_with_time, CredentialMaterial, RequestMaterial, TokenMaterial},
         CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
         OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
@@ -36,7 +36,7 @@ use prudent_admission::{
 use prudent_core::{
     capability::ScopeSet,
     clock::{
-        Clock, ContinuityCheckedClock, DecisionTime, ElapsedClock, RegressionCheckedClock,
+        Clock, ContinuityCheckedClock, DecisionTimeSource, ElapsedClock, RegressionCheckedClock,
         SystemClock,
     },
     credentials::{DidUri, StatusListRef},
@@ -48,6 +48,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "time.rs"]
+mod authenticated_time;
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MAX_OPERATOR_BODY_BYTES: usize = 1024;
@@ -99,6 +102,7 @@ struct Config {
     member_scope: String,
     member_validity_hours: u64,
     max_clock_deviation_ms: Option<NonZeroU64>,
+    authenticated_time: Option<authenticated_time::Config>,
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
@@ -166,7 +170,7 @@ fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
 
 struct OfferPolicy {
     issuer: Arc<OID4VCIIssuer>,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
     slot_directory: PathBuf,
     scope: ScopeSet,
     lifetime_ms: u64,
@@ -210,8 +214,11 @@ impl OfferPolicy {
         let reference =
             StatusListRef::new(&self.status_url, self.status_bucket, request.status_index)
                 .map_err(|_| invalid)?;
-        let time = DecisionTime::new(self.clock.clone());
-        let now = time.started_at().map_err(|_| unavailable)?;
+        let time = self.clock.decision();
+        let now = time
+            .started_interval()
+            .map_err(|_| unavailable)?
+            .earliest_ms();
         let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
         self.issuer
             .check_offer_status(&reference, &time)
@@ -336,16 +343,26 @@ async fn serve(config: Config) -> Result<(), Failure> {
         StatusHistoryId::new(history_id)?,
         HashMap::from([(issuer.clone(), site_keys.ed25519.verifying_key())]),
     )?;
-    let wall: Arc<dyn Clock> = Arc::new(SystemClock);
-    let source: Arc<dyn Clock> = match config.max_clock_deviation_ms {
-        Some(tolerance) => Arc::new(ContinuityCheckedClock::new(
-            wall,
-            Arc::new(ProcessElapsed(Instant::now())),
-            tolerance,
-        )?),
-        None => wall,
+    let time_poller = config
+        .authenticated_time
+        .map(authenticated_time::Poller::new)
+        .transpose()?;
+    let clock = match (time_poller.as_ref(), config.max_clock_deviation_ms) {
+        (Some(poller), None) => DecisionTimeSource::Interval(poller.clock()),
+        (Some(_), Some(_)) => return Err("configure one enrollment authority clock".into()),
+        (None, tolerance) => {
+            let wall: Arc<dyn Clock> = Arc::new(SystemClock);
+            let source: Arc<dyn Clock> = match tolerance {
+                Some(tolerance) => Arc::new(ContinuityCheckedClock::new(
+                    wall,
+                    Arc::new(ProcessElapsed(Instant::now())),
+                    tolerance,
+                )?),
+                None => wall,
+            };
+            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(source)))
+        }
     };
-    let clock = Arc::new(RegressionCheckedClock::new(source));
     let (status_provider, online): (Arc<dyn StatusBucketProvider>, _) =
         match (&config.status_snapshot, &config.status_tls_root_der) {
             (Some(path), None) if path.is_absolute() => {
@@ -385,7 +402,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         .status_provider(status_provider)
         .build(),
     );
-    let wallet = wallet_routes(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
+    let wallet = wallet_routes_with_time(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,
         clock,
@@ -401,7 +418,8 @@ async fn serve(config: Config) -> Result<(), Failure> {
     tokio::try_join!(
         axum::serve(wallet_socket, wallet).into_future(),
         axum::serve(admin_socket, admin).into_future(),
-        refresh_status(online)
+        refresh_status(online),
+        authenticated_time::run(time_poller),
     )?;
     Ok(())
 }

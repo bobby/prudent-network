@@ -88,6 +88,43 @@ observed by a running process. Startup and recovery still require an
 independently approved time source, and suspend behavior depends on the
 platform. See the [Rust monotonic clock reference](https://doc.rust-lang.org/std/time/struct.Instant.html).
 
+For authenticated enrollment time on Linux, configure three independently
+operated Roughtime v1 servers and remove `max_clock_deviation_ms`. Use their
+approved TCP addresses and hex-encoded Ed25519 public keys. Replace the
+documentation addresses and examples below with the Site's approved values.
+
+```toml
+[authenticated_time]
+refresh_ms = 10000
+max_round_trip_ms = 500
+max_radius_seconds = 2
+max_holdover_ms = 60000
+max_uncertainty_ms = 6000
+max_drift_ppm = 100
+
+[[authenticated_time.servers]]
+tcp_address = "192.0.2.10:5319"
+public_key = "<first approved Ed25519 public key>"
+
+[[authenticated_time.servers]]
+tcp_address = "198.51.100.10:5319"
+public_key = "<second approved Ed25519 public key>"
+
+[[authenticated_time.servers]]
+tcp_address = "203.0.113.10:5319"
+public_key = "<third approved Ed25519 public key>"
+```
+
+The issuer waits for a complete authenticated measurement after each restart.
+It can continue using a recent measurement through source loss within the
+configured age and uncertainty bounds, using a suspend-inclusive elapsed
+clock. After the bounds are exceeded, offers, token exchange, credential
+release, and new status adoption stop until authenticated time returns.
+The poller contacts only the configured addresses, retries failed measurements
+with backoff, and logs local failure and recovery without sending reports.
+HTTPS certificate validation continues to use the host clock. Keep the host
+clock maintained for TLS even when enrollment time is authenticated.
+
 Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
 the Site operator account. Have the service supervisor own the socket paths
 and clear stale sockets only after it has confirmed the process has exited.
