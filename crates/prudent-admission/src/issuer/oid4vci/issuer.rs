@@ -16,6 +16,7 @@ use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::oid4vci;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use super::error::OID4VCIError;
@@ -550,8 +551,15 @@ impl OID4VCIIssuer {
         // (the one inside `subject_keys`). Verify against that.
         let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(&subject_keys.ed25519)
             .map_err(|_| OID4VCIError::SubjectKeysDecode("ed25519 not on curve"))?;
+        let binding = self.audience.as_ref().map(|audience| {
+            deployment_proof_binding(audience, &computed_thumb, &self.credential_issuer)
+        });
+        let context = binding.as_ref().map_or(
+            CoseContext::new(CosePurpose::Oid4vciProof),
+            oid4vci::DeploymentProofBinding::context,
+        );
         proof_env
-            .verify(prudent_core::codec::CosePurpose::Oid4vciProof, &ed_pk)
+            .verify(context, &ed_pk)
             .map_err(|_| OID4VCIError::ProofSignatureFailed)?;
         // Serialize validated requests for this token. A transient log failure
         // retains the identical signed artifact/opening/anchor for the retry.
@@ -693,13 +701,37 @@ pub fn build_proof(
     issuer_did: &DidUri,
     member_ed25519_sk: &ed25519_dalek::SigningKey,
 ) -> Result<ProofOfPossession, OID4VCIError> {
-    let proof =
-        oid4vci::sign_proof(c_nonce, issuer_did, member_ed25519_sk).map_err(
-            |error| match error {
-                oid4vci::ProofError::Nonce(error) => proof_input_too_large(error),
-                oid4vci::ProofError::Envelope(error) => OID4VCIError::from(error),
-            },
-        )?;
+    build_proof_with_context(
+        c_nonce,
+        issuer_did,
+        CosePurpose::Oid4vciProof.into(),
+        member_ed25519_sk,
+    )
+}
+
+pub(crate) fn deployment_proof_binding(
+    audience: &AdmissionAudience,
+    device: &PubkeyThumbprint,
+    canonical_issuer_base: &str,
+) -> oid4vci::DeploymentProofBinding {
+    oid4vci::DeploymentProofBinding::new(
+        audience,
+        device,
+        Sha256::digest(canonical_issuer_base.as_bytes()).into(),
+    )
+}
+
+pub(crate) fn build_proof_with_context(
+    c_nonce: &str,
+    issuer_did: &DidUri,
+    context: CoseContext<'_>,
+    member_ed25519_sk: &ed25519_dalek::SigningKey,
+) -> Result<ProofOfPossession, OID4VCIError> {
+    let proof = oid4vci::sign_proof_with_context(c_nonce, issuer_did, context, member_ed25519_sk)
+        .map_err(|error| match error {
+        oid4vci::ProofError::Nonce(error) => proof_input_too_large(error),
+        oid4vci::ProofError::Envelope(error) => OID4VCIError::from(error),
+    })?;
     Ok(ProofOfPossession {
         proof_type: "cose_sign1_admission_vc".into(),
         cose_sign1: B64URL.encode(proof),

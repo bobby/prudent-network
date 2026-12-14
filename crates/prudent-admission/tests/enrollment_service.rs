@@ -19,8 +19,8 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
     issuer::oid4vci::{
-        wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
-        PRE_AUTHORIZED_CODE_GRANT,
+        wallet::DeviceEnrollment, CredentialOffer, CredentialRequest, CredentialResponse,
+        TokenResponse, PRE_AUTHORIZED_CODE_GRANT,
     },
     transparency::{
         verify_signed_checkpoint, CheckpointHistory, LogId, PendingLogged44, PinnedContentLog,
@@ -854,17 +854,40 @@ log_verifier_key = "{key}"
         token_response().send().await.unwrap().status(),
         StatusCode::BAD_REQUEST
     );
+    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
+    let issuer_url = url::Url::parse("https://site.example/enroll/").unwrap();
     let proof = enrollment
-        .credential_request(&token.c_nonce)
+        .credential_request_for_deployment(&token.c_nonce, issuer_url.clone(), &audience)
         .expect("device proof");
-    let credential_response = || {
+    let credential_response = |proof: &CredentialRequest| {
         wallet
             .post("http://localhost/credential")
             .bearer_auth(&token.access_token)
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(&proof).unwrap())
+            .body(serde_json::to_vec(proof).unwrap())
     };
-    let withheld = credential_response()
+    let mut other = *audience.as_bytes();
+    other[31] ^= 1;
+    let other_audience = AdmissionAudience::new(other).unwrap();
+    for rejected in [
+        enrollment.credential_request(&token.c_nonce).unwrap(),
+        enrollment
+            .credential_request_for_deployment(&token.c_nonce, issuer_url, &other_audience)
+            .unwrap(),
+        enrollment
+            .credential_request_for_deployment(
+                &token.c_nonce,
+                url::Url::parse("https://site.example/other-enrollment/").unwrap(),
+                &audience,
+            )
+            .unwrap(),
+    ] {
+        let result = credential_response(&rejected).send().await.unwrap();
+        assert_eq!(result.status(), StatusCode::BAD_REQUEST);
+        let error: Value = serde_json::from_slice(&result.bytes().await.unwrap()).unwrap();
+        assert_eq!(error, json!({"error": "invalid_proof"}));
+    }
+    let withheld = credential_response(&proof)
         .send()
         .await
         .expect("withheld response");
@@ -872,7 +895,7 @@ log_verifier_key = "{key}"
     let error: Value = serde_json::from_slice(&withheld.bytes().await.unwrap()).unwrap();
     assert_eq!(error, json!({"error": "temporarily_unavailable"}));
     fs::rename(&displaced_status, &status_path).expect("restore status for same proof");
-    let result = credential_response()
+    let result = credential_response(&proof)
         .send()
         .await
         .expect("credential response");
@@ -883,7 +906,6 @@ log_verifier_key = "{key}"
         .decode(response.credential)
         .unwrap();
     let bundle = LoggedEnvelope44::decode(&bytes).expect("logged credential");
-    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
     let context = audience.context(CosePurpose::MemberVc);
     bundle
         .envelope

@@ -95,6 +95,7 @@ impl<'a> CoseContext<'a> {
             binding: &[],
         }
     }
+    #[cfg(feature = "crypto")]
     pub(crate) const fn for_admission_audience(
         purpose: CosePurpose,
         audience: &'a [u8; 32],
@@ -102,6 +103,14 @@ impl<'a> CoseContext<'a> {
         Self {
             purpose,
             binding: audience,
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_deployment_enrollment(binding: &'a [u8; 96]) -> Self {
+        Self {
+            purpose: CosePurpose::Oid4vciProof,
+            binding,
         }
     }
 

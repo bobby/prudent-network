@@ -7,13 +7,35 @@ use thiserror::Error;
 use crate::{
     codec::{
         cose_sign1::{CoseSign1Error, Ed25519Envelope},
-        CosePurpose,
+        CoseContext, CosePurpose,
     },
-    credentials::DidUri,
+    credentials::{AdmissionAudience, DidUri},
+    identity::PubkeyThumbprint,
 };
 
 pub const POP_PAYLOAD_TAG: &[u8] = b"prudent-oid4vci-pop-v1\0";
 pub const MAX_OID4VCI_TOKEN_STRING_BYTES: usize = 4 * 1024;
+
+/// The deployment, witnessed device, and independently selected issuer base.
+pub struct DeploymentProofBinding([u8; 96]);
+
+impl DeploymentProofBinding {
+    pub fn new(
+        audience: &AdmissionAudience,
+        device: &PubkeyThumbprint,
+        issuer_base_sha256: [u8; 32],
+    ) -> Self {
+        let mut binding = [0; 96];
+        binding[..32].copy_from_slice(audience.as_bytes());
+        binding[32..64].copy_from_slice(&device.0);
+        binding[64..].copy_from_slice(&issuer_base_sha256);
+        Self(binding)
+    }
+
+    pub fn context(&self) -> CoseContext<'_> {
+        CoseContext::for_deployment_enrollment(&self.0)
+    }
+}
 
 #[derive(Debug, Error)]
 #[error("proof nonce has {actual} bytes, limit {limit}")]
@@ -59,8 +81,23 @@ pub fn sign_proof(
     issuer_did: &DidUri,
     signing_key: &SigningKey,
 ) -> Result<Vec<u8>, ProofError> {
+    sign_proof_with_context(
+        c_nonce,
+        issuer_did,
+        CosePurpose::Oid4vciProof.into(),
+        signing_key,
+    )
+}
+
+/// Sign the issuer challenge using the expected COSE authentication context.
+pub fn sign_proof_with_context(
+    c_nonce: &str,
+    issuer_did: &DidUri,
+    context: CoseContext<'_>,
+    signing_key: &SigningKey,
+) -> Result<Vec<u8>, ProofError> {
     let payload = proof_payload(c_nonce, issuer_did)?;
-    Ok(Ed25519Envelope::sign(payload, CosePurpose::Oid4vciProof, signing_key)?.encode()?)
+    Ok(Ed25519Envelope::sign(payload, context, signing_key)?.encode()?)
 }
 
 #[cfg(test)]

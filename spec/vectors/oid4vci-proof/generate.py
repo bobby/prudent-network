@@ -1,5 +1,6 @@
 """Regenerate public OID4VCI challenge fixtures with OpenSSL Ed25519."""
 
+import hashlib
 import struct
 import subprocess
 from pathlib import Path
@@ -25,8 +26,9 @@ def bstr(value):
     return b"\x59" + struct.pack(">H", length) + value
 
 
-def sign(work, key, payload, purpose=b"oid4vci-proof"):
-    aad = b"prudent-cose-v1\0" + struct.pack(">Q", len(purpose)) + purpose + bytes(8)
+def sign(work, key, payload, purpose=b"oid4vci-proof", binding=b""):
+    aad = b"prudent-cose-v1\0" + struct.pack(">Q", len(purpose)) + purpose
+    aad += struct.pack(">Q", len(binding)) + binding
     structure = b"\x84\x6aSignature1" + bstr(PROTECTED) + bstr(aad) + bstr(payload)
     (work / "structure").write_bytes(structure)
     signature = subprocess.check_output([
@@ -46,8 +48,11 @@ def main():
         valid_payload = TAG + text_field(NONCE) + text_field(ISSUER)
         valid = sign(work, key, valid_payload)
         wide = sign(work, key, TAG + text_field("é".encode() * 2048) + text_field(ISSUER))
+        binding = bytes([0x21]) * 32 + bytes([0x47]) * 32
+        binding += hashlib.sha256(b"https://site.example/enroll/").digest()
         vectors = {
             "challenge.cbor": valid,
+            "deployment-challenge.cbor": sign(work, key, valid_payload, binding=binding),
             "utf8-byte-boundary.cbor": wide,
             "wrong-purpose.cbor": sign(work, key, valid_payload, b"reaffirmation-challenge"),
             "wrong-tag.cbor": sign(work, key, b"other-oid4vci-pop-v1\0" + text_field(NONCE) + text_field(ISSUER)),

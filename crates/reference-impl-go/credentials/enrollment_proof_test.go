@@ -49,6 +49,46 @@ func TestIndependentEnrollmentProof(t *testing.T) {
 			t.Fatalf("accepted %s", name)
 		}
 	}
+	const issuerBase = "https://site.example/enroll/"
+	audience := [32]byte(bytes.Repeat([]byte{0x21}, 32))
+	device := [32]byte(bytes.Repeat([]byte{0x47}, 32))
+	scoped := fixture("deployment-challenge")
+	if err := VerifyDeploymentEnrollmentProof(scoped, nonce, issuer, issuerBase, audience, device, public); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := deploymentEnrollmentProofBinding(issuerBase, audience, device)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := enrollmentProofPayload(nonce, issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, err := cose.Sign(cose.Sign1, payload, enrollmentProofPurpose, binding[:], key, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	generated, err := envelope.Encode()
+	if err != nil || !bytes.Equal(generated, scoped) {
+		t.Fatalf("Go encoder disagrees with the scoped OpenSSL fixture: %v", err)
+	}
+	otherAudience, otherDevice := audience, device
+	otherAudience[31] ^= 1
+	otherDevice[31] ^= 1
+	for _, check := range []struct {
+		wire             []byte
+		base             string
+		audience, device [32]byte
+	}{
+		{scoped, issuerBase, otherAudience, device},
+		{scoped, issuerBase, audience, otherDevice},
+		{scoped, "https://site.example/other/", audience, device},
+		{fixture("challenge"), issuerBase, audience, device},
+	} {
+		if err := VerifyDeploymentEnrollmentProof(check.wire, nonce, issuer, check.base, check.audience, check.device, public); err == nil {
+			t.Fatal("accepted a proof without the exact deployment, device and issuer base")
+		}
+	}
 	valid := fixture("challenge")
 	for _, check := range []struct{ nonce, issuer string }{
 		{"other-nonce", issuer}, {nonce, "did:web:other.example"}, {strings.Repeat("é", 2048) + "a", issuer},

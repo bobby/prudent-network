@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use prudent_core::{capability::Scope, clock::DecisionTime, transparency::LoggedEnvelope44};
+use prudent_core::{
+    capability::Scope, clock::DecisionTime, credentials::AdmissionAudience,
+    transparency::LoggedEnvelope44,
+};
 use reqwest::{header, Certificate, Client, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -54,6 +57,7 @@ pub struct WalletHttps {
     token_url: Url,
     credential_url: Url,
     client: Client,
+    audience: Option<AdmissionAudience>,
 }
 
 impl WalletHttps {
@@ -80,7 +84,14 @@ impl WalletHttps {
             token_url,
             credential_url,
             client,
+            audience: None,
         })
+    }
+
+    /// Require proofs for the independently provisioned deployment.
+    pub fn with_admission_audience(mut self, audience: AdmissionAudience) -> Self {
+        self.audience = Some(audience);
+        self
     }
 
     /// Redeem one witnessed offer and validate the resulting credential with
@@ -127,7 +138,14 @@ impl WalletHttps {
             return Err(WalletHttpsError::Response);
         }
 
-        let credential_request = enrollment.credential_request(&nonce)?;
+        let credential_request = match self.audience.as_ref() {
+            Some(audience) => enrollment.credential_request_for_deployment(
+                &nonce,
+                self.issuer_url.clone(),
+                audience,
+            )?,
+            None => enrollment.credential_request(&nonce)?,
+        };
         let json =
             serde_json::to_vec(&credential_request).map_err(|_| WalletHttpsError::Response)?;
         let credential = send_json(

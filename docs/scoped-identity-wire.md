@@ -297,6 +297,16 @@ Signed fields and external AAD may each carry context. Required values must
 agree wherever both are present. Preserve a portable issuer object only when
 its consumer checks the separate audience-bound access evidence.
 
+For witnessed enrollment in a provisioned deployment, `oid4vci-proof` uses a
+96-byte external binding. Concatenate the approved Admission audience, the
+full witnessed device thumbprint, and SHA-256 of the normalized HTTPS issuer
+base URL, including its final slash. The existing proof payload authenticates
+the issuer DID and the nonce for the current access token. The proof purpose
+and credential configuration select the issuance action. The issuer derives
+its expected binding from local policy and the witnessed keys. It verifies
+the proof before the credential request can consume the token, check current
+status, or submit an issuance to the log.
+
 The inventory covers the current closed `CosePurpose` registry. A proposed
 binding is an implementation requirement for the corresponding retained path.
 Existing native routing and L2 bindings stay in their own layer. Configure

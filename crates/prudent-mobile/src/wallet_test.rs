@@ -423,16 +423,20 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             serde_json::to_vec(&foreign_offer).unwrap(),
             None
         ),
-        Err(EnrollmentWalletError::IssuerResponse)
+        Err(EnrollmentWalletError::OfferRejected)
     ));
-    assert_eq!(log.len().unwrap(), 2, "issuer A returned a real credential");
+    assert_eq!(
+        log.len().unwrap(),
+        1,
+        "issuer A refused the foreign proof before logging"
+    );
     assert_eq!(
         reads,
         (
             status_requests.load(Ordering::SeqCst),
             checkpoint_requests.load(Ordering::SeqCst),
         ),
-        "a fresh response for the other audience must stop before authority refresh"
+        "a foreign wallet must stop before authority refresh"
     );
     task.abort();
 }

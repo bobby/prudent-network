@@ -271,7 +271,8 @@ impl EnrollmentWallet {
             url::Url::parse(&site.issuer_url).map_err(|_| EnrollmentWalletError::Configuration)?;
         let issuer_root = tls_root(&site.issuer_tls_root_der)?;
         let wallet = WalletHttps::new(issuer_url, issuer_root)
-            .map_err(|_| EnrollmentWalletError::Configuration)?;
+            .map_err(|_| EnrollmentWalletError::Configuration)?
+            .with_admission_audience(audience);
         let pin = PinnedContentLog::new(site.log_origin, site.log_verifier_key)
             .map_err(|_| EnrollmentWalletError::Configuration)?;
         let snapshot = AdmissionSnapshot::decode(&site.status_catalogue)
