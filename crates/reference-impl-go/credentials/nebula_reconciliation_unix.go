@@ -96,12 +96,8 @@ func (s *StatusHistory) ReconcileNebulaWithdrawals(expected StatusHistoryFloor, 
 	}
 	deploymentName := hex.EncodeToString(deployment[:])
 	for subject := range revoked {
-		hash := sha256.New()
-		hash.Write([]byte("prudent-nebula-certificate-name-v1\x00"))
-		hash.Write(deployment[:])
-		hash.Write(subject[:])
 		result.Markers = append(result.Markers, NebulaRemovalMarker{
-			Name: hex.EncodeToString(hash.Sum(nil)), Deployment: deploymentName, RevokedAtMS: now.LatestMS,
+			Name: nebulaInventorySubject(deployment, subject), Deployment: deploymentName, RevokedAtMS: now.LatestMS,
 		})
 	}
 	slices.SortFunc(result.Markers, func(a, b NebulaRemovalMarker) int { return cmp.Compare(a.Name, b.Name) })
@@ -130,4 +126,12 @@ func (s *StatusHistory) nebulaWithdrawalObservation(state *statusHistorySnapshot
 	}
 	observations[index] = &observation
 	return &observation
+}
+
+func nebulaInventorySubject(deployment, subject [32]byte) string {
+	hash := sha256.New()
+	hash.Write([]byte("prudent-nebula-certificate-name-v1\x00"))
+	hash.Write(deployment[:])
+	hash.Write(subject[:])
+	return hex.EncodeToString(hash.Sum(nil))
 }

@@ -138,6 +138,14 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     note.add_sigs(&[&signer]).unwrap();
     if let Some(source) = &https {
         fs::write(source.directory.join("checkpoint.note"), note.to_bytes()).unwrap();
+        let member_note_body = format!(
+            "log.example/prudent\n{}\n{}\n",
+            checkpoint.tree_size,
+            STANDARD.encode(checkpoint.root_hash)
+        );
+        let mut member_note = signed_note::Note::new(member_note_body.as_bytes(), &[]).unwrap();
+        member_note.add_sigs(&[&signer]).unwrap();
+        fs::write(root.join("member-checkpoint.note"), member_note.to_bytes()).unwrap();
     }
     CheckpointHistory::initialize(
         &root.join("checkpoint.sqlite"),
@@ -225,6 +233,13 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .unwrap();
     };
     write_status(1, now, 0);
+    if let Some(source) = &https {
+        fs::copy(
+            source.directory.join("status.cose"),
+            root.join("initial-status.cose"),
+        )
+        .unwrap();
+    }
     let host_pub = root.join("node-9.pub");
     let rotated_pub = root.join("node-10.pub");
     if online {
@@ -1238,6 +1253,28 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     assert_eq!(after["pki"]["blocklist"], serde_json::json!(fingerprints));
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
 
+    if let Some(witness) = std::env::var_os("PRUDENT_NEBULA_GO_WITNESS") {
+        let independent = Command::new(witness)
+            .arg("-test.run=^TestProductionNebulaEnrollmentWitness$")
+            .arg("-test.v")
+            .env("PRUDENT_TEST_NEBULA_FIXTURE", root)
+            .env("PRUDENT_TEST_NEBULA_CERT", &nebula_cert)
+            .output()
+            .unwrap();
+        assert!(
+            independent.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&independent.stdout),
+            String::from_utf8_lossy(&independent.stderr)
+        );
+        for name in ["initial.cose", "rotation.cose", "withdrawals.cose"] {
+            fs::rename(
+                root.join("go-publications").join(name),
+                root.join("publications").join(name),
+            )
+            .unwrap();
+        }
+    }
     let receiver_probe = inventory_script.with_file_name("probe-nebula-receiver.py");
     let guard = std::env::var_os("PRUDENT_NEBULA_LAB_TIME_GUARD");
     let mut command = Command::new(&python);
