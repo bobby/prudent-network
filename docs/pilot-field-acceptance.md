@@ -79,6 +79,34 @@ monotonic elapsed timer for measurements during clock-change exercises.
 | Authority and recovery | Exercise the single-root topology first, then the scoped two-root topology and refusal of an unapproved third authority. Rotate an issuer key, revoke a lost device, and have the second operator restore authority and relay state. Recheck the withdrawal and the current app key after recovery. |
 | Privacy and operability | Check logs, stored state and emitted destinations for unexpected content or identifiers. Use synthetic traffic to test whether issuers, relays, operators and unrelated enrolled devices can read conversations or change the verified correspondent. Inspect who can access restricted audit records. Have the second operator repeat deployment, rollback and restore using the pinned instructions. |
 
+## Record privacy and retention at each Site
+
+Before testing, have both Site operators approve the expected destinations,
+metadata fields, audit readers, and retention limits for the deployed
+configuration. Use the [joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
+to agree which fields each role may observe. Capture one restricted result for
+each applicable row at each Site.
+
+| Boundary | Record and verify |
+| --- | --- |
+| Admission and audit | Identify the issuer, witness, and reviewer roles allowed to read enrollment and recovery records. Use a permitted reviewer and a separate ordinary account to verify that access follows the approved role policy. Check that routine authority diagnostics contain only approved operating fields. |
+| Nebula and local routing | Inspect normal operator diagnostics and observe destinations during a synthetic exchange. Record exposed endpoint, timing, and routing metadata. Check that deployed telemetry has the approved destinations and that centrally collected data excludes member communication histories. |
+| SimpleX SMP and XFTP | Confirm that intended endpoints receive synthetic direct and group messages and matching attachments. Inspect operator-visible relay logs, state, and queued-file paths for the plaintext markers. Record any visible timing, queue, or transfer metadata and compare it with the approved inventory. |
+| Clients and backups | Record enabled application diagnostics, backup destinations, and which roles can read the resulting data. Check the deployed settings after a restart and the documented rollback. |
+
+For each in-scope store, record its approved readers, maximum retention, and
+observed deletion behavior. When local incident diagnostics are enabled, include
+their configured byte and age limits and verify automatic deletion with an
+eligible synthetic record. Record the deployed setting, inspection time, outcome
+and restricted evidence reference. Mark unobserved deletion or uninspected
+surfaces as missing. Keep contact codes, credentials, contents and raw captures
+in authorized local storage. The shared result uses synthetic labels, field
+categories, outcomes, and opaque evidence references.
+
+The [isolated SimpleX and Nebula drills](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
+provide a starting point for selecting plaintext markers. Run the privacy checks
+against the actual deployed configuration before recording a field pass.
+
 ## Check foreground delivery coverage
 
 The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)
