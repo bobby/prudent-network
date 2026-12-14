@@ -278,6 +278,18 @@ def check_ipv6_withdrawal(nodes, receiver):
             "retained certificate lost IPv6 TCP or UDP access")
 
 
+def observe_receiver_denial(nodes, receiver, ipv6_session):
+    eventually(lambda: ping(ipv6_session) == "denied",
+               "receiver did not end the established IPv6 TCP session")
+    ipv6_denied_at = time.monotonic()
+    require(all(not echo_once(nodes[index], receiver) for index in (2, 3)),
+            "a withdrawn certificate retained fresh IPv4 access")
+    check_ipv6_withdrawal(nodes, receiver)
+    fresh_denied_at = time.monotonic()
+    require(echo_once(nodes[4], receiver), "retained certificate lost IPv4 access")
+    return ipv6_denied_at, fresh_denied_at
+
+
 def require(condition, label):
     if not condition:
         raise RuntimeError(label)
@@ -1306,6 +1318,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     "authority retained the withdrawn member's manifest")
             require((marker_dir / f"{retained_subject}.yaml").is_file(),
                     "authority removed the retained member's manifest")
+        decision_observed_at = time.monotonic()
         if reissue_command is not None:
             require_rejected("subject already withdrawn", *reissue_command,
                              "--withdrawal-dir", marker_dir, empty_stdout=True)
@@ -1495,11 +1508,14 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         first_ack_ms = round((acknowledged_at - decision_at) * 1000)
         observed_denial_ms = round((denied_at - reload_requested_at) * 1000)
         first_denial_ms = round((denied_at - decision_at) * 1000)
-        receiver_outcomes = {1: {"acknowledged_generation": 3, "decision_to_ack_ms": first_ack_ms,
-                                 "decision_to_established_denial_ms": first_denial_ms}}
-        eventually(lambda: ping(ipv6_sessions[1]) == "denied",
-                   "withdrawal did not end the established IPv6 TCP session")
-        check_ipv6_withdrawal(nodes, 1)
+        first_ipv6_denial, first_fresh_denial = observe_receiver_denial(nodes, 1, ipv6_sessions[1])
+        receiver_outcomes = {1: {
+            "acknowledged_generation": 3,
+            "decision_to_ack_ms": first_ack_ms,
+            "decision_to_established_denial_ms": first_denial_ms,
+            "decision_to_ipv6_established_denial_ms": round((first_ipv6_denial - decision_at) * 1000),
+            "decision_to_fresh_denial_ms": round((first_fresh_denial - decision_at) * 1000),
+        }}
         if signing_fixture is not None:
             receiver = PARTITIONED_RECEIVER
             partial = check_fleet(
@@ -1534,22 +1550,21 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             eventually(lambda: ping(sessions[receiver]) == "denied",
                        "receiver kept established traffic after publisher link recovery", seconds=18)
             denied_at = time.monotonic()
-            require(not echo_once(nodes[3], receiver) and echo_once(nodes[4], receiver),
-                    "receiver did not deny fresh withdrawn access and preserve the control after recovery")
+            ipv6_denied_at, fresh_denied_at = observe_receiver_denial(nodes, receiver, ipv6_sessions[receiver])
             receiver_outcomes[receiver] = {
                 "acknowledged_generation": 3,
                 "decision_to_ack_ms": round((acknowledged_at - decision_at) * 1000),
                 "decision_to_established_denial_ms": round((denied_at - decision_at) * 1000),
+                "decision_to_ipv6_established_denial_ms": round((ipv6_denied_at - decision_at) * 1000),
+                "decision_to_fresh_denial_ms": round((fresh_denied_at - decision_at) * 1000),
                 "publisher_fetch_during_partition": "failed",
                 "last_acknowledged_during_partition": 2,
                 "established_and_new_access_during_partition": "allowed",
                 "reconnect_to_ack_ms": round((acknowledged_at - healed_at) * 1000),
                 "reconnect_to_established_denial_ms": round((denied_at - healed_at) * 1000),
+                "reconnect_to_fresh_denial_ms": round((fresh_denied_at - healed_at) * 1000),
                 "new_access_after_reconnect": "denied",
             }
-            eventually(lambda: ping(ipv6_sessions[receiver]) == "denied",
-                       "healed receiver did not end the established IPv6 TCP session")
-            check_ipv6_withdrawal(nodes, receiver)
         for index in (2, 3):
             require(not echo_once(nodes[index]), f"node {index} retained application access")
         require(echo_once(nodes[4]), "retained member lost application access")
@@ -1731,6 +1746,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             "withdrawal_suppressed_certificate_at_release": authority_fixture is not None,
             "retirement_suppressed_certificate_at_release": authority_fixture is not None,
             "recovery_checked_signer_floor": signing_fixture is not None,
+            "issuer_decision_observation_window_ms": round((decision_observed_at - decision_at) * 1000),
             "receiver_outcomes": receiver_outcomes,
             "retained_certificates": 2,
             "new_access_after_restart": "denied",

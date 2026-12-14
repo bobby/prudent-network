@@ -65,7 +65,7 @@ distribution and representative mobile enforcement remain #71 work.
 
 | Consumer | New-access denial that must be demonstrated | Existing-session behavior that must be demonstrated | Current gap and failure/restart posture |
 |---|---|---|---|
-| Nebula | Block **every** still-valid issued certificate fingerprint at every relevant receiver. Cover renewal, overlapping CAs and reissuance. Deleting a CA-side file leaves a retained certificate usable. | Verify tunnel teardown and application-traffic denial after activating the blocklist; explicitly configure invalid/expired-session handling. | The lab records overlapping certificates, applies a signed blocklist at two Linux receivers and measures acknowledgement and traffic denial independently. A delayed receiver continues accepting traffic until its update takes effect. Production fleet distribution and mobile validation remain #71 requirements. Short certificate lifetime bounds expiry. |
+| Nebula | Block **every** still-valid issued certificate fingerprint at every relevant receiver. Cover renewal, overlapping CAs and reissuance. Deleting a CA-side file leaves a retained certificate usable. | Verify tunnel teardown and application-traffic denial after activating the blocklist; explicitly configure invalid/expired-session handling. | The stock v1.12.0 lab measures acknowledgement, fresh denial and established-session denial at both Linux receivers. It covers renewal across CAs, failed reload, delayed receipt and restore. An isolated receiver continues accepting traffic until its update takes effect. Site-specific deployment and mobile behavior remain field requirements under #78 and #263. |
 | Yggdrasil | Confirm listener/auto-peering rules and endpoint/service denial through both direct and transit paths. Empty `AllowedPublicKeys` does not mean deny all. | Confirm how the pinned binary treats existing peerings and sessions on reconfiguration; independently enforce service access. | Emitted JSON does not configure or acknowledge the running daemon. Keeping old config retains old permissions. A shared group password, where supported upstream, is not projected by this agent and is not individual revocation. |
 | MeshCore group adapter | Deliver and activate a replacement PSK at all retained receivers; a removed recipient must not obtain the new key. Test old-key traffic and delayed/offline recipients. | Define the old/new-key overlap and prove the selected cutoff with the actual radio implementation. Already received plaintext cannot be revoked. | Local envelope files do not establish key delivery/activation. Group secrets can be shared by insiders. Agent rotation state is in memory; filesystem errors/restart and mixed-key partitions need a recovery protocol. |
 | Tor v3 | Apply the changed authorization set and test a client retaining its former key/descriptor material. **Zero members must remain private**; removing the last `.auth` file is not a deny-all control. | Pin and test restart/reload semantics, descriptor caching and existing circuits/application sessions. Do not promise immediate eviction from a successful unlink. | The agent does file writes/unlinks, not Tor lifecycle/traffic checks. Previous emitted-client tracking is volatile, so restart can leave stale files. An empty or wholly invalid authorization directory can expose the onion service; a tested deny-all strategy is a pilot blocker. |
@@ -124,6 +124,28 @@ controlled probe traffic. Production metrics should expose aggregate health and
 apply versions without member names, peer graphs or a per-member activity log
 (#61). Any necessary certificate-fingerprint inventory is protected authorization
 state, not an authentication-history journal.
+
+## Nebula measurement evidence
+
+The [signed Nebula test](../crates/prudent-mesh/tests/nebula_withdrawals_cli.rs)
+asserts results from both expected Linux receivers. Its monotonic observation
+window starts before requesting the issuer withdrawal and ends when the issuer
+returns its projected state. The issuance decision occurred within that
+interval. The report measures acknowledgement, the first observed termination
+of each established TCP session, and fresh denial with both overlapping
+certificates through IPv4 TCP and IPv6 TCP and UDP. Fresh-denial timing covers
+completion of the probes at that receiver. The millisecond values are
+observation bounds for the synthetic run. The test also requires retained
+traffic, detects a missing receipt, and repeats denial after receiver restart.
+One receiver has to regain its publisher link before applying the current
+publication.
+
+For the selected pilot, operate the receiver through signed publication and
+apply, and measure traffic as described in the
+[operator runbook](pilot-operator-runbook.md#exercise-issuance-and-publication).
+Use the host-local [Nebula PKI semantics](https://nebula.defined.net/docs/config/pki/#pkiblocklist)
+when reviewing the reload result. The source and receiver report document when
+a successful reload was observed. Packet outcomes establish effective denial.
 
 ## What the current testbed measures
 

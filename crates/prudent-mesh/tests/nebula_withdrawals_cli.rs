@@ -203,12 +203,20 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         assert_eq!(ipv6["fresh_tcp_and_udp_after_withdrawal"], "denied");
         assert_eq!(ipv6["fresh_tcp_and_udp_after_restart"], "denied");
         assert_eq!(ipv6["retained_tcp_and_udp"], "delivered");
-        assert!(
+        let times = [
+            report["issuer_decision_observation_window_ms"]
+                .as_u64()
+                .unwrap(),
+            receiver["decision_to_ack_ms"].as_u64().unwrap(),
             receiver["decision_to_established_denial_ms"]
                 .as_u64()
-                .unwrap()
-                >= receiver["decision_to_ack_ms"].as_u64().unwrap()
-        );
+                .unwrap(),
+            receiver["decision_to_ipv6_established_denial_ms"]
+                .as_u64()
+                .unwrap(),
+            receiver["decision_to_fresh_denial_ms"].as_u64().unwrap(),
+        ];
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
     }
     assert_eq!(
         receivers["5"]["older_continuity_restore_offline"],
@@ -232,6 +240,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             .as_u64()
             .unwrap()
             >= partitioned["reconnect_to_ack_ms"].as_u64().unwrap()
+    );
+    assert!(
+        partitioned["reconnect_to_fresh_denial_ms"]
+            .as_u64()
+            .unwrap()
+            >= partitioned["reconnect_to_established_denial_ms"]
+                .as_u64()
+                .unwrap()
     );
     assert_eq!(partitioned["new_access_after_reconnect"], "denied");
     let cold = &report["cold_receiver_provisioning"];

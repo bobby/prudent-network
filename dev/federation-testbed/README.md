@@ -39,8 +39,9 @@ The probe uses synthetic Prudent manifests and a removal marker. It verifies
 and records both certificates in a fresh durable inventory before producing the
 receiver blocklist. It exercises the local applier against one Linux receiver,
 including an unavailable control socket, a successful retry, and restart.
-Authenticated multi-receiver distribution and mobile apply behavior remain
-#71/#72 requirements.
+This first command is the local apply control. The signed consumer CI job
+below exercises authenticated distribution to both receivers. Mobile and
+physical field validation remain under #263 and #78.
 
 The consumer evidence workflow also runs the stock Nebula enrollment and
 withdrawal commands against a synthetic HTTPS authority on loopback. The
@@ -56,7 +57,11 @@ then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
 publication stops the old key's traffic while the replacement stays
-connected. A subsequent device withdrawal also stops the replacement.
+connected. A subsequent device withdrawal also stops the replacement. For each
+receiver, the report records the acknowledgement, established IPv4 and IPv6
+tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
+and outdated acknowledgements keep the fleet result incomplete.
+[Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
 ## Operate the local Nebula issuance inventory
 

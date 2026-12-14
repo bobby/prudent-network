@@ -198,9 +198,9 @@ Start a new collection after a restart or restore. Keep the roster fixed
 through the drill, including receivers that are unavailable.
 [Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
 
-Record one timed traffic result per expected receiver. Exercise both a fresh connection
-and an established session using the withdrawn device, with an unaffected
-device as a control. Repeat after receiver restart and with both valid
+Record one timed traffic result per expected receiver. Measure new access
+and established-session denial separately from the reload acknowledgement.
+Keep an unaffected device as a control. Repeat after receiver restart and with both valid
 certificates during a renewal overlap. Enable the origin service at boot and
 the publisher and receiver timers only after the manual runs pass and the
 cadence satisfies the approved denial budget.

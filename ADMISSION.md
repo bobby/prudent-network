@@ -1021,8 +1021,15 @@ Revocation requires mapping each member to **all** still-valid issued certificat
 fingerprints, including renewal and CA overlap, and activating receiver-side
 blocklists throughout the relevant network. Deleting a CA-side file or emitting
 `NebulaRemovalMarker` cannot revoke a certificate retained by a client.
-Confirmed application, new-access denial and existing-tunnel behavior are #71
-requirements; the current manifest adapter does not satisfy them.
+The selected Nebula pilot uses the [issuance inventory and signed publication](dev/federation-testbed/README.md#operate-the-local-nebula-issuance-inventory)
+and the [signed receiver apply path](dev/federation-testbed/README.md#verify-snapshots-distributed-between-hosts)
+to put each fingerprint into the running receiver's deny list. Each receiver
+reports the target generation, last acknowledged generation and pending reload.
+The pinned upstream lab checks fresh traffic and an established session
+separately from configuration acknowledgement. Field acceptance repeats the
+checks on the approved endpoints and paths.
+[Consumer enforcement](docs/consumer-enforcement.md#required-enforcement-evidence) ·
+[Operator runbook](docs/pilot-operator-runbook.md#exercise-issuance-and-publication)
 
 ### 10.2 Yggdrasil
 
