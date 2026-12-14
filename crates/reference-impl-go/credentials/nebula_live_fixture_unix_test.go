@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -83,6 +84,11 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil || verified.Member.Status != ref || verified.ValidUntilMS != bucket.ValidUntilMS {
 		t.Fatalf("projected deadline or status reference differs: %d, %v", verified.ValidUntilMS, err)
 	}
+	maxAge, err := strconv.ParseUint(string(read("status-max-age-ms")), 10, 64)
+	if err != nil || maxAge == 0 || maxAge > maxStatusValidityMS {
+		t.Fatal("invalid configured status age in the fixture")
+	}
+	certificateDeadline := now + min(verified.ValidUntilMS-now, maxAge)
 	witness := DirectNebulaWitness{Issuer: issuer, RequiredScope: "mesh.peer", WitnessedDevice: memberKeys.Thumbprint(), Deployment: deployment}
 	name := nebulaInventorySubject(witness.Deployment, witness.WitnessedDevice)
 	var fingerprints [2][32]byte
@@ -95,7 +101,7 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 			t.Fatal(err)
 		}
 		fingerprints[i] = nebulaFixtureCertificate(t, nebulaCert, filepath.Join(root, fixture.certificate),
-			filepath.Join(root, "nebula-trust.crt"), name, hex.EncodeToString(host[:]), fixture.network, verified.ValidUntilMS)
+			filepath.Join(root, "nebula-trust.crt"), name, hex.EncodeToString(host[:]), fixture.network, certificateDeadline)
 	}
 	if fingerprints[0] == fingerprints[1] {
 		t.Fatal("rotation must issue a distinct fingerprint")

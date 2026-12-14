@@ -249,6 +249,11 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     };
     write_status(1, now, 0);
     if let Some(source) = &https {
+        fs::write(
+            root.join("status-max-age-ms"),
+            online_status_max_age.to_string(),
+        )
+        .unwrap();
         fs::copy(
             source.directory.join("status.cose"),
             root.join("initial-status.cose"),
