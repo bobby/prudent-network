@@ -163,19 +163,24 @@ spool used by the inventory publisher.
 
 ```sh
 prudent-meshd reconcile-nebula-withdrawal --config "$issuer_config" \
+  --authority-time-socket "$authority_time_socket" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
   --spool "$private_withdrawal_spool"
 ```
 
 The command writes a marker only for an authenticated revoked reference.
-Its report counts unavailable sources and invalid references, so review
-those counts even when the command succeeds. A previously authenticated
-denial can still produce a marker during an outage. Publish and apply the
-resulting inventory changes using the receiver workflow below.
+Review the report for unavailable sources, invalid references and
+unavailable time even when the command succeeds. Without usable
+authenticated time, reconciliation reads retained denials only. It skips
+publisher refresh and can still write a marker for a known withdrawal.
+Publish and apply confirmed changes using the receiver workflow below.
 [Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
 
 The scheduled publisher uses the same deployment identifier to reconcile the
-whole enrollment directory before consuming the spool. Check that it reports
+whole enrollment directory before consuming the spool. Configure
+`NEBULA_AUTHORITY_TIME_SOCKET` in its private environment file. A separate
+publisher account uses its own time-only service and socket under the
+approved Site policy. Check that it reports
 zero missing credentials and no unavailable coverage. If a record is missing,
 re-project it from verified enrollment evidence and repeat publication.
 Verify any known withdrawals that published during the incomplete run.
