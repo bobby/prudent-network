@@ -1,21 +1,12 @@
 ; DisasterLogEntry — ADMISSION.md §8.4.
-; Phase 1B.4 landing per ADR-0021, with the 1B.5 follow-up adding
-; the explicit DISASTER_LOG_ENTRY_DOMAIN_TAG-prefixed signing input
-; (review H-2).
 ;
-; One step in the Site's local append-only Disaster Mode log.
-; Hash-chained to the previous entry, signed by the Site root with
-; an Ed25519 COSE_Sign1 envelope (short-validity operational record;
-; the retroactive batch in Rekor provides the hybrid integrity over
-; the whole sequence).
+; One step in the Site's local append-only Disaster Mode log. The
+; Site root signs the canonical entry using COSE_Sign1 with authenticated
+; purpose "disaster-log-entry" per PROTOCOLS.md §3.1 and ADR-0090.
 ;
-; The Site root signature inside the COSE_Sign1 envelope is over
-;   SHA-256(DISASTER_LOG_ENTRY_DOMAIN_TAG || len_be(canonical) ||
-;           canonical(this map))
-; NOT over the raw canonical bytes (which would be vulnerable to
-; cross-protocol replay under the L15-shared Ed25519 root key).
-; Verifiers — including the chain verifier — MUST compute the same
-; domain-separated digest before calling Ed25519 verify.
+; Round-opening evidence is a genesis record of type round_open. It has
+; sequence zero, the genesis previous hash and an empty payload. Its signed
+; timestamp must be at or before the decision interval's earliest bound.
 ;
 ; The chain-linkage `prev_hash` field is the SHA-256 of the raw
 ; canonical bytes (no domain tag) — that's deliberate: the chain

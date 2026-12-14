@@ -7,14 +7,6 @@ use thiserror::Error;
 /// Errors returned by [`super::DisasterIssuer`] /
 /// [`super::DisasterLog`] / [`super::build_batch`].
 ///
-/// The 1B.5 follow-up pruned three speculative variants —
-/// `WrongRound`, `SiteDidMismatch`, `AuthRoundMismatch` — that the
-/// review (L11 reverse-check, security-review checklist item 17)
-/// found were defined but never emitted by any code path. The
-/// issuer constructs every authorization's `site_did` and `round_id`
-/// from its own state, so by construction no mismatch can arise; if
-/// a future API exposes caller-supplied versions of those fields,
-/// re-add the variants then.
 #[derive(Debug, Error)]
 pub enum DisasterIssuerError {
     #[error("disaster audit rejected: {0}")]
@@ -33,6 +25,52 @@ pub enum DisasterIssuerError {
     /// time per issuer instance; multi-round bookkeeping is Phase 1C.
     #[error("disaster log already has an open round")]
     RoundAlreadyOpen,
+
+    /// A closed round is kept intact for later reconciliation.
+    #[error("disaster log already contains a closed round")]
+    RoundAlreadyClosed,
+
+    #[error("disaster log timestamp is earlier than its preceding entry")]
+    RoundClockRegression,
+
+    #[error("disaster authorization has not started")]
+    AuthorizationNotYetValid,
+
+    #[error(transparent)]
+    Time(#[from] prudent_core::clock::DecisionTimeError),
+
+    #[error("disaster log is unavailable")]
+    LogUnavailable,
+
+    #[cfg(feature = "durable-status")]
+    #[error("protected disaster log: {0}")]
+    LogStorage(#[from] crate::verifier::StatusError),
+
+    #[cfg(feature = "durable-status")]
+    #[error("disaster log database: {0}")]
+    LogDatabase(#[from] rusqlite::Error),
+
+    #[cfg(feature = "durable-status")]
+    #[error("disaster log database does not match its configuration or schema")]
+    LogFormat,
+
+    #[cfg(feature = "durable-status")]
+    #[error("disaster log does not contain the exact retained prefix")]
+    LogFloor,
+
+    #[error("disaster round has reached its issuance capacity")]
+    RoundCapacity,
+
+    #[error("disaster issuance ID is already recorded at sequence {sequence}")]
+    IssuanceAlreadyRecorded { sequence: u64 },
+
+    /// The audit entry committed and must remain available for reconciliation.
+    #[error("disaster issuance recorded at sequence {sequence}, but time failed validation before release: {source}")]
+    IssuanceRecorded {
+        sequence: u64,
+        #[source]
+        source: prudent_core::clock::DecisionTimeError,
+    },
 
     /// The officer quorum on the presented [`prudent_core::disaster::DisasterAuthorization`]
     /// failed verification — the issuer refuses to log an authorization

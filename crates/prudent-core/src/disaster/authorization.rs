@@ -88,6 +88,39 @@ impl DisasterAuthorization {
         )
     }
 
+    pub(super) fn check_officer_signature_limits(&self) -> Result<(), DisasterError> {
+        if self.officer_signatures.len() > MAX_OFFICERS_PER_AUTH {
+            return Err(CredentialError::WrongField {
+                field: "officer_signatures",
+                reason: "signature count exceeds MAX_OFFICERS_PER_AUTH",
+            }
+            .into());
+        }
+        for signature in &self.officer_signatures {
+            if signature.officer_id.is_empty() || signature.officer_id.len() > MAX_OFFICER_ID_LEN {
+                return Err(CredentialError::WrongField {
+                    field: "officer_id",
+                    reason: "officer ID must have between 1 and 64 bytes",
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify the authorization names the identity derived from its four keys.
+    pub fn verify_subject_binding(&self) -> Result<(), DisasterError> {
+        let thumbprint = self
+            .target
+            .subject_keys
+            .thumbprint()
+            .map_err(DisasterError::SubjectKeyset)?;
+        if thumbprint.as_bytes() != &self.target.subject_pubkey_thumbprint {
+            return Err(DisasterError::SubjectThumbprintMismatch);
+        }
+        Ok(())
+    }
+
     /// Verify the required inline Site root signature against the pinned keys.
     pub fn verify_site_root_sig(&self, site_root_pks: &KeySetBytes) -> Result<(), DisasterError> {
         use crate::crypto::hybrid::verify_hybrid_44_bytes;
@@ -95,6 +128,7 @@ impl DisasterAuthorization {
             .site_root_sig
             .as_ref()
             .ok_or(DisasterError::SiteRootSigMissing)?;
+        self.check_officer_signature_limits()?;
         let input = self.site_root_signing_input();
         verify_hybrid_44_bytes(&site_root_pks.ed25519, &site_root_pks.mldsa, &input, sig)
             .map_err(|source| DisasterError::SiteRootSigFailed { source })
@@ -124,14 +158,22 @@ impl DisasterAuthorization {
         let officer_signatures = decode_officer_signatures(&map)?;
         let site_root_sig = decode_optional_site_root_sig(&map)?;
 
-        Ok(Self {
+        let authorization = Self {
             issuance_id,
             target,
             site_did,
             round_id,
             officer_signatures,
             site_root_sig,
-        })
+        };
+        if authorization.encode_payload() != payload {
+            return Err(CredentialError::WrongField {
+                field: "disaster authorization",
+                reason: "unexpected fields or noncanonical payload",
+            }
+            .into());
+        }
+        Ok(authorization)
     }
 
     /// Canonical payload for officer signing, before either role's signatures
@@ -283,6 +325,13 @@ fn decode_officer_signatures(map: &Map) -> Result<Vec<OfficerSig>, DisasterError
             _ => return Err(CredentialError::NotAMap("officer_sig entry not a map").into()),
         };
         let officer_id = extract_string_capped(&m, "officer_id", MAX_OFFICER_ID_LEN)?;
+        if officer_id.is_empty() {
+            return Err(CredentialError::WrongField {
+                field: "officer_id",
+                reason: "officer ID cannot be empty",
+            }
+            .into());
+        }
         let sig_bytes: ByteString = m.extract::<&str, ByteString>("ed25519_sig").map_err(|e| {
             match m.get::<&str, CBOR>("ed25519_sig") {
                 None => CredentialError::MissingField("ed25519_sig"),

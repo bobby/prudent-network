@@ -8,7 +8,8 @@ use futures_util::FutureExt as _;
 use prudent_admission::transparency::MemoryContentLog;
 use prudent_admission::transparency::{ContentLogSubmitter, PendingLogged44};
 use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 use prudent_admission::disaster::{
     build_batch, DisasterIssuer, DisasterIssuerError, DisasterLog, InMemoryDisasterLog,
@@ -17,16 +18,23 @@ use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_admission::verifier::{TrustedRoot, Verifier, VerifierError};
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::{
+    DecisionTime, DecisionTimeError, FixedClock, IntervalClock, TimeInterval,
+};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::crypto::primitives::sign_ed25519;
 use prudent_core::disaster::{
-    officer_signing_input, verify_log_chain, DisasterAuthorization, DisasterLogEntry,
-    DisasterOfficerSet, EntryType, IssuanceTarget, Officer, OfficerSig,
+    officer_signing_input, verify_log_chain, DisasterAuthorization, DisasterError,
+    DisasterLogEntry, DisasterOfficerSet, EntryType, IssuanceTarget, Officer, OfficerSig,
 };
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle};
 
 const NOW_MS: u64 = 1_700_500_000_000;
+
+fn decision_at(now_ms: u64) -> DecisionTime {
+    DecisionTime::new(Arc::new(FixedClock::new(now_ms)))
+}
 
 struct SiteSetup {
     site_did: DidUri,
@@ -138,7 +146,7 @@ fn sign_officer_set_envelope(
 /// Extract the `RoundOpen` log-entry envelope from a log. Verifier
 /// inputs require this evidence to flip into disaster mode.
 fn round_open_envelope<L: DisasterLog>(log: &L) -> Ed25519Envelope {
-    let entries = log.snapshot();
+    let entries = log.snapshot().unwrap();
     entries
         .into_iter()
         .find(|(e, _)| matches!(e.entry_type, EntryType::RoundOpen))
@@ -211,7 +219,13 @@ fn happy_path_round_issuance_batch_and_verify() {
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
 
     let (auth, _seq) = issuer
-        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .record_issuance(
+            [0x55; 16],
+            target,
+            sigs,
+            vec![0xCC; 64],
+            decision_at(NOW_MS),
+        )
         .expect("issuance must succeed");
     assert_eq!(log.len(), 2);
 
@@ -267,7 +281,12 @@ fn happy_path_round_issuance_batch_and_verify() {
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = round_open_envelope(&*log);
     let claim = verifier
-        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(
+            &auth,
+            &officer_set_env,
+            &round_open_env,
+            decision_at(NOW_MS),
+        )
         .expect("verify_disaster_issued");
     assert_eq!(
         claim.subject_pubkey_thumbprint,
@@ -279,8 +298,18 @@ fn happy_path_round_issuance_batch_and_verify() {
 
     // Chain verifies end-to-end too — defensive cross-check that the
     // issuer signed every entry correctly.
-    let entries: Vec<_> = log.snapshot().into_iter().map(|(e, _)| e).collect();
-    let envelopes: Vec<_> = log.snapshot().into_iter().map(|(_, env)| env).collect();
+    let entries: Vec<_> = log
+        .snapshot()
+        .unwrap()
+        .into_iter()
+        .map(|(e, _)| e)
+        .collect();
+    let envelopes: Vec<_> = log
+        .snapshot()
+        .unwrap()
+        .into_iter()
+        .map(|(_, env)| env)
+        .collect();
     verify_log_chain(&entries, &envelopes, &site_ks.ed25519).expect("chain");
     let _ = &site_sks_for_chain;
 }
@@ -340,26 +369,262 @@ fn disaster_verification_cannot_extend_ordinary_checkpoint_authority() {
             unsigned.issuance_id,
             unsigned.target,
             signatures,
-            NOW_MS,
             vec![],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap();
     let roster = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open = round_open_envelope(log.as_ref());
     world
         .verifier
-        .verify_disaster_issued(&auth, &roster, &round_open, expires)
+        .verify_disaster_issued(&auth, &roster, &round_open, decision_at(expires))
         .unwrap();
     assert!(matches!(
         ordinary.verify(input(expires)),
         Err(VerifierError::Rekor(RekorError::STHStale))
     ));
     assert!(matches!(
-        world
-            .verifier
-            .verify_disaster_issued(&auth, &roster, &round_open, auth.target.valid_until),
+        world.verifier.verify_disaster_issued(
+            &auth,
+            &roster,
+            &round_open,
+            decision_at(auth.target.valid_until)
+        ),
         Err(VerifierError::DisasterAuthOutOfWindow { .. })
+    ));
+}
+
+#[test]
+fn disaster_issuance_and_verification_enforce_subject_and_quorum_binding() {
+    for duplicate_key in [false, true] {
+        let SiteSetup {
+            site_did,
+            site_secrets,
+            mut officer_set,
+            mut officer_signing,
+        } = site_setup();
+        let mut target = build_target(NOW_MS);
+        if duplicate_key {
+            officer_set.officers[1].ed25519_pub = officer_set.officers[0].ed25519_pub;
+            officer_signing[1] = officer_signing[0].clone();
+        } else {
+            target.subject_pubkey_thumbprint[0] ^= 1;
+        }
+
+        let log = Arc::new(InMemoryDisasterLog::new());
+        let issuer = DisasterIssuer::new(
+            site_did.clone(),
+            site_secrets.clone(),
+            officer_set.clone(),
+            log.clone(),
+        );
+        let mut auth = DisasterAuthorization {
+            issuance_id: [0x55; 16],
+            target,
+            site_did: site_did.clone(),
+            round_id: [0xAA; 8],
+            officer_signatures: vec![],
+            site_root_sig: None,
+        };
+        issuer
+            .open_round(auth.round_id, NOW_MS - 1, vec![])
+            .unwrap();
+        auth.officer_signatures = officer_sigs_two_of_three(&auth, &officer_signing);
+
+        let expected = |error: &DisasterError| {
+            matches!(error, DisasterError::DuplicateOfficerKey) && duplicate_key
+                || matches!(error, DisasterError::SubjectThumbprintMismatch) && !duplicate_key
+        };
+        assert!(matches!(
+            issuer.record_issuance(
+                auth.issuance_id,
+                auth.target.clone(),
+                auth.officer_signatures.clone(),
+                vec![],
+                decision_at(NOW_MS),
+            ),
+            Err(DisasterIssuerError::QuorumInvalid(error)) if expected(&error)
+        ));
+        assert_eq!(log.len(), 1, "only the round-open record should be present");
+
+        auth.site_root_sig = Some(prudent_core::crypto::hybrid::sign_hybrid_44(
+            &site_secrets.ed25519,
+            &site_secrets.mldsa,
+            &auth.site_root_signing_input(),
+        ));
+        let root_pubkeys = KeySetBytes::from(&site_secrets.public_keys());
+        auth.verify_site_root_sig(&root_pubkeys).unwrap();
+        let auth = DisasterAuthorization::decode_payload(&auth.encode_payload()).unwrap();
+        let verifier = Verifier::new(
+            vec![TrustedRoot {
+                site: site_did,
+                root_pubkeys,
+            }],
+            Arc::new(InMemoryStatusProvider::new()),
+            Arc::new(MemorySTHCache::new()),
+            LogId::new([0xAA; 32]),
+        );
+        let roster = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+        let round_open = round_open_envelope(log.as_ref());
+        assert!(matches!(
+            verifier.verify_disaster_issued(&auth, &roster, &round_open, decision_at(NOW_MS)),
+            Err(VerifierError::DisasterQuorumFailed(error)) if expected(&error)
+        ));
+    }
+}
+
+#[derive(Debug)]
+struct ScriptedTime(Mutex<VecDeque<Result<TimeInterval, DecisionTimeError>>>);
+
+impl IntervalClock for ScriptedTime {
+    fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+        let mut samples = self.0.lock().unwrap();
+        if samples.len() > 1 {
+            return samples.pop_front().unwrap();
+        }
+        *samples.front().unwrap()
+    }
+}
+
+fn scripted_decision(
+    samples: impl IntoIterator<Item = Result<TimeInterval, DecisionTimeError>>,
+) -> DecisionTime {
+    DecisionTime::from_interval_clock(Arc::new(ScriptedTime(Mutex::new(
+        samples.into_iter().collect(),
+    ))))
+}
+
+#[test]
+fn disaster_authority_checks_uncertainty_and_resamples_at_release() {
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        mut officer_set,
+        officer_signing,
+    } = site_setup();
+    let officer_last_ms = NOW_MS + 20;
+    officer_set.officers[0].valid_until = officer_last_ms;
+    let log = Arc::new(InMemoryDisasterLog::new());
+    let issuer = DisasterIssuer::new(
+        site_did.clone(),
+        site_secrets.clone(),
+        officer_set.clone(),
+        log.clone(),
+    );
+    let round_id = [0xAA; 8];
+    issuer.open_round(round_id, NOW_MS - 100, vec![]).unwrap();
+    let auth = DisasterAuthorization {
+        issuance_id: [0x56; 16],
+        target: build_target(NOW_MS),
+        site_did: site_did.clone(),
+        round_id,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+
+    let issue = |unsigned: &DisasterAuthorization, time| {
+        issuer.record_issuance(
+            unsigned.issuance_id,
+            unsigned.target.clone(),
+            officer_sigs_two_of_three(unsigned, &officer_signing),
+            vec![],
+            time,
+        )
+    };
+    let uncertain_start = TimeInterval::new(NOW_MS - 1, NOW_MS + 1);
+    let exact_officer_end = TimeInterval::new(NOW_MS, officer_last_ms);
+    let uncertain_expiry = TimeInterval::new(NOW_MS, officer_last_ms + 1);
+    assert!(matches!(
+        issue(&auth, scripted_decision([uncertain_start])),
+        Err(DisasterIssuerError::AuthorizationNotYetValid)
+    ));
+    assert!(matches!(
+        issue(&auth, scripted_decision([uncertain_expiry])),
+        Err(DisasterIssuerError::QuorumInvalid(
+            DisasterError::OfficerNotActive { .. }
+        ))
+    ));
+
+    // Advance time immediately before the append builder receives the log head.
+    assert!(matches!(
+        issue(
+            &auth,
+            scripted_decision([
+                exact_officer_end,
+                exact_officer_end,
+                exact_officer_end,
+                uncertain_expiry
+            ])
+        ),
+        Err(DisasterIssuerError::Time(DecisionTimeError::Expired { .. }))
+    ));
+    assert_eq!(log.len(), 1);
+
+    let (signed, _) = issue(&auth, scripted_decision([exact_officer_end])).unwrap();
+    assert_eq!(log.snapshot().unwrap()[1].0.timestamp, NOW_MS);
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: site_did,
+            root_pubkeys: KeySetBytes::from(&site_secrets.public_keys()),
+        }],
+        Arc::new(InMemoryStatusProvider::new()),
+        Arc::new(MemorySTHCache::new()),
+        LogId::new([0xAA; 32]),
+    );
+    let roster = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
+    let round_open = round_open_envelope(log.as_ref());
+    let verify = |time| verifier.verify_disaster_issued(&signed, &roster, &round_open, time);
+    verify(scripted_decision([exact_officer_end])).unwrap();
+    assert!(matches!(
+        verify(scripted_decision([uncertain_start])),
+        Err(VerifierError::DisasterAuthOutOfWindow { .. })
+    ));
+    assert!(matches!(
+        verify(scripted_decision([uncertain_expiry])),
+        Err(VerifierError::DisasterQuorumFailed(
+            DisasterError::OfficerNotActive { .. }
+        ))
+    ));
+    assert!(matches!(
+        verify(scripted_decision([
+            exact_officer_end,
+            exact_officer_end,
+            exact_officer_end,
+            exact_officer_end,
+            Err(DecisionTimeError::HoldoverUnavailable),
+        ])),
+        Err(VerifierError::DecisionTime(
+            DecisionTimeError::HoldoverUnavailable
+        ))
+    ));
+
+    // A lost observation after the audit append withholds the authorization.
+    let mut second = auth;
+    second.issuance_id[0] += 1;
+    assert!(matches!(
+        issue(
+            &second,
+            scripted_decision(
+                [exact_officer_end; 5]
+                    .into_iter()
+                    .chain([Err(DecisionTimeError::HoldoverUnavailable)])
+            )
+        ),
+        Err(DisasterIssuerError::IssuanceRecorded {
+            sequence: 2,
+            source: DecisionTimeError::HoldoverUnavailable,
+        })
+    ));
+    assert_eq!(log.len(), 3, "committed evidence stays available for audit");
+    assert!(matches!(
+        issue(&second, scripted_decision([exact_officer_end])),
+        Err(DisasterIssuerError::IssuanceAlreadyRecorded { sequence: 2 })
+    ));
+    assert_eq!(log.len(), 3);
+    issuer.close_round(NOW_MS + 1, vec![]).unwrap();
+    assert!(matches!(
+        issuer.open_round([0xBB; 8], NOW_MS + 2, vec![]),
+        Err(DisasterIssuerError::RoundAlreadyClosed)
     ));
 }
 
@@ -398,7 +663,12 @@ fn verifier_rejects_disaster_auth_from_unknown_site() {
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&placeholder, &officer_set_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(
+            &placeholder,
+            &officer_set_env,
+            &round_open_env,
+            decision_at(NOW_MS),
+        )
         .unwrap_err();
     assert!(matches!(err, VerifierError::IssuerPubkeysUnauthenticated));
 }
@@ -453,7 +723,7 @@ fn verifier_rejects_officer_set_for_different_site() {
     let evil_env = sign_officer_set_envelope(&evil_set, &site_secrets.ed25519);
     let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&auth, &evil_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(&auth, &evil_env, &round_open_env, decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(err, VerifierError::DisasterOfficerSetSiteMismatch));
 }
@@ -507,7 +777,12 @@ fn verifier_rejects_out_of_window_authorization() {
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, too_early)
+        .verify_disaster_issued(
+            &auth,
+            &officer_set_env,
+            &round_open_env,
+            decision_at(too_early),
+        )
         .unwrap_err();
     assert!(matches!(err, VerifierError::DisasterAuthOutOfWindow { .. }));
 }
@@ -554,9 +829,8 @@ fn issuer_rejects_authorization_with_below_quorum_sigs() {
             [0x55; 16],
             target,
             only_alice,
-            NOW_MS,
             vec![0xCC; 64],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .unwrap_err();
     assert!(matches!(err, DisasterIssuerError::QuorumInvalid(_)));
@@ -594,7 +868,13 @@ fn batch_submission_captures_canonical_envelope_bytes() {
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
     issuer
-        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .record_issuance(
+            [0x55; 16],
+            target,
+            sigs,
+            vec![0xCC; 64],
+            decision_at(NOW_MS),
+        )
         .unwrap();
     issuer.close_round(NOW_MS + 1000, vec![0xCC; 64]).unwrap();
 
@@ -650,7 +930,7 @@ fn batch_submission_captures_canonical_envelope_bytes() {
     .expect("audit verification");
     assert_eq!(checked, batch);
     // Every original signature survives the batch encode/decode path.
-    for (record, (_, original)) in checked.log_entries.iter().zip(log.snapshot()) {
+    for (record, (_, original)) in checked.log_entries.iter().zip(log.snapshot().unwrap()) {
         assert_eq!(record.envelope(), &original);
     }
     let mut replacement = batch;
@@ -673,6 +953,183 @@ fn batch_submission_captures_canonical_envelope_bytes() {
         ),
         Err(DisasterIssuerError::ContentLog(_))
     ));
+}
+
+#[test]
+fn reconciliation_checks_contents_even_with_a_valid_chain_and_receipt() {
+    use prudent_admission::disaster::verify_logged_batch;
+    use prudent_admission::transparency::SignedCheckpoint;
+    use prudent_core::codec::{cose::HybridEnvelope44, CosePurpose};
+    use prudent_core::disaster::{chain::sign_entry, DisasterBatch, DisasterLogRecord};
+
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let log = Arc::new(InMemoryDisasterLog::new());
+    let issuer = DisasterIssuer::new(
+        site_did.clone(),
+        site_secrets.clone(),
+        officer_set,
+        log.clone(),
+    );
+    let unsigned = DisasterAuthorization {
+        issuance_id: [0x54; 16],
+        target: build_target(NOW_MS),
+        site_did: site_did.clone(),
+        round_id: [0xAA; 8],
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    issuer
+        .open_round(unsigned.round_id, NOW_MS - 1, vec![])
+        .unwrap();
+    let (auth, _) = issuer
+        .record_issuance(
+            unsigned.issuance_id,
+            unsigned.target.clone(),
+            officer_sigs_two_of_three(&unsigned, &officer_signing),
+            vec![],
+            decision_at(NOW_MS),
+        )
+        .unwrap();
+    issuer.close_round(NOW_MS + 2, vec![]).unwrap();
+    let original = log.snapshot().unwrap();
+    let root = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: KeySetBytes::from(&site_secrets.public_keys()),
+    };
+
+    for case in [
+        "valid",
+        "second open",
+        "time regression",
+        "foreign Site",
+        "unsigned authorization",
+        "duplicate ID",
+    ] {
+        let mut entries: Vec<_> = original.iter().map(|(entry, _)| entry.clone()).collect();
+        match case {
+            "valid" => {}
+            "second open" => {
+                entries[1].entry_type = EntryType::RoundOpen;
+                entries[1].payload.clear();
+            }
+            "time regression" => {
+                let mut later = entries[1].clone();
+                later.timestamp += 1;
+                // Keep every authorization and record within the round.
+                let mut second = auth.clone();
+                second.issuance_id[0] += 1;
+                second.officer_signatures = officer_sigs_two_of_three(&second, &officer_signing);
+                second.site_root_sig = Some(prudent_core::crypto::hybrid::sign_hybrid_44(
+                    &site_secrets.ed25519,
+                    &site_secrets.mldsa,
+                    &second.site_root_signing_input(),
+                ));
+                later.payload = second.encode_payload();
+                entries.insert(1, later);
+            }
+            "foreign Site" => {
+                let mut foreign = auth.clone();
+                foreign.site_did = DidUri::new("did:web:other.example").unwrap();
+                foreign.officer_signatures = officer_sigs_two_of_three(&foreign, &officer_signing);
+                foreign.site_root_sig = Some(prudent_core::crypto::hybrid::sign_hybrid_44(
+                    &site_secrets.ed25519,
+                    &site_secrets.mldsa,
+                    &foreign.site_root_signing_input(),
+                ));
+                entries[1].payload = foreign.encode_payload();
+            }
+            "unsigned authorization" => {
+                let mut unsigned = auth.clone();
+                unsigned.site_root_sig = None;
+                entries[1].payload = unsigned.encode_payload();
+            }
+            "duplicate ID" => entries.insert(1, entries[1].clone()),
+            _ => unreachable!(),
+        }
+        let mut previous_hash = DisasterLogEntry::genesis_prev_hash();
+        let mut records = Vec::new();
+        let restored = InMemoryDisasterLog::new();
+        for (seq, mut entry) in entries.into_iter().enumerate() {
+            entry.seq = seq as u64;
+            entry.prev_hash = previous_hash;
+            previous_hash = entry.canonical_hash();
+            let (entry, envelope) = sign_entry(entry, &site_secrets.ed25519).unwrap();
+            records.push(DisasterLogRecord::from_envelope(&envelope).unwrap());
+            if case != "duplicate ID" {
+                restored
+                    .append_with_links(&mut |_, _, _| Ok((entry.clone(), envelope.clone())))
+                    .unwrap();
+            }
+        }
+        if case != "duplicate ID" {
+            assert_eq!(
+                build_batch(&restored, site_did.clone(), &site_secrets).is_ok(),
+                case == "valid",
+                "{case}"
+            );
+        }
+
+        let batch = DisasterBatch {
+            site_did: site_did.clone(),
+            round_id: auth.round_id,
+            round_opened_at: original[0].0.timestamp,
+            round_closed_at: original[2].0.timestamp,
+            log_entries: records,
+            log_head_hash: previous_hash,
+        };
+        let envelope = HybridEnvelope44::sign(
+            batch.encode_payload().unwrap(),
+            CosePurpose::DisasterBatch,
+            &site_secrets.ed25519,
+            &site_secrets.mldsa,
+        )
+        .unwrap();
+        let submitter = MemoryContentLog::new(LogId::new([0xAB; 32]));
+        let logged = PendingLogged44::prepare(
+            envelope,
+            CosePurpose::DisasterBatch,
+            &root.root_pubkeys,
+            submitter.log_id(),
+            CommitmentOpening::new([0x31; 32]),
+            AnchorEntropy::new([0x32; 32]),
+        )
+        .unwrap()
+        .submit(&submitter, NOW_MS / 1000)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+        let cache = MemorySTHCache::new();
+        let checkpoint = &logged.receipt.inclusion.checkpoint;
+        cache
+            .advance(
+                &submitter.log_id(),
+                SignedCheckpoint {
+                    origin: "synthetic checkpoint".into(),
+                    tree_size: checkpoint.tree_size,
+                    root_hash: checkpoint.root_hash,
+                    note_bytes: vec![],
+                    observed_at: NOW_MS / 1000,
+                },
+            )
+            .unwrap();
+        let result = verify_logged_batch(&logged, &root, submitter.log_id(), &cache, NOW_MS / 1000);
+        match case {
+            "valid" => assert_eq!(result.unwrap(), batch),
+            "unsigned authorization" => assert!(matches!(
+                result,
+                Err(DisasterIssuerError::Wire(DisasterError::SiteRootSigMissing))
+            )),
+            _ => assert!(
+                matches!(result, Err(DisasterIssuerError::Audit(_))),
+                "{case}: {result:?}"
+            ),
+        }
+    }
 }
 
 #[test]
@@ -753,7 +1210,13 @@ fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
     let (auth, _) = issuer
-        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .record_issuance(
+            [0x55; 16],
+            target,
+            sigs,
+            vec![0xCC; 64],
+            decision_at(NOW_MS),
+        )
         .unwrap();
 
     let (ks, _) = derive_keyset_from_seed([0x77; 32]);
@@ -775,7 +1238,7 @@ fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
     let round_open_env = round_open_envelope(&*log);
 
     let err = verifier
-        .verify_disaster_issued(&auth, &bad_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(&auth, &bad_env, &round_open_env, decision_at(NOW_MS))
         .unwrap_err();
     assert!(
         matches!(err, VerifierError::DisasterOfficerSetSigFailed(_)),
@@ -814,7 +1277,13 @@ fn verifier_rejects_round_open_with_wrong_round_id() {
     };
     let sigs = officer_sigs_two_of_three(&placeholder, &officer_signing);
     let (auth, _) = issuer
-        .record_issuance([0x55; 16], target, sigs, NOW_MS, vec![0xCC; 64], NOW_MS)
+        .record_issuance(
+            [0x55; 16],
+            target,
+            sigs,
+            vec![0xCC; 64],
+            decision_at(NOW_MS),
+        )
         .unwrap();
 
     let (ks, _) = derive_keyset_from_seed([0x77; 32]);
@@ -834,7 +1303,7 @@ fn verifier_rejects_round_open_with_wrong_round_id() {
     // round_open for a DIFFERENT round_id than the auth claims.
     let mismatched = synthesize_round_open_envelope(&site_secrets, [0xBB; 8], NOW_MS - 500);
     let err = verifier
-        .verify_disaster_issued(&auth, &officer_set_env, &mismatched, NOW_MS)
+        .verify_disaster_issued(&auth, &officer_set_env, &mismatched, decision_at(NOW_MS))
         .unwrap_err();
     assert!(matches!(
         err,
@@ -883,7 +1352,12 @@ fn verifier_rejects_authorization_missing_inline_site_root_sig() {
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = synthesize_round_open_envelope(&site_secrets, [0xAA; 8], NOW_MS - 1000);
     let err = verifier
-        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(
+            &auth,
+            &officer_set_env,
+            &round_open_env,
+            decision_at(NOW_MS),
+        )
         .unwrap_err();
     assert!(
         matches!(err, VerifierError::DisasterSiteRootSigFailed(_)),
@@ -905,7 +1379,153 @@ fn issuer_rejects_issuance_before_round_open() {
 
     let target = build_target(NOW_MS);
     let err = issuer
-        .record_issuance([0x55; 16], target, vec![], NOW_MS, vec![0xCC; 64], NOW_MS)
+        .record_issuance(
+            [0x55; 16],
+            target,
+            vec![],
+            vec![0xCC; 64],
+            decision_at(NOW_MS),
+        )
         .unwrap_err();
     assert!(matches!(err, DisasterIssuerError::RoundNotOpen));
+}
+
+#[cfg(all(feature = "durable-status", unix))]
+#[test]
+fn durable_round_recovers_with_exact_prefix_and_rejects_replayed_issuance() {
+    use prudent_admission::disaster::{DisasterLogFloor, SqliteDisasterLog};
+
+    let SiteSetup {
+        site_did,
+        site_secrets,
+        officer_set,
+        officer_signing,
+    } = site_setup();
+    let trusted = TrustedRoot {
+        site: site_did.clone(),
+        root_pubkeys: KeySetBytes::from(&site_secrets.public_keys()),
+    };
+    let round = [0xAA; 8];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("round.sqlite");
+    let old = dir.path().join("older.sqlite");
+    let fork = dir.path().join("different.sqlite");
+    let open = |path, floor| SqliteDisasterLog::open_existing(path, trusted.clone(), round, floor);
+
+    assert!(open(&path, DisasterLogFloor::EMPTY).is_err());
+    SqliteDisasterLog::initialize(&path, trusted.clone(), round).unwrap();
+    assert!(SqliteDisasterLog::initialize(&path, trusted.clone(), round).is_err());
+    assert!(matches!(
+        SqliteDisasterLog::open_existing(
+            &path,
+            trusted.clone(),
+            [0xAB; 8],
+            DisasterLogFloor::EMPTY
+        ),
+        Err(DisasterIssuerError::LogFormat)
+    ));
+    let issuer_for = |log| {
+        DisasterIssuer::new(
+            site_did.clone(),
+            site_secrets.clone(),
+            officer_set.clone(),
+            log,
+        )
+    };
+    let open_floor = {
+        let log = Arc::new(open(&path, DisasterLogFloor::EMPTY).unwrap());
+        let issuer = issuer_for(log.clone());
+        issuer.open_round(round, NOW_MS - 2, vec![]).unwrap();
+        let floor = log.recovery_floor().unwrap();
+        assert_eq!(floor.record_count, 1);
+        floor
+    };
+    // Drop both connections before copying the checkpointed database.
+    std::fs::copy(&path, &old).unwrap();
+
+    SqliteDisasterLog::initialize(&fork, trusted.clone(), round).unwrap();
+    {
+        let different = Arc::new(open(&fork, DisasterLogFloor::EMPTY).unwrap());
+        issuer_for(different)
+            .open_round(round, NOW_MS - 1, vec![])
+            .unwrap();
+    }
+    assert!(matches!(
+        open(&fork, open_floor),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+
+    let mut auth = DisasterAuthorization {
+        issuance_id: [0x73; 16],
+        target: build_target(NOW_MS),
+        site_did: site_did.clone(),
+        round_id: round,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    auth.officer_signatures = officer_sigs_two_of_three(&auth, &officer_signing);
+    let issue = |issuer: &DisasterIssuer<SqliteDisasterLog>| {
+        issuer.record_issuance(
+            auth.issuance_id,
+            auth.target.clone(),
+            auth.officer_signatures.clone(),
+            vec![],
+            decision_at(NOW_MS),
+        )
+    };
+    let (issued_floor, issued_record) = {
+        let log = Arc::new(open(&path, open_floor).unwrap());
+        let other_connection = Arc::new(open(&path, open_floor).unwrap());
+        let first = issuer_for(log.clone());
+        let second = issuer_for(other_connection.clone());
+        let barrier = std::sync::Barrier::new(2);
+        let pair = std::thread::scope(|scope| {
+            // Both callers use separate SQLite connections and the same ID.
+            let first_result = scope.spawn(|| {
+                barrier.wait();
+                issue(&first)
+            });
+            barrier.wait();
+            let second_result = issue(&second);
+            (first_result.join().unwrap(), second_result)
+        });
+        assert!(matches!(
+            pair,
+            (
+                Ok((_, 1)),
+                Err(DisasterIssuerError::IssuanceAlreadyRecorded { sequence: 1 })
+            ) | (
+                Err(DisasterIssuerError::IssuanceAlreadyRecorded { sequence: 1 }),
+                Ok((_, 1))
+            )
+        ));
+        assert_eq!(
+            log.snapshot().unwrap(),
+            other_connection.snapshot().unwrap()
+        );
+        let floor = log.recovery_floor().unwrap();
+        assert_eq!(floor.record_count, 2);
+        (floor, log.snapshot().unwrap().pop().unwrap())
+    };
+    assert!(matches!(
+        open(&old, issued_floor),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+
+    let log = Arc::new(open(&path, issued_floor).unwrap());
+    assert!(matches!(
+        issue(&issuer_for(log.clone())),
+        Err(DisasterIssuerError::IssuanceAlreadyRecorded { sequence: 1 })
+    ));
+    issuer_for(log.clone())
+        .close_round(NOW_MS + 1, vec![])
+        .unwrap();
+    let final_floor = log.recovery_floor().unwrap();
+    assert_eq!(final_floor.record_count, 3);
+    drop(log);
+
+    let restored = open(&path, final_floor).unwrap();
+    let (batch, _) = build_batch(&restored, site_did, &site_secrets).unwrap();
+    assert_eq!(batch.log_entries[1].envelope(), &issued_record.1);
+    assert_eq!(batch.log_entries[1].entry(), &issued_record.0);
 }

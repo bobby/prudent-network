@@ -174,3 +174,17 @@ returned floor separately before exposing the successor or handling another
 transition. An old floor, including a pre-quarantine floor, fails closed. The
 local record keeps up to 1,024 accepted claims and authenticates its history
 against the retained event ID on every decision.
+
+The disaster authorization witness independently encodes and verifies the
+Site-countersigned device claim, the signed officer roster and the signed
+round opening. Go reproduces the Rust fixtures byte for byte, including the
+two raw signing inputs and the COSE records. The shared corpus rejects
+duplicate officers, mismatched device keys, invalid countersignatures, and
+invalid round openings. The decision checks both ends of the supplied time
+interval. [Disaster authorization fixtures](../../spec/vectors/disaster-authorization/README.md)
+
+The disaster reconciliation witness authenticates the signed checkpoint,
+the private receipt and each original signed record. Go reproduces the
+complete positive batch and all inclusion receipts, and rejects invalid
+links, duplicate issuances and receipt changes.
+[Disaster reconciliation fixtures](../../spec/vectors/disaster-batch/README.md)

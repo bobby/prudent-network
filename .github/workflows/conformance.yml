@@ -254,6 +254,15 @@ jobs:
           cargo run -p prudent-core --example gen-keyfile-witness
           go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
+      - name: Disaster authorization and reconciliation witness regeneration
+        run: |
+          cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
+          cargo run --locked -p prudent-admission --example gen-disaster-batch-vectors
+      - name: Verify and regenerate the RFC 10049 probe witnesses
+        # The full Go race suite above checks the same locked witnesses.
+        run: |
+          cargo test --locked -p prudent-core --test roughtime_vectors
+          python3 spec/vectors/roughtime/generate.py
       - name: Locked vector bytes and file set are unchanged
         run: |
           git diff --exit-code -- spec/vectors

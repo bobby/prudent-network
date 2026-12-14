@@ -100,6 +100,13 @@ impl DisasterBatch {
                 max: MAX_LOG_ENTRIES_PER_BATCH,
             });
         }
+        if self.log_entries.len() < 2 {
+            return Err(CredentialError::WrongField {
+                field: "log_entries",
+                reason: "a batch requires an open and close record",
+            }
+            .into());
+        }
         let cbor: CBOR = self.to_map().into();
         let bytes = cbor.to_cbor_data();
         if bytes.len() > MAX_DISASTER_BATCH_PAYLOAD {
@@ -119,6 +126,13 @@ impl DisasterBatch {
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, DisasterError> {
         let map = open_map_with_limit(payload, MAX_DISASTER_BATCH_PAYLOAD)?;
+        if map.len() != 8 {
+            return Err(CredentialError::WrongField {
+                field: "disaster batch",
+                reason: "unexpected batch fields",
+            }
+            .into());
+        }
         extract_protocol_version(&map, 1)?;
 
         let ty = extract_string_capped(&map, "type", MAX_TYPE_DISCRIMINATOR_LEN)?;
@@ -156,6 +170,14 @@ impl DisasterBatch {
             return Err(CredentialError::WrongField {
                 field: "log_entries",
                 reason: "log_entries exceeds MAX_LOG_ENTRIES_PER_BATCH",
+            }
+            .into());
+        }
+
+        if arr.len() < 2 {
+            return Err(CredentialError::WrongField {
+                field: "log_entries",
+                reason: "a batch requires an open and close record",
             }
             .into());
         }

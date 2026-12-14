@@ -353,7 +353,7 @@ pub enum VerifierError {
     #[error("disaster log chain validation failed: {0}")]
     DisasterLogChainBroken(prudent_core::disaster::DisasterError),
 
-    /// `now` is outside `auth.target.valid_from ..= auth.target.valid_until`.
+    /// A decision-time bound is outside the authorization’s half-open validity window.
     /// Same shape as `Expired` / `NotYetValid`, separate discriminator
     /// so operators can distinguish "regular VC expired" from
     /// "disaster authorisation expired" without parsing the message.

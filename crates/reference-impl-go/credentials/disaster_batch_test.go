@@ -1,0 +1,173 @@
+package credentials
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
+	"golang.org/x/mod/sumdb/note"
+	"golang.org/x/mod/sumdb/tlog"
+)
+
+func TestIndependentDisasterBatch(t *testing.T) {
+	const (
+		site = "did:web:site.example"
+		now  = uint64(1_700_500_000_000)
+	)
+	rootEd, rootML, rootKeys := fixtureKeys(t, 0x77)
+	read := func(corpus, name string) []byte {
+		t.Helper()
+		wire, err := os.ReadFile(filepath.Join("../../../spec/vectors", corpus, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	sign := func(scheme cose.Scheme, payload []byte, purpose string) []byte {
+		t.Helper()
+		key := rootML
+		if scheme == cose.Sign1 {
+			key = nil
+		}
+		env, err := cose.Sign(scheme, payload, purpose, nil, rootEd, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := env.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire
+	}
+	roundID := [8]byte(bytes.Repeat([]byte{0xAA}, 8))
+	batch := DisasterBatch{Site: site, Round: roundID, Opened: now - 100, Closed: now + 100}
+	entries := []disasterLogEntry{
+		{round: roundID, timestamp: batch.Opened, kind: "round_open", proof: bytes.Repeat([]byte{0xCC}, 64)},
+		{round: roundID, timestamp: now, kind: "issuance", payload: read("disaster-authorization", "authorization.cbor")},
+		{round: roundID, timestamp: batch.Closed, kind: "round_close"},
+	}
+	head := disasterGenesis
+	for i, e := range entries {
+		e.seq, e.previous = uint64(i), head
+		payload := e.encode()
+		head = sha256.Sum256(payload)
+		batch.records = append(batch.records, sign(cose.Sign1, payload, "disaster-log-entry"))
+	}
+	batch.Head = head
+	positiveEnvelope := sign(cose.Hybrid44, batch.encode(), disasterBatchPurpose)
+
+	const origin = "conformance.example/disaster-log"
+	seed := bytes.Repeat([]byte{0x71}, ed25519.SeedSize)
+	pub := ed25519.NewKeyFromSeed(seed).Public().(ed25519.PublicKey)
+	vkey, err := note.NewEd25519VerifierKey("conformance.example/disaster-log-key", pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := transparency.NewCheckpointPin(origin, vkey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := CredentialLogPin{ID: pin.LogID(), Origin: origin}
+	context, err := cose.ExternalAAD(disasterBatchPurpose, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := []string{"round", "wrong-head", "duplicate-issuance", "broken-link", "missing-countersignature"}
+	var hashes []tlog.Hash
+	reader := tlog.HashReaderFunc(func(indices []int64) ([]tlog.Hash, error) {
+		values := make([]tlog.Hash, len(indices))
+		for i, index := range indices {
+			values[i] = hashes[index]
+		}
+		return values, nil
+	})
+	generated := make([]loggedEnvelope, len(names))
+	for i, name := range names {
+		wire := read("disaster-batch", name+".cbor")
+		item, err := decodeLoggedHybrid44(wire, maxLoggedDisasterBatch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			item.wire = positiveEnvelope
+		}
+		item.log, item.index, item.size = policy.ID, uint64(i), uint64(len(names))
+		item.opening = repeatedBytes32(0x31)
+		digest, err := transparency.Digest(context, rootKeys.Thumbprint(), item.log, item.opening, item.wire)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.anchor, err = transparency.Sign(digest, repeatedBytes32(0x41+byte(i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry, err := item.anchor.Entry(digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := tlog.StoredHashes(int64(i), entry, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, stored...)
+		generated[i] = item
+	}
+	root, err := tlog.TreeHash(int64(len(names)), reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkpoint, err := pin.Restore(read("disaster-batch", "checkpoint.note"), transparency.CheckpointFloor{
+		Origin: origin, LogID: policy.ID, TreeSize: uint64(len(names)), RootHash: [32]byte(root), ObservedAtSeconds: now / 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, name := range names {
+		item := generated[i]
+		proof, err := tlog.ProveRecord(int64(len(names)), int64(i), reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		item.path = nil
+		for _, sibling := range proof {
+			item.path = append(item.path, [32]byte(sibling))
+		}
+		item.root = [32]byte(root)
+		wire := read("disaster-batch", name+".cbor")
+		if !bytes.Equal(loggedFixtureBytes(item), wire) {
+			t.Fatalf("Go did not reproduce %s", name)
+		}
+		ref, err := DisasterBatchReceiptReference(wire)
+		if err != nil || ref != checkpoint.Receipt().Reference() {
+			t.Fatalf("checkpoint reference for %s: %v", name, err)
+		}
+		verified, err := VerifyLoggedDisasterBatch(wire, site, rootKeys, policy, checkpoint.Receipt(), now)
+		switch name {
+		case "round":
+			wantID := [16]byte(bytes.Repeat([]byte{0x55}, 16))
+			if err != nil || verified.Round != roundID || len(verified.IssuanceIDs) != 1 || verified.IssuanceIDs[0] != wantID {
+				t.Fatalf("valid batch: %v", err)
+			}
+		default:
+			if !errors.Is(err, ErrDisasterBatch) {
+				t.Fatalf("%s: got %v, want %v", name, err, ErrDisasterBatch)
+			}
+		}
+	}
+	if _, err := VerifyLoggedDisasterBatch(
+		read("disaster-batch", "invalid-receipt.cbor"), site, rootKeys, policy, checkpoint.Receipt(), now,
+	); !errors.Is(err, ErrCredentialReceipt) {
+		t.Fatalf("changed inclusion proof: %v", err)
+	}
+	if _, err := VerifyLoggedDisasterBatch(
+		read("disaster-batch", "round.cbor"), site, rootKeys, policy, checkpoint.Receipt(), now+86_400_000,
+	); !errors.Is(err, ErrTime) {
+		t.Fatalf("expired checkpoint: %v", err)
+	}
+}

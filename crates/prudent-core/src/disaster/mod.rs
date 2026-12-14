@@ -78,7 +78,7 @@ pub use batch::{DisasterBatch, DisasterLogRecord};
 pub use chain::verify_log_chain;
 pub use log_entry::{DisasterLogEntry, EntryType};
 pub use officer_set::{DisasterOfficerSet, Officer};
-pub use quorum::verify_officer_quorum;
+pub use quorum::{verify_officer_quorum, verify_officer_quorum_interval};
 
 // --- L7 caps ------------------------------------------------------------
 
@@ -166,6 +166,22 @@ pub enum DisasterError {
         threshold: usize,
         set_size: usize,
     },
+
+    /// Two roster entries use the same signing key.
+    #[error("officer roster assigns the same Ed25519 public key to multiple officers")]
+    DuplicateOfficerKey,
+
+    /// The roster names a different Site from the authorization.
+    #[error("officer roster Site does not match the disaster authorization")]
+    OfficerSetSiteMismatch,
+
+    /// The authorized public keys cannot form a four-key thumbprint.
+    #[error("disaster authorization has an invalid subject key set: {0}")]
+    SubjectKeyset(#[source] crate::identity::ThumbprintError),
+
+    /// The signed thumbprint does not identify the authorized public keys.
+    #[error("disaster authorization subject thumbprint does not match its public keys")]
+    SubjectThumbprintMismatch,
 
     /// `verify_officer_quorum`: an officer signature references an
     /// `officer_id` not present in the supplied [`DisasterOfficerSet`].
