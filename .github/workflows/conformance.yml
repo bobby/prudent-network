@@ -127,8 +127,11 @@ jobs:
         run: go run -mod=readonly . ../../spec/vectors/transparency
       - name: Rust reproduces the stateful enrollment fixtures
         run: cargo test --locked -p prudent-admission --test oid4vci_e2e full_flow_round_trip_with_no_pin -- --exact
-      - name: Rust verifies the shared offline offer claim and durable redemption
-        run: cargo test --locked -p prudent-admission --features durable-status --test offline_offer_e2e
+      - name: Compare offline offer redemption and supervised recovery
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --test offline_offer_e2e
+          go -C crates/reference-impl-go test -mod=readonly ./credentials \
+            -run '^TestOfflineOfferSupervisedRecoveryCorpus$' -count=1 -args -regenerate-offline-offer-recovery
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
