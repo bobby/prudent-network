@@ -42,6 +42,17 @@ pub enum VerifierError {
     WorkerPanicked,
     #[error("verification worker was cancelled")]
     WorkerCancelled,
+    /// The verifier could not pull a current publication for a chain link.
+    #[error("federation link {hop} publication could not be fetched: {source}")]
+    ChainPublicationFetch {
+        hop: usize,
+        #[source]
+        source: crate::discovery::DiscoveryError,
+    },
+    /// The expected Site did not publish the exact presented carrier.
+    #[error("federation link {hop} is absent from its current Site publication")]
+    ChainPublicationMismatch { hop: usize },
+
     #[error("directly trusted issuer must not carry an unused TC path")]
     UnusedDirectTrustChain,
 

@@ -453,7 +453,9 @@ procedure is not evidence that those gates have already been met.
    pulled bundle is limited to 1 MiB and its declared issuer must equal the
    requested Site. The live pull compares the exact published credential
    bytes. Apply the normal signature, status and transparency checks before
-   using a discovered credential.
+   using a discovered credential. The fresh-publication verifier pulls every
+   presented federation link and rechecks authority after the pulls. Directly
+   trusted issuers do not require a federation link.
 3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.

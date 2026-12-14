@@ -18,7 +18,8 @@ use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
 use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{
-    CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
+    x_site_trust_bundle::MAX_TCS_PER_BUNDLE, CapabilityDelta, DidUri, FederationGroup,
+    MemberCredentialDigest, MemberVC, XSiteTC,
 };
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
@@ -30,6 +31,7 @@ use super::known_status::KnownStatusReferences;
 #[cfg(feature = "durable-status")]
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+use crate::discovery::BundleFetcher;
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
@@ -136,6 +138,7 @@ impl core::fmt::Debug for MembershipEvidence {
 pub const MAX_MEMBERSHIP_ARTIFACT_BYTES: usize = 64 * 1024;
 pub const MAX_MEMBERSHIP_EVIDENCE_BYTES: usize = 512 * 1024;
 
+#[derive(Clone)]
 pub struct VerifierInput {
     pub evidence: MembershipEvidence,
     pub required_capability: Scope,
@@ -530,6 +533,38 @@ impl Verifier {
         {
             self.verify(input)
         }
+    }
+
+    /// Verify a presentation using fresh publication for every presented
+    /// federation link. Use `HttpsBundleFetcher` for direct Site pulls.
+    /// Check normal authority before network requests and again after them
+    /// so an expired or revoked path cannot complete during the pull.
+    pub async fn verify_with_live_publication(
+        &self,
+        input: VerifierInput,
+        fetcher: &impl BundleFetcher,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        if input.evidence.chain.is_empty() {
+            return self.verify_async(input).await;
+        }
+
+        input.evidence.validate_limits()?;
+        self.verify_async(input.clone()).await?;
+        for (hop, link) in input.evidence.chain.iter().enumerate() {
+            let issuer = XSiteTC::decode_from_envelope(&link.envelope.envelope)?.issuer;
+            let carrier = link.envelope.encode()?;
+            let bundle = fetcher
+                .fetch(&issuer)
+                .await
+                .map_err(|source| VerifierError::ChainPublicationFetch { hop, source })?;
+            if bundle.issuer != issuer
+                || bundle.tcs.len() > MAX_TCS_PER_BUNDLE
+                || !bundle.tcs.iter().any(|published| *published == carrier)
+            {
+                return Err(VerifierError::ChainPublicationMismatch { hop });
+            }
+        }
+        self.verify_async(input).await
     }
 
     /// Verify a credential presentation. Ordered 8-step pipeline;

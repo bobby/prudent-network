@@ -30,6 +30,7 @@ var (
 	ErrDIDFetch            = errors.New("DID discovery fetch failed")
 	ErrDIDResponseTooLarge = errors.New("DID discovery response exceeds its size limit")
 	ErrDIDBundleService    = errors.New("missing XSiteTrustBundle service")
+	ErrDIDSiteUnconfigured = errors.New("Site is not configured for trust bundle discovery")
 )
 
 type ResolvedDIDDocument struct {
@@ -49,6 +50,7 @@ type DIDResolver struct {
 	client http.Client
 	ttl    time.Duration
 	now    func() time.Time
+	sites  map[string]struct{}
 
 	mutex sync.Mutex
 	lru   list.List
@@ -56,13 +58,21 @@ type DIDResolver struct {
 }
 
 // NewDIDResolver accepts the TLS roots for the Site endpoints. Nil uses the
-// system roots. A zero TTL uses the nominal day-long document cache.
-func NewDIDResolver(roots *x509.CertPool, ttl time.Duration) (*DIDResolver, error) {
-	if ttl < 0 || ttl > maxDIDCacheTTL {
+// system roots. A zero TTL uses the nominal day-long document cache. Only
+// explicitly provisioned Sites can supply a federation bundle.
+func NewDIDResolver(roots *x509.CertPool, ttl time.Duration, permittedSites []string) (*DIDResolver, error) {
+	if ttl < 0 || ttl > maxDIDCacheTTL || len(permittedSites) > maxMembershipRoots {
 		return nil, ErrDIDDocument
 	}
 	if ttl == 0 {
 		ttl = defaultDIDCacheTTL
+	}
+	sites := make(map[string]struct{}, len(permittedSites))
+	for _, did := range permittedSites {
+		if _, err := siteDIDURL(did); err != nil {
+			return nil, err
+		}
+		sites[did] = struct{}{}
 	}
 	if roots != nil {
 		roots = roots.Clone()
@@ -78,7 +88,7 @@ func NewDIDResolver(roots *x509.CertPool, ttl time.Duration) (*DIDResolver, erro
 			},
 			CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse },
 		},
-		ttl: ttl, now: time.Now, cache: make(map[string]*list.Element),
+		ttl: ttl, now: time.Now, sites: sites, cache: make(map[string]*list.Element),
 	}, nil
 }
 
@@ -167,6 +177,9 @@ func (r *DIDResolver) resolve(ctx context.Context, did string, origin url.URL) (
 // FetchTrustBundle pulls a current bundle from the Site's HTTPS origin.
 // Apply the credential and federation verifiers to any candidate links.
 func (r *DIDResolver) FetchTrustBundle(ctx context.Context, did string) (XSiteTrustBundle, error) {
+	if _, configured := r.sites[did]; !configured {
+		return XSiteTrustBundle{}, ErrDIDSiteUnconfigured
+	}
 	origin, err := siteDIDURL(did)
 	if err != nil {
 		return XSiteTrustBundle{}, err
