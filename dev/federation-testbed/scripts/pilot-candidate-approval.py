@@ -29,7 +29,7 @@ def candidate_from(path):
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
                               "site_time_sources", "site_privacy", "simplex_profiles",
                               "simplex_correspondents", "simplex_groups", "artifacts", "mobile_enrollment",
-                              "private_record"}, "candidate record")
+                              "authority_exercise", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
     if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
@@ -39,6 +39,7 @@ def candidate_from(path):
             or not private_record.strip()):
         raise InputError("missing or overlong private candidate record")
     pilot_time.validate_site_policies(candidate["site_time_sources"])
+    pilot_outage.validate_authority_policy(candidate["authority_exercise"])
     limits = candidate["operating_limits"]
     object_fields(limits, {"planned_outage_ms", "signed_status_max_age_ms",
                            "retained_authority_max_age_ms", "max_clock_uncertainty_ms"}, "operating limits")
@@ -131,7 +132,9 @@ def validated_plan(kind, path, *arguments):
 
 def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
-    outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"], receivers)
+    outage = pilot_outage.summarize(
+        args.outage_results, approval, limits, candidate["site_time_sources"], receivers, candidate["authority_exercise"],
+    )
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
     artifacts = pilot_artifacts.summarize(
         args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,

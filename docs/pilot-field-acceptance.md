@@ -32,6 +32,7 @@ All durations are in integer milliseconds.
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
 | `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
+| `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
@@ -337,6 +338,33 @@ The joint review checks coverage, fingerprint continuity and the observed
 refusal and recovery outcomes. It publishes counts only. The operators
 verify the provenance and command observations against the restricted
 evidence before accepting the report.
+
+### Witness authority scope, issuer rotation and operator recovery
+
+Approve the exact bilateral grant, intended deny cases, issuer cutover,
+and authority and relay recovery procedure in the private policy record.
+Use full Prudent root thumbprints. Keep each Site's original root, the
+synthetic unapproved root, and the successor distinct. Record the stock
+Nebula CA pins and application configurations in the same private policy.
+The Prudent thumbprints identify the issuance authority for this exercise.
+
+Complete the `authority_exercise` rows in the outage worksheet. In each row,
+set `observed_policy_sha256` from the actual policy record and include an opaque
+`evidence` reference for the operator observations. Use `observed_roots` to record
+the trusted Prudent root at each Site. The `bilateral` row also records the
+attempted third root under `unapproved`.
+
+| Case | Observations to record |
+| --- | --- |
+| `single-root` | Run both Sites under the selected single root. Verify authorized communication at both Sites before enabling federation. |
+| `bilateral` | Use the independent Site roots. Demonstrate permitted access in both directions under the approved grant. Exercise a request outside the grant and an equivalent request from the unapproved third root. Observe refusal for both. |
+| `issuer-rotation` | Apply the approved issuer cutover. Verify that the successor can authorize the planned access and that new authorization under the retired predecessor fails. |
+| `operator-restore` | Have the second operator restore the approved authority and relay state after rotation. Verify retained access, effective denial for the withdrawn device, and the current SimpleX correspondent on the participating endpoints. |
+
+Each outcome is a Boolean. Leave the entire row unfilled when evidence is
+missing. The joint review checks the root roster, policy digest and expected
+outcomes. The observers verify the grant, deployed decisions and recovery
+records in restricted storage. Shared output contains only outcome counts.
 
 
 ## Record privacy and retention at each Site
@@ -809,8 +837,8 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
 ```
 
 The command returns 0 if deployed artifacts, SimpleX correspondents,
-group access and ratchets, privacy, outage including the time and authority restore cases,
-delivery, and withdrawal pass. It returns 1 for incomplete or failed
+group access and ratchets, privacy, outage and time behavior, authority scope,
+rotation and restore, delivery, and withdrawal pass. It returns 1 for incomplete or failed
 observations and 2 for invalid approvals or inputs. For valid inputs the
 summary contains six aggregate reports. Use the worksheets and individual
 checkers to diagnose invalid evidence. Recovery and independent review still

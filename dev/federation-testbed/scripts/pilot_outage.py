@@ -9,6 +9,13 @@ SITES = ("a", "b")
 AUTHORITY_HISTORIES = ("issuer-status", "issuer-slots", "projection-status", "projection-checkpoint")
 RECOVERY_DIGESTS = ("retained_sha256", "older_sha256", "restored_sha256")
 RECOVERY_CHECKS = ("older_refused", "restored_accepted")
+AUTHORITY_CASES = {
+    "single-root": ("authorized_access_at_both_sites",),
+    "bilateral": ("authorized_access_at_both_sites", "outside_grant_rejected", "unapproved_root_rejected"),
+    "issuer-rotation": ("successor_authorized", "predecessor_rejected"),
+    "operator-restore": ("second_operator_restored_authority", "second_operator_restored_relay",
+                         "retained_access", "withdrawn_access_denied", "correspondent_reverified"),
+}
 PUBLISHER_CHECKS = {
     "reported_time_unavailable": True,
     "retained_withdrawal_published": True,
@@ -40,7 +47,60 @@ def worksheet(approval_sha256):
             }
             for site in SITES
         },
+        "authority_exercise": {
+            case: {"observed_policy_sha256": None, "observed_roots": None,
+                   "checks": dict.fromkeys(checks), "evidence": None}
+            for case, checks in AUTHORITY_CASES.items()
+        },
     }
+
+
+def validate_authority_policy(policy):
+    object_fields(policy, {"policy_sha256", "site_roots", "single_root_site", "unapproved_root",
+                           "rotation_site", "successor_root"}, "approved authority exercise")
+    object_fields(policy["site_roots"], set(SITES), "approved Site roots")
+    roots = (*policy["site_roots"].values(), policy["unapproved_root"], policy["successor_root"])
+    if (not all(text_pattern(value, SHA256) and value != "0" * 64 for value in (*roots, policy["policy_sha256"]))
+            or len(set(roots)) != len(roots)
+            or any(policy[key] not in SITES for key in ("single_root_site", "rotation_site"))):
+        raise InputError("invalid authority exercise policy or root roster")
+
+
+def check_authority_exercise(observations, policy):
+    object_fields(observations, set(AUTHORITY_CASES), "authority exercise cases")
+    roots = policy["site_roots"]
+    successor = roots | {policy["rotation_site"]: policy["successor_root"]}
+    expected_roots = {
+        "single-root": dict.fromkeys(SITES, roots[policy["single_root_site"]]),
+        "bilateral": roots | {"unapproved": policy["unapproved_root"]},
+        "issuer-rotation": successor,
+        "operator-restore": successor,
+    }
+    totals = dict.fromkeys(("pass", "missing", "policy-drift", "unexpected-outcome"), 0)
+    for case, fields in AUTHORITY_CASES.items():
+        row = observations[case]
+        object_fields(row, {"observed_policy_sha256", "observed_roots", "checks", "evidence"},
+                      "authority exercise observation")
+        checks = row["checks"]
+        object_fields(checks, set(fields), "authority exercise checks")
+        if all(row[key] is None for key in ("observed_policy_sha256", "observed_roots", "evidence")) and all(
+            value is None for value in checks.values()
+        ):
+            totals["missing"] += 1
+            continue
+        observed_roots = row["observed_roots"]
+        object_fields(observed_roots, set(expected_roots[case]), "observed authority roots")
+        if (not all(text_pattern(value, SHA256) and value != "0" * 64
+                    for value in (*observed_roots.values(), row["observed_policy_sha256"]))
+                or not text_pattern(row["evidence"], EVIDENCE)
+                or any(type(value) is not bool for value in checks.values())):
+            raise InputError("invalid authority exercise observation")
+        if row["observed_policy_sha256"] != policy["policy_sha256"] or observed_roots != expected_roots[case]:
+            totals["policy-drift"] += 1
+        else:
+            totals["pass" if all(checks.values()) else "unexpected-outcome"] += 1
+    expected = len(AUTHORITY_CASES)
+    return {"expected": expected, **totals, "authority_exercise_pass": totals["pass"] == expected}
 
 
 def check_site(row, allowed_uncertainty):
@@ -114,10 +174,11 @@ def check_publisher_time(sites, time_policies):
     return {"expected": len(SITES), **totals, "publisher_time_checks_pass": totals["pass"] == len(SITES)}
 
 
-def summarize(path, approval_sha256, limits, time_policies, receivers):
+def summarize(path, approval_sha256, limits, time_policies, receivers, authority_policy):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
     object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence",
-                            "sites", "time", "publisher_time", "authority_restore"}, "outage results")
+                            "sites", "time", "publisher_time", "authority_restore", "authority_exercise"},
+                  "outage results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
         raise InputError("outage results do not refer to the jointly approved pilot run")
     window = results["window_ms"]
@@ -138,6 +199,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
     time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
     restore = check_authority_restore(results["authority_restore"])
     publish = check_publisher_time(results["publisher_time"], time_policies)
+    exercise = check_authority_exercise(results["authority_exercise"], authority_policy)
     return {
         "window_ms": window,
         "window_result": window_result,
@@ -148,7 +210,8 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
         "time": time,
         "authority_restore": restore,
         "publisher_time": publish,
+        "authority_exercise": exercise,
         "outage_checks_pass": (window_result == "pass" and all(outcome == "pass" for outcome in outcomes)
                                and time["time_checks_pass"] and restore["authority_restore_checks_pass"]
-                               and publish["publisher_time_checks_pass"]),
+                               and publish["publisher_time_checks_pass"] and exercise["authority_exercise_pass"]),
     }

@@ -58,6 +58,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
                 "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
             },
+            "authority_exercise": {
+                "policy_sha256": "a0" * 32, "site_roots": {"a": "a1" * 32, "b": "a2" * 32},
+                "single_root_site": "a", "unapproved_root": "a3" * 32,
+                "rotation_site": "b", "successor_root": "a4" * 32,
+            },
             "simplex_profiles": {
                 site: {"direct": "require-pq", "private-group": "observe"} for site in ("a", "b")
             },
@@ -311,6 +316,20 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         for receiver in withdrawal.plan["receivers"] if receiver["id"].startswith(site + "-")
                     },
                 }
+        policy = self.candidate["authority_exercise"]
+        roots = policy["site_roots"]
+        rotated = roots | {"b": policy["successor_root"]}
+        for case, observed in (
+            ("single-root", {"a": roots["a"], "b": roots["a"]}),
+            ("bilateral", roots | {"unapproved": policy["unapproved_root"]}),
+            ("issuer-rotation", rotated),
+            ("operator-restore", rotated),
+        ):
+            row = self.outage["authority_exercise"][case]
+            self.assertTrue(all(value is None for value in row["checks"].values()))
+            self.assertIsNone(row["observed_roots"])
+            row.update(observed_policy_sha256=policy["policy_sha256"], observed_roots=observed.copy(),
+                       checks=dict.fromkeys(row["checks"], True), evidence="ev-9805")
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
             self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
@@ -438,6 +457,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["outage"]["authority_restore"]["pass"], 8)
+        self.assertEqual(summary["outage"]["authority_exercise"]["pass"], 4)
         self.assertEqual(summary["outage"]["publisher_time"]["pass"], 2)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
@@ -459,8 +479,39 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04",
-                        "b-android-05", "ev-9502", "ev-9604", "ev-9605"):
+                        "b-android-05", "ev-9502", "ev-9604", "ev-9605", "ev-9805",
+                        self.candidate["authority_exercise"]["policy_sha256"],
+                        *self.candidate["authority_exercise"]["site_roots"].values(),
+                        self.candidate["authority_exercise"]["unapproved_root"],
+                        self.candidate["authority_exercise"]["successor_root"]):
             self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_authority_exercise_requires_independent_roots_and_a_fresh_successor(self):
+        policy = self.candidate["authority_exercise"]
+        for changes in ({"site_roots": dict.fromkeys(("a", "b"), policy["site_roots"]["a"])},
+                        {"successor_root": policy["site_roots"]["b"]},
+                        {"rotation_site": "unknown"}):
+            with self.subTest(changes=changes):
+                self.candidate["authority_exercise"] = policy | changes
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("invalid authority exercise policy or root roster", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_authority_exercise_blocks_unapproved_access_and_restore_with_a_stale_root(self):
+        options, _, _ = self.prepare_review()
+        cases = self.outage["authority_exercise"]
+        cases["bilateral"]["checks"]["unapproved_root_rejected"] = False
+        cases["operator-restore"]["observed_roots"]["b"] = self.candidate["authority_exercise"]["site_roots"]["b"]
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(report["outage"]["authority_exercise"]["unexpected-outcome"], 1)
+        self.assertEqual(report["outage"]["authority_exercise"]["policy-drift"], 1)
+        self.assertTrue(report["outage"]["authority_restore"]["authority_restore_checks_pass"])
 
     def test_review_reports_both_checks_for_incomplete_observations(self):
         options, delivery, withdrawal = self.prepare_review()
