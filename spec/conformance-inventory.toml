@@ -157,9 +157,7 @@ evidence = [
   "crates/reference-impl-go/credentials/status_mutation_test.go",
   "crates/reference-impl-go/credentials/admission_snapshot_test.go",
 ]
-open = [
-  "Compare the selected consumer decisions against the signed observations retained by the shared HTTPS status sweep sequence.",
-]
+open = []
 
 [[contract]]
 name = "Online enrollment and offline offer redemption"
@@ -263,8 +261,11 @@ evidence = [
   "crates/prudent-core/tests/nebula_withdrawal_vectors.rs",
   "crates/prudent-mesh/tests/nebula_enrollment_cli.rs",
   "crates/prudent-mesh/tests/nebula_withdrawals_cli.rs",
+  "crates/prudent-admission/src/verifier/status_https_vectors.rs",
   "crates/reference-impl-go/credentials/nebula_host_key_test.go",
   "crates/reference-impl-go/credentials/direct_nebula_test.go",
+  "crates/reference-impl-go/credentials/nebula_reconciliation_unix.go",
+  "crates/reference-impl-go/credentials/status_https_vectors_unix_test.go",
   "crates/reference-impl-go/credentials/nebula_receiver_test.go",
   "crates/reference-impl-go/cose/nebula_withdrawals_test.go",
   ".github/workflows/consumer-evidence.yml",

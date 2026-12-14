@@ -1,5 +1,33 @@
 {
   "now_ms": 1750000000000,
+  "nebula": {
+    "deployment_byte": 69,
+    "withdrawal_name": "6d8b605c81e12109b4b6160be5529a3223da521f75d6253a7bad7897353f605f",
+    "targets": [
+      {
+        "subject_byte": 161,
+        "references": [
+          {"issuer": "did:web:b.example", "url": "https://a.example/status/0.cbor", "bucket": 0, "index": 0},
+          {"issuer": "did:web:a.example", "url": "https://a.example/status/0.cbor", "bucket": 0, "index": 0}
+        ]
+      },
+      {
+        "subject_byte": 162,
+        "references": [
+          {"issuer": "did:web:a.example", "url": "https://a.example/status/0.cbor", "bucket": 0, "index": 1},
+          {"issuer": "did:web:b.example", "url": "https://b.example/status/0.cbor", "bucket": 0, "index": 0}
+        ]
+      },
+      {
+        "subject_byte": 163,
+        "references": [
+          {"issuer": "did:web:a.example", "url": "https://a.example/status/1.cbor", "bucket": 0, "index": 0},
+          {"issuer": "did:web:a.example", "url": "https://a.example/status/0.cbor", "bucket": 1, "index": 0},
+          {"issuer": "did:web:a.example", "url": "https://a.example/status/0.cbor", "bucket": 0, "index": 8}
+        ]
+      }
+    ]
+  },
   "sweeps": [
     {
       "name": "initial",
