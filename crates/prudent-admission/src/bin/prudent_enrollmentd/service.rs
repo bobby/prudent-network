@@ -27,8 +27,9 @@ use prudent_admission::{
         CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
         OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
-    local_time::OPERATOR_TIME_PATH,
-    transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
+    issuer::x_site_tc::encode_x_site_publication,
+    local_time::{load_operator_time, OPERATOR_TIME_PATH},
+    transparency::{CheckpointHistory, HttpContentLog, MemorySTHCache, PinnedContentLog},
     verifier::{
         admission_snapshot::build_file_status_provider, HttpsStatusProvider, StatusBucketProvider,
         StatusHistory, StatusHistoryId,
@@ -40,8 +41,11 @@ use prudent_core::{
         Clock, ContinuityCheckedClock, DecisionTimeSource, ElapsedClock, RegressionCheckedClock,
         SystemClock,
     },
-    credentials::{AdmissionAudience, DidUri, StatusListRef},
-    identity::{keyfile::load_keyset, PubkeyThumbprint},
+    credentials::{
+        x_site_trust_bundle::{MAX_BUNDLE_PAYLOAD, MAX_TCS_PER_BUNDLE, MAX_TC_BYTES},
+        AdmissionAudience, DidUri, StatusListRef,
+    },
+    identity::{keyfile::load_keyset, KeySetBytes, PubkeyThumbprint},
     status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
     transparency::{AnchorEntropy, CommitmentOpening},
 };
@@ -93,6 +97,18 @@ enum Command {
     StatusHistoryInspect {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Stage a verified X-Site Trust Bundle for the Site's HTTPS publisher.
+    FederationBundle {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        checkpoint_history: PathBuf,
+        /// Exact retained logged trust credential. Repeat for each current link.
+        #[arg(long = "carrier")]
+        carriers: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Serve only authenticated time on a private Unix socket.
     ServeTime {
@@ -751,6 +767,63 @@ async fn write_offer(
     Ok(())
 }
 
+async fn stage_federation_bundle(
+    config: Config,
+    checkpoint_history: &Path,
+    carrier_paths: &[PathBuf],
+    out: &Path,
+) -> Result<(), Failure> {
+    if carrier_paths.len() > MAX_TCS_PER_BUNDLE {
+        return Err("too many X-Site Trust Bundle carriers".into());
+    }
+    let directory = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if out.exists() {
+        return Err("federation bundle output already exists".into());
+    }
+
+    let issuer = DidUri::new(&config.issuer_did)?;
+    let audience = approved_audience(&config.admission_audience)?;
+    require_directory(&config.site_keys, 0o077)?;
+    let issuer_keys = KeySetBytes::from(&load_keyset(&config.site_keys)?.public_keys());
+    let pin = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
+    let log = pin.id();
+    let checkpoints = CheckpointHistory::open_existing(checkpoint_history, pin)?;
+    let mut remaining_bytes = MAX_BUNDLE_PAYLOAD;
+    let mut carriers = Vec::with_capacity(carrier_paths.len());
+    for path in carrier_paths {
+        let mut bytes = read_bounded(path, remaining_bytes.min(MAX_TC_BYTES))?;
+        remaining_bytes -= bytes.len();
+        carriers.push(std::mem::take(&mut *bytes));
+    }
+    let published_at = if config.authenticated_time.is_some() {
+        load_operator_time(&config.admin_socket)
+            .await?
+            .decision()
+            .interval()?
+            .latest_ms()
+    } else {
+        SystemClock.now_ms()
+    };
+    let bundle = encode_x_site_publication(
+        &issuer,
+        &issuer_keys,
+        &audience,
+        log,
+        &checkpoints,
+        published_at,
+        &carriers,
+    )?;
+    let mut output = tempfile::NamedTempFile::new_in(directory)?;
+    output.write_all(&bundle)?;
+    output.as_file().sync_all()?;
+    output.persist_noclobber(out)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
 fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
     let bytes = read_bounded(path, MAX_CONFIG_BYTES)?;
     Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
@@ -802,6 +875,15 @@ pub async fn run() -> Result<(), Failure> {
                 serde_json::to_string(&history.retained_summary(&issuer, &reference)?)?
             );
             Ok(())
+        }
+        Command::FederationBundle {
+            config,
+            checkpoint_history,
+            carriers,
+            out,
+        } => {
+            stage_federation_bundle(read_config(&config)?, &checkpoint_history, &carriers, &out)
+                .await
         }
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
         #[cfg(target_os = "linux")]

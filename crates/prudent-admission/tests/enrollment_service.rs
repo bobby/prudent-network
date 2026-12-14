@@ -21,19 +21,23 @@ use prudent_admission::{
         wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
         PRE_AUTHORIZED_CODE_GRANT,
     },
-    transparency::{verify_signed_checkpoint, PinnedContentLog},
+    issuer::x_site_tc::{prepare_x_site_tc, XSiteTCIssuanceInput},
+    transparency::{
+        verify_signed_checkpoint, CheckpointHistory, MemoryContentLog, PinnedContentLog,
+    },
     verifier::{
         admission_snapshot::{AdmissionSnapshot, SnapshotBucket, ADMISSION_SNAPSHOT_VERSION},
         StatusHistory, StatusHistoryId,
     },
 };
 use prudent_core::{
+    capability::ScopeSet,
     clock::{Clock, SystemClock},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{AdmissionAudience, DidUri, MemberVC},
+    credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef, XSiteTrustBundle},
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
     status_list::StatusListBucket,
-    transparency::LoggedEnvelope44,
+    transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44},
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -53,6 +57,127 @@ mod roughtime;
 const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
 const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
+
+#[tokio::test]
+async fn federation_bundle_stages_only_the_configured_audience() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    let did = DidUri::new("did:web:site.example").unwrap();
+    let (_, site_keys) = derive_keyset_from_seed([0x71; 32]);
+    let (peer_keys, _) = derive_keyset_from_seed([0x72; 32]);
+    let keys_dir = root.join("keys");
+    fs::create_dir(&keys_dir).unwrap();
+    fs::set_permissions(&keys_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    write_keyset(&keys_dir, &site_keys).unwrap();
+    let log_key = ed25519_dalek::SigningKey::from_bytes(&[0x73; 32]);
+    let name = signed_note::KeyName::new(ORIGIN.to_owned()).unwrap();
+    let verifier_key =
+        signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
+    let pin = PinnedContentLog::new(ORIGIN.to_owned(), verifier_key.clone()).unwrap();
+    let log = MemoryContentLog::new(pin.id());
+    let capacities = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let now = SystemClock.now_ms();
+    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
+    let pending = prepare_x_site_tc(
+        XSiteTCIssuanceInput {
+            tc_id: [0x75; 16],
+            issuer_did: did.clone(),
+            subject_did: DidUri::new("did:web:peer.example").unwrap(),
+            subject_root_pubkeys: KeySetBytes::from(&peer_keys),
+            recognised_capabilities: capacities.clone(),
+            issuer_parent_caps: capacities,
+            valid_from: now - 1_000,
+            valid_until: now + 60_000,
+            status_list_ref: StatusListRef::new("https://site.example/federation-status", 0, 1)
+                .unwrap(),
+        },
+        &site_keys,
+        &audience,
+        pin.id(),
+        CommitmentOpening::new([0x76; 32]),
+        AnchorEntropy::new([0x77; 32]),
+    )
+    .unwrap();
+    let logged = pending.submit(&log, now / 1_000).await.unwrap();
+    let carrier = logged.encode().unwrap();
+    let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
+    let checkpoint = &logged.receipt.inclusion.checkpoint;
+    let text = format!(
+        "{ORIGIN}\n{}\n{}\n",
+        checkpoint.tree_size,
+        STANDARD.encode(checkpoint.root_hash)
+    );
+    let mut note = signed_note::Note::new(text.as_bytes(), &[]).unwrap();
+    note.add_sigs(&[&signer]).unwrap();
+    let history = root.join("checkpoint.sqlite");
+    CheckpointHistory::initialize(&history, &pin, &note.to_bytes(), now / 1_000).unwrap();
+    let input = root.join("link.cbor");
+    fs::write(&input, &carrier).unwrap();
+
+    let configuration = |audience: &str| {
+        format!(
+            r#"
+issuer_did = "{did}"
+issuer_url = "https://site.example/enroll/"
+admission_audience = "{audience}"
+site_keys = "{keys}"
+wallet_socket = "{root}/wallet.sock"
+admin_socket = "{root}/admin.sock"
+slot_directory = "{root}/slots"
+member_scope = "mesh.peer"
+member_validity_hours = 24
+status_url = "{STATUS_URL}"
+status_bucket = 0
+status_capacity = 8
+status_history = "{root}/status.sqlite"
+status_history_id = "{audience}"
+log_submit_url = "https://fixture.example/log/entries"
+log_tls_root_der = "{root}/log.der"
+log_origin = "{ORIGIN}"
+log_verifier_key = "{verifier_key}"
+"#,
+            root = root.display(),
+            keys = keys_dir.display(),
+        )
+    };
+    let config = root.join("site.toml");
+    fs::write(&config, configuration(&hex::encode(audience.as_bytes()))).unwrap();
+    let run = |history: &Path, output: &Path| {
+        Command::new(BIN)
+            .args(["federation-bundle", "--config"])
+            .arg(&config)
+            .arg("--checkpoint-history")
+            .arg(history)
+            .arg("--carrier")
+            .arg(&input)
+            .arg("--out")
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    let path = root.join("publish.cbor");
+    let result = run(&history, &path);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let published = fs::read(&path).unwrap();
+    let bundle = XSiteTrustBundle::decode_payload(&published).unwrap();
+    assert_eq!(bundle.issuer, did);
+    assert_eq!(bundle.tcs, vec![carrier]);
+    assert!(!run(&history, &path).status.success());
+    assert_eq!(fs::read(&path).unwrap(), published);
+
+    let rejected = root.join("rejected.cbor");
+    assert!(!run(&root.join("absent.sqlite"), &rejected).status.success());
+    assert!(!rejected.exists());
+    let mut wrong_audience = *audience.as_bytes();
+    wrong_audience[31] ^= 1;
+    fs::write(&config, configuration(&hex::encode(wrong_audience))).unwrap();
+    assert!(!run(&history, &rejected).status.success());
+    assert!(!rejected.exists());
+}
 
 struct Server(Child);
 impl Drop for Server {

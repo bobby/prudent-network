@@ -239,6 +239,25 @@ existing HTTPS publication endpoint. The receiving service still checks
 publication, authority, validity and status. A Site publishes only trust
 links in this bundle. Member credentials stay on their separate delivery path.
 
+Use the Site's existing `prudent-enrollmentd` config and independently
+maintained checkpoint history to stage the complete replacement bundle.
+When the Site config specifies authenticated time, the command reads it from
+the Site's private operator socket.
+
+```sh
+prudent-enrollmentd federation-bundle \
+  --config "$site_config" \
+  --checkpoint-history "$checkpoint_history" \
+  --carrier "$retained_logged_trust_link" \
+  --out "$new_bundle"
+```
+
+Repeat `--carrier` for every trust link that should remain in the
+publication. Omitting the flag stages an empty publication. The command
+writes a new output file and leaves the bundle currently served over HTTPS
+in place. Install the completed bundle through the Site's existing publisher
+at the DID service URL.
+
 This profile covers the logged membership authority set. A selected
 deployment also needs explicit issuer, wallet, federation publication and
 verifier provisioning, plus independent Rust and Go enforcement. Enrollment
