@@ -61,6 +61,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "simplex_profiles": {
                 site: {"direct": "require-pq", "private-group": "observe"} for site in ("a", "b")
             },
+            "simplex_correspondents": {
+                site: {"verifier": f"{site}-ios-02", "original": f"{site}-linux-01",
+                       "replacement": f"{site}-android-04"} for site in ("a", "b")
+            },
             "artifacts": {
                 target: {component: {"release": "private-release-tag", "runtime_version": "private running version",
                                      "sha256": hashlib.sha256(component.encode()).hexdigest()}
@@ -354,6 +358,13 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         "first": {"send": "on", "receive": "on"},
                         "second": {"send": "on", "receive": "on" if surface == "direct" else "unreported"},
                     }, evidence="ev-9603")
+        for site, observation in self.simplex["correspondents"].items():
+            self.assertEqual(observation["endpoints"], self.candidate["simplex_correspondents"][site])
+            self.assertEqual(set(observation["cases"]),
+                             {"original", "changed-app-key", "replacement", "replacement-after-restart"})
+            for row in observation["cases"].values():
+                self.assertTrue(all(value is None for value in row.values()))
+                row.update(dict.fromkeys(row, True), evidence="ev-9604")
         self.write_simplex()
         options = (
             *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
@@ -393,6 +404,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["artifacts"]["pass"],
                          sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
+        self.assertEqual(summary["simplex"]["correspondents"]["pass"], 8)
         self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 4)
         self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
@@ -403,7 +415,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         "ev-9800", "ev-9801", "ev-9802", "ev-9803", "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
-                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
+                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04", "ev-9604"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_review_reports_both_checks_for_incomplete_observations(self):
@@ -605,6 +617,43 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("artifact results do not refer to the jointly approved pilot run", result.stderr)
+
+    def test_simplex_correspondent_plan_requires_a_routed_device_and_a_distinct_replacement(self):
+        pair = self.candidate["simplex_correspondents"]["a"]
+        for changes, message in (
+            ({"original": "a-ios-03"}, "behind a router"),
+            ({"replacement": "a-linux-01"}, "distinct approved endpoints"),
+            ({"replacement": "b-android-04"}, "distinct approved endpoints"),
+        ):
+            with self.subTest(changes=changes):
+                self.candidate["simplex_correspondents"]["a"] = pair | changes
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn(next(iter(changes.values())), result.stderr)
+
+    def test_simplex_correct_ratchet_state_cannot_cover_failed_correspondent_checks(self):
+        options, _, _ = self.prepare_review()
+        cases = self.simplex["correspondents"]["b"]["cases"]
+        cases["changed-app-key"]["prior_verification_inapplicable"] = False
+        cases["replacement-after-restart"] = dict.fromkeys(cases["replacement-after-restart"])
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertTrue(report["simplex"]["simplex_profile_checks_pass"])
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(report["simplex"]["correspondents"]["verification-failed"], 1)
+        self.assertEqual(report["simplex"]["correspondents"]["missing"], 1)
+        self.assertNotIn("ev-9604", result.stdout + result.stderr)
+
+        self.simplex["correspondents"]["b"]["endpoints"]["replacement"] = "b-android-03"
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("differ from the approved roster", result.stderr)
+        self.assertNotIn("b-android-03", result.stderr)
 
     def test_review_rejects_one_direction_downgrade_after_restart(self):
         options, _, _ = self.prepare_review()
