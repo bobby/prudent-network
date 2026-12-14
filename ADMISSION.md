@@ -1193,7 +1193,14 @@ and authorization semantics have separate checks.
 
 ### 12.3 Two-implementation gate
 
-v1 is not considered frozen until at least two independent implementations pass the conformance vectors byte-for-byte. The Rust reference implementation is primary; the second SHOULD be in a different language stack (Go, Python, or TypeScript) to surface determinism bugs.
+v1 is not considered frozen until at least two independent implementations pass the conformance vectors byte-for-byte. The Rust
+reference implementation is primary and the Go implementation supplies the
+independent check for the pilot profile. The
+[conformance inventory](spec/conformance-inventory.toml) identifies the retained
+pilot contracts and the remaining evidence. The
+[Conformance workflow](.github/workflows/conformance.yml) checks the inventory
+and exercises the locked test corpus. A pilot freeze candidate runs that
+workflow with the `require_pilot_v1` input enabled.
 
 ### 12.4 Versioning
 

@@ -276,6 +276,24 @@ with the checkout.
 
 ## Protocol freeze scope
 
+The [conformance inventory](../../spec/conformance-inventory.toml) maps each
+checked-in CDDL or local SQL schema and each vector corpus to a contract group,
+its existing witnesses and its remaining evidence. CI checks that every schema
+and corpus has an owner. Use the manual Conformance workflow with
+`require_pilot_v1` for a freeze candidate. It first requires a complete pilot
+inventory, then runs the normal conformance job on the same checkout.
+
+From the repository root, inspect the same inventory locally with:
+
+```sh
+python3 dev/check-conformance-inventory.py
+python3 dev/check-conformance-inventory.py --pilot-v1
+```
+
+The inventory check uses Python 3.11+ and the standard library. A freeze
+candidate also needs the complete workflow's test and regeneration results.
+The normal inventory check runs during development while evidence is open.
+
 [ADR-0085](../../decisions/ADR-0085-trusted-community-pilot-scope.md) selects
 Prudent Admission with Nebula and SimpleX for the first messaging trial.
 Admission's retained wire contracts and the Prudent enrollment and
