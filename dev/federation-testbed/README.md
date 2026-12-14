@@ -763,6 +763,16 @@ and physical connectivity and power remain field checks.
 
 ### SimpleX over Nebula with signed withdrawal
 
+The routed relay integrity case uses two endpoints separate from the SMP and
+XFTP host. The client behind the additional router keeps its pinned Nebula
+identity and the lab verifies the remote contact at both ends. The clients
+exchange synthetic messages and file data through the live relays. The test
+inspects only relay-owned paths for the fixture plaintext, checks that the
+receiver rejects a modified queued attachment without publishing bytes, and
+verifies a healthy attachment in the reverse direction. The contact code
+remains stable through both transfers.
+
+
 The signed drill also checks ordinary IPv6 unicast independently of SimpleX.
 Its v2 Nebula host certificates carry approved IPv4 and IPv6 overlay addresses.
 The underlay remains IPv4. Linux endpoints send TCP echo traffic and UDP
@@ -897,6 +907,13 @@ SimpleX contact exchanges fresh messages after the cutoff.
 [Nebula CA rotation](https://nebula.defined.net/docs/guides/rotating-certificate-authority/)
 
 ### SimpleX over native Prudent Mesh
+
+The `--behind-gateways` run includes the same relay integrity case through
+the native TUN interfaces. Both test clients sit behind separate gateways
+and use the admitted node routes to the lab relays. The evidence covers
+application encryption and integrity, with link encryption ending at each
+native hop.
+
 
 The native comparison starts three stock `prudent-meshd` processes with real
 Linux kernel TUNs, operator-provisioned bootstrap lists, per-peer credential
