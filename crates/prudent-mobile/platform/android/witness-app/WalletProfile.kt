@@ -8,6 +8,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONObject
 import org.prudent.mobile.EnrollmentDeployment
+import uniffi.prudent_mobile.EnrollmentDeviceApproval
 import uniffi.prudent_mobile.EnrollmentPublicKeys
 import uniffi.prudent_mobile.EnrollmentSigner
 import uniffi.prudent_mobile.EnrollmentSite
@@ -85,8 +86,8 @@ internal class WalletProfile(context: Context) {
         checkedCredential(wallet, signer)
     }
 
-    fun approveDeviceAddition(signer: EnrollmentSigner, device: ByteArray, slot: UInt): ByteArray =
-        open().use { wallet -> wallet.approveDeviceAddition(signer, credentials.readVerified(), device, slot) }
+    fun approveDevice(action: EnrollmentDeviceApproval, signer: EnrollmentSigner, device: ByteArray, slot: UInt): ByteArray =
+        open().use { wallet -> wallet.approveDevice(action, signer, credentials.readVerified(), device, slot) }
 
     fun credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner): Boolean? {
         if (!credentials.hasVerified()) return null

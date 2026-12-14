@@ -380,7 +380,8 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let next_device = PubkeyThumbprint(other_signer.thumbprint().try_into().unwrap());
     let slot = member.status_list_ref.bucket_index + 1;
     let approval = wallet
-        .approve_device_addition(
+        .approve_device(
+            EnrollmentDeviceApproval::Add,
             wallet_signer.clone(),
             verified.clone(),
             next_device.0.to_vec(),
@@ -414,6 +415,44 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             .min(NOW + MAX_DEVICE_APPROVAL_VALIDITY_MS)
     );
 
+    let rotation = wallet
+        .approve_device(
+            EnrollmentDeviceApproval::Rotate,
+            wallet_signer.clone(),
+            verified.clone(),
+            next_device.0.to_vec(),
+            slot,
+        )
+        .expect("saved credential and local keys can authorize rotation offline");
+    let now = prudent_core::clock::TimeInterval::at(NOW);
+    assert_eq!(
+        DeviceApproval::verify(
+            &rotation,
+            DeviceApprovalAction::Rotate,
+            audience,
+            &member.subject_keys,
+            now
+        )
+        .unwrap(),
+        approved
+    );
+    assert!(DeviceApproval::verify(
+        &rotation,
+        DeviceApprovalAction::Add,
+        audience,
+        &member.subject_keys,
+        now
+    )
+    .is_err());
+    assert!(DeviceApproval::verify(
+        &approval,
+        DeviceApprovalAction::Rotate,
+        audience,
+        &member.subject_keys,
+        now
+    )
+    .is_err());
+
     for (device, index) in [
         (thumbprint.clone(), slot),
         (vec![0; 31], slot),
@@ -421,13 +460,20 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         (next_device.0.to_vec(), MAX_BUCKET_SIZE),
     ] {
         assert!(matches!(
-            wallet.approve_device_addition(wallet_signer.clone(), verified.clone(), device, index),
-            Err(EnrollmentWalletError::DeviceAddition)
+            wallet.approve_device(
+                EnrollmentDeviceApproval::Rotate,
+                wallet_signer.clone(),
+                verified.clone(),
+                device,
+                index
+            ),
+            Err(EnrollmentWalletError::DeviceApproval)
         ));
     }
     let foreign = open_wallet(other_deployment);
     assert!(matches!(
-        foreign.approve_device_addition(
+        foreign.approve_device(
+            EnrollmentDeviceApproval::Rotate,
             wallet_signer.clone(),
             verified.clone(),
             next_device.0.to_vec(),
@@ -438,7 +484,8 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     drop(foreign);
     clock.set(member.valid_until);
     assert!(matches!(
-        wallet.approve_device_addition(
+        wallet.approve_device(
+            EnrollmentDeviceApproval::Rotate,
             wallet_signer.clone(),
             verified.clone(),
             next_device.0.to_vec(),

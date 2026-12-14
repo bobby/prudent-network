@@ -73,8 +73,24 @@ pub enum EnrollmentWalletError {
     Clock,
     #[error("the device credential was not verified")]
     Verification,
-    #[error("the requested device or status slot is invalid for addition")]
-    DeviceAddition,
+    #[error("the requested device or status slot is invalid for approval")]
+    DeviceApproval,
+}
+
+/// The user selects whether to add a device or replace the current one.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum EnrollmentDeviceApproval {
+    Add,
+    Rotate,
+}
+
+impl From<EnrollmentDeviceApproval> for DeviceApprovalAction {
+    fn from(action: EnrollmentDeviceApproval) -> Self {
+        match action {
+            EnrollmentDeviceApproval::Add => Self::Add,
+            EnrollmentDeviceApproval::Rotate => Self::Rotate,
+        }
+    }
 }
 
 /// Opaque device-bound credential response awaiting Site verification.
@@ -186,11 +202,12 @@ impl EnrollmentWallet {
         self.restore_pending(signer, credential).map(|_| ())
     }
 
-    /// Sign a witnessed second-device approval with the existing device keys.
+    /// Sign the selected device approval with the existing device keys.
     /// The target slot belongs to the same status bucket as the saved member.
     /// This operation is local. The issuing Site checks current authorization.
-    pub fn approve_device_addition(
+    pub fn approve_device(
         &self,
+        action: EnrollmentDeviceApproval,
         signer: Arc<EnrollmentSigner>,
         credential: Vec<u8>,
         new_device: Vec<u8>,
@@ -199,10 +216,10 @@ impl EnrollmentWallet {
         let device = PubkeyThumbprint(
             new_device
                 .try_into()
-                .map_err(|_| EnrollmentWalletError::DeviceAddition)?,
+                .map_err(|_| EnrollmentWalletError::DeviceApproval)?,
         );
         if device.0 == signer.thumbprint || status_index >= MAX_BUCKET_SIZE {
-            return Err(EnrollmentWalletError::DeviceAddition);
+            return Err(EnrollmentWalletError::DeviceApproval);
         }
         let enrollment = DeviceEnrollment::new(&self.issuer, &signer.keys);
         let pending = enrollment
@@ -217,7 +234,7 @@ impl EnrollmentWallet {
             .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
         let mut status = member.status_list_ref;
         if status_index == status.bucket_index {
-            return Err(EnrollmentWalletError::DeviceAddition);
+            return Err(EnrollmentWalletError::DeviceApproval);
         }
         status.bucket_index = status_index;
         let interval = DecisionTime::new(self.clock.clone())
@@ -238,8 +255,8 @@ impl EnrollmentWallet {
             issued_at,
             valid_until,
         }
-        .sign(DeviceApprovalAction::Add, self.audience, &signer.keys)
-        .map_err(|_| EnrollmentWalletError::DeviceAddition)
+        .sign(action.into(), self.audience, &signer.keys)
+        .map_err(|_| EnrollmentWalletError::DeviceApproval)
     }
 
     /// Refresh the two independently pinned sources and verify this response.

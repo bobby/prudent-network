@@ -103,9 +103,9 @@ struct WalletProfile: Sendable {
         try checkedCredential(wallet: open(), signer: signer)
     }
 
-    func approveDeviceAddition(signer: EnrollmentSigner, device: Data, slot: UInt32) throws -> Data {
-        try open().approveDeviceAddition(
-            signer: signer, credential: files.readVerified(), newDevice: device, statusIndex: slot
+    func approveDevice(action: EnrollmentDeviceApproval, signer: EnrollmentSigner, device: Data, slot: UInt32) throws -> Data {
+        try open().approveDevice(
+            action: action, signer: signer, credential: files.readVerified(), newDevice: device, statusIndex: slot
         )
     }
 

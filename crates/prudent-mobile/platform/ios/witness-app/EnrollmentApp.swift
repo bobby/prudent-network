@@ -17,7 +17,8 @@ private struct EnrollmentView: View {
     @ObservedObject var model: EnrollmentModel
     @State private var confirmCreation = false
     @State private var confirmDiscard = false
-    @State private var enteringAddition = false
+    @State private var enteringApproval = false
+    @State private var approvalAction: EnrollmentDeviceApproval = .add
     @State private var newDevice = ""
     @State private var newSlot = ""
 
@@ -46,11 +47,10 @@ private struct EnrollmentView: View {
                         Button("Discard pending credential", role: .destructive) { confirmDiscard = true }
                             .disabled(model.busy)
                     }
-                    Button("Approve another device") {
-                        newDevice = ""
-                        newSlot = ""
-                        enteringAddition = true
-                    }.disabled(!model.ready || !model.hasCredential)
+                    Button("Approve another device") { startApproval(.add) }
+                        .disabled(!model.ready || !model.hasCredential)
+                    Button("Approve device rotation") { startApproval(.rotate) }
+                        .disabled(!model.ready || !model.hasCredential)
                     Button("Save verified member credential") { model.exportCredential() }
                         .disabled(!model.ready || !model.hasCredential)
                 }
@@ -82,14 +82,17 @@ private struct EnrollmentView: View {
             Button("Cancel", role: .cancel) { model.cancelOffer() }
             Button("Redeem") { model.redeem() }
         }
-        .alert("Approve another device", isPresented: $enteringAddition) {
+        .alert(approvalAction == .rotate ? "Approve device rotation" : "Approve another device", isPresented: $enteringApproval) {
             TextField("Full new device thumbprint", text: $newDevice)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
             TextField("New status slot", text: $newSlot).keyboardType(.numberPad)
             Button("Cancel", role: .cancel) {}
-            Button("Sign approval") { model.approveDevice(thumbprint: newDevice, slot: newSlot) }
+            Button("Sign approval") { model.approveDevice(approvalAction, thumbprint: newDevice, slot: newSlot) }
         } message: {
-            Text("Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot.")
+            let instructions = "Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot."
+            Text(approvalAction == .rotate
+                 ? instructions + " The Site will withdraw this device before enrolling its successor."
+                 : instructions)
         }
         .alert("Discard pending credential?", isPresented: $confirmDiscard) {
             Button("Cancel", role: .cancel) {}
@@ -97,6 +100,13 @@ private struct EnrollmentView: View {
         } message: {
             Text("Ask your witness for a fresh offer before trying again.")
         }
+    }
+
+    private func startApproval(_ action: EnrollmentDeviceApproval) {
+        approvalAction = action
+        newDevice = ""
+        newSlot = ""
+        enteringApproval = true
     }
 }
 
@@ -236,7 +246,7 @@ private final class EnrollmentModel: ObservableObject {
         }
     }
 
-    func approveDevice(thumbprint: String, slot: String) {
+    func approveDevice(_ action: EnrollmentDeviceApproval, thumbprint: String, slot: String) {
         guard let profile, let identity, ready, hasCredential else { return }
         guard thumbprint.utf8.count == 64,
               thumbprint.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
@@ -252,9 +262,9 @@ private final class EnrollmentModel: ObservableObject {
         run(failure: "Could not sign the approval. Check the device and status slot with your witness.", work: {
             let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
-            return try profile.approveDeviceAddition(signer: signer, device: device, slot: index)
+            return try profile.approveDevice(action: action, signer: signer, device: device, slot: index)
         }) { data in
-            self.export(data, name: "device-addition-approval.cbor")
+            self.export(data, name: action == .rotate ? "device-rotation-approval.cbor" : "device-addition-approval.cbor")
         }
     }
 

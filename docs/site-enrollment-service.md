@@ -363,11 +363,16 @@ application's correspondent verification for the new device.
 
 ### Rotate a witnessed device
 
-On the enrolled device, run `prudent-enrollmentd approve-device-rotation`
-with the same arguments as the addition signer above. Use the fresh device's
-full thumbprint and the unused slot supplied by the witness. Prepare the
-rotation while the old signed membership and approval are current. Use an
-authenticated checkpoint history as for device addition.
+On the enrolled phone, open the verified wallet and choose **Approve device
+rotation**. Compare the fresh device's full thumbprint with the witness and
+enter the unused slot supplied by the Site. Save the rotation approval and
+give it to the witness with the exported member credential over the approved
+private channel. The existing phone keeps its private keys. On a desktop,
+run `prudent-enrollmentd approve-device-rotation` with the same arguments as
+the addition signer above.
+
+Prepare the rotation while the old signed membership and approval are
+current. Use an authenticated checkpoint history as for device addition.
 
 ```sh
 prudent-enrollmentd prepare-device-rotation --admin-socket "$admin_socket" \

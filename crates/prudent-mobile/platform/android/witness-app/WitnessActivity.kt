@@ -16,6 +16,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.io.IOException
 import org.prudent.mobile.EnrollmentIdentityStore
+import uniffi.prudent_mobile.EnrollmentDeviceApproval
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
@@ -31,6 +32,7 @@ class WitnessActivity : Activity() {
     private lateinit var discardOffer: Button
     private lateinit var exportCredential: Button
     private lateinit var approveDevice: Button
+    private lateinit var rotateDevice: Button
     private var thumbprint: String? = null
     private var hasCredential = false
     private var pendingAuthorization: ByteArray? = null
@@ -91,7 +93,8 @@ class WitnessActivity : Activity() {
         exportCredential = content.button("Save verified member credential") {
             launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_CREDENTIAL)
         }
-        approveDevice = content.button("Approve another device") { enterAddition() }
+        approveDevice = content.button("Approve another device") { enterApproval(EnrollmentDeviceApproval.ADD) }
+        rotateDevice = content.button("Approve device rotation") { enterApproval(EnrollmentDeviceApproval.ROTATE) }
         importKey = content.button("Authorize Mobile Nebula public key") {
             launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_KEY)
         }
@@ -132,6 +135,7 @@ class WitnessActivity : Activity() {
         when (request) {
             SAVE_AUTHORIZATION -> picker.putExtra(Intent.EXTRA_TITLE, "nebula-host-authorization.cbor")
             SAVE_ADDITION -> picker.putExtra(Intent.EXTRA_TITLE, "device-addition-approval.cbor")
+            SAVE_ROTATION -> picker.putExtra(Intent.EXTRA_TITLE, "device-rotation-approval.cbor")
             SAVE_CREDENTIAL -> picker.putExtra(Intent.EXTRA_TITLE, "member-credential.cbor")
         }
         try {
@@ -160,7 +164,7 @@ class WitnessActivity : Activity() {
                     status.text = "Verified credential saved. Give it to your witness through the approved private channel."
                 }
             }
-            SAVE_AUTHORIZATION, SAVE_ADDITION -> {
+            SAVE_AUTHORIZATION, SAVE_ADDITION, SAVE_ROTATION -> {
                 val authorization = pendingAuthorization
                 pendingAuthorization = null
                 if (result == RESULT_OK && uri != null && authorization != null) {
@@ -229,7 +233,7 @@ class WitnessActivity : Activity() {
         }
     }
 
-    private fun enterAddition() {
+    private fun enterApproval(action: EnrollmentDeviceApproval) {
         val expected = thumbprint ?: return
         if (!hasCredential) return
         val device = EditText(this).apply {
@@ -248,9 +252,11 @@ class WitnessActivity : Activity() {
             addView(device)
             addView(slot)
         }
+        val rotation = action == EnrollmentDeviceApproval.ROTATE
+        val instructions = "Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot."
         AlertDialog.Builder(this)
-            .setTitle("Approve another device")
-            .setMessage("Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot.")
+            .setTitle(if (rotation) "Approve device rotation" else "Approve another device")
+            .setMessage(if (rotation) "$instructions The Site will withdraw this device before enrolling its successor." else instructions)
             .setView(fields)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Sign approval") { _, _ ->
@@ -264,11 +270,11 @@ class WitnessActivity : Activity() {
                 runOperation("Could not sign the approval. Check the device and status slot with your witness.", {
                     store.open().use { signer ->
                         check(signer.thumbprint().hex() == expected)
-                        profile.approveDeviceAddition(signer, key, index)
+                        profile.approveDevice(action, signer, key, index)
                     }
                 }) { authorization ->
                     pendingAuthorization = authorization
-                    launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_ADDITION)
+                    launchPicker(Intent.ACTION_CREATE_DOCUMENT, if (rotation) SAVE_ROTATION else SAVE_ADDITION)
                 }
             }
             .show()
@@ -323,6 +329,7 @@ class WitnessActivity : Activity() {
         exportCredential.isEnabled = ready && hasCredential
         importKey.isEnabled = ready && hasCredential
         approveDevice.isEnabled = ready && hasCredential
+        rotateDevice.isEnabled = ready && hasCredential
     }
 
     private fun LinearLayout.button(label: String, action: () -> Unit): Button =
@@ -340,6 +347,7 @@ class WitnessActivity : Activity() {
         const val PICK_OFFER = 3
         const val SAVE_CREDENTIAL = 4
         const val SAVE_ADDITION = 5
+        const val SAVE_ROTATION = 6
         const val MAX_OFFER_BYTES = 8192
         const val MAX_PIN_CHARACTERS = 1024
         const val MAX_IMPORT_BYTES = 512
