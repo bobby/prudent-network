@@ -1,4 +1,4 @@
-# iOS enrollment identity runtime test
+# iOS enrollment storage runtime test
 
 The disposable simulator app exercises the production Keychain wrapper and
 native signer under a separate bundle identifier. It creates a synthetic
@@ -6,6 +6,12 @@ identity, checks duplicate creation, terminates and relaunches the app to
 check the same thumbprint, and confirms that damaged Keychain data fails
 explicitly. The reopened identity must still produce challenge proofs and
 Mobile Nebula host authorizations.
+
+The same phases exercise the production wallet file store with synthetic
+bytes. The pending response and its private permissions survive relaunch.
+An oversized verified write preserves the pending response. A successful
+write clears it and survives another relaunch. Discarding a new pending
+response keeps the previous verified credential.
 
 Use the prerequisites for the [iOS app](../witness-app/README.md). Build with
 `--runtime-test` to package the disposable runtime app beside the ordinary

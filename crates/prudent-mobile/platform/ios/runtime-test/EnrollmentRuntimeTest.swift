@@ -41,6 +41,13 @@ struct EnrollmentRuntimeApp: App {
 
     private func runPhase(_ phase: String, expected: String?) throws -> String? {
         let store = EnrollmentIdentityStore()
+        let support = try FileManager.default.url(
+            for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        )
+        let directory = support.appendingPathComponent("synthetic-wallet", isDirectory: true)
+        let credentials = WalletCredentialFiles(directory: directory)
+        let pending = Data([0x21, 0x31])
+        let verified = Data([0x41, 0x51])
         switch phase {
         case "create":
             do {
@@ -50,12 +57,35 @@ struct EnrollmentRuntimeApp: App {
             let thumbprint = try exercise(store.create())
             try expectDuplicate(store)
             guard try exercise(store.open()) == thumbprint else { throw Failure.changedIdentity }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try credentials.savePending(pending)
+            do {
+                try credentials.savePending(verified)
+                throw Failure.invalidWalletState
+            } catch WalletCredentialFiles.Failure.pendingExists {}
+            guard !credentials.hasVerified else { throw Failure.invalidWalletState }
             return thumbprint
         case "reopen":
             let thumbprint = try exercise(store.open())
             guard let expected, thumbprint == expected else { throw Failure.changedIdentity }
+            let pendingPath = directory.appendingPathComponent("pending-enrollment.cbor")
+            let mode = try FileManager.default.attributesOfItem(atPath: pendingPath.path)[.posixPermissions] as? NSNumber
+            guard try credentials.readPending() == pending, mode?.intValue == 0o600 else {
+                throw Failure.invalidWalletState
+            }
+            do {
+                try credentials.publishVerified(Data(count: WalletCredentialFiles.limit + 1))
+                throw Failure.invalidWalletState
+            } catch WalletCredentialFiles.Failure.fileSize {}
+            guard try credentials.readPending() == pending, !credentials.hasVerified else { throw Failure.invalidWalletState }
+            try credentials.publishVerified(verified)
+            guard !credentials.hasPending else { throw Failure.invalidWalletState }
             return thumbprint
         case "corrupt":
+            guard try credentials.readVerified() == verified, !credentials.hasPending else { throw Failure.invalidWalletState }
+            try credentials.savePending(pending)
+            try credentials.discardPending()
+            guard try credentials.readVerified() == verified, !credentials.hasPending else { throw Failure.invalidWalletState }
             _ = try exercise(store.open())
             let query = [
                 kSecClass as String: kSecClassGenericPassword,
@@ -109,6 +139,7 @@ struct EnrollmentRuntimeApp: App {
     private enum Failure: Error {
         case expectedMissing, expectedDuplicate, preparedDuplicate, expectedDamaged
         case changedIdentity, invalidPublicMaterial, invalidProof, unknownPhase
+        case invalidWalletState
         case couldNotDamageFixture(OSStatus)
     }
 }

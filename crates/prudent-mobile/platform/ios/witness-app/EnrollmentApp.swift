@@ -259,7 +259,7 @@ private final class EnrollmentModel: ObservableObject {
     nonisolated private static func readSelected(_ url: URL, limit: Int) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        return try WalletProfile.read(url, limit: limit)
+        return try WalletCredentialFiles.read(url, limit: limit)
     }
 
 

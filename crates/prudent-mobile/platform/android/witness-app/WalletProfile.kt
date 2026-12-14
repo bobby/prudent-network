@@ -1,15 +1,9 @@
 package org.prudent.mobile.witness
 
 import android.content.Context
-import android.system.Os
-import android.system.OsConstants
-import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.io.InputStream
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONObject
@@ -23,8 +17,7 @@ internal class WalletProfile(context: Context) {
     private val assets = context.applicationContext.assets
     private val directory = context.noBackupFilesDir.toPath()
     private val state = directory.resolve("wallet")
-    private val credential = state.resolve("member-credential.cbor")
-    private val pending = state.resolve("pending-enrollment.cbor")
+    private val credentials = WalletCredentialFiles(state)
 
     fun prepareFirstEnrollment() {
         if (Files.exists(state)) {
@@ -64,54 +57,31 @@ internal class WalletProfile(context: Context) {
 
     fun open(): EnrollmentWallet = EnrollmentWallet.open(site(), state.toString())
 
-    fun hasPending(): Boolean = !Files.notExists(pending, LinkOption.NOFOLLOW_LINKS)
+    fun hasPending(): Boolean = credentials.hasPending()
 
     fun redeem(signer: EnrollmentSigner, offer: ByteArray, pin: String?) = synchronized(enrollmentLock) {
         check(!hasPending())
         open().use { wallet ->
             wallet.redeemOffer(signer, offer, pin).use { response ->
-                writeCredential(pending, response.retryBytes())
+                credentials.savePending(response.retryBytes())
             }
         }
     }
 
     fun verifyPending(signer: EnrollmentSigner) = synchronized(enrollmentLock) {
         open().use { wallet ->
-            val bytes = Files.newInputStream(pending).use { it.readBounded(MAX_CREDENTIAL_BYTES) }
+            val bytes = credentials.readPending()
             wallet.restorePending(signer, bytes).use { response ->
-                writeCredential(credential, wallet.verifyPending(response))
+                credentials.publishVerified(wallet.verifyPending(response))
             }
         }
-        removePending()
     }
 
-    fun discardPending() = synchronized(enrollmentLock) { removePending() }
+    fun discardPending() = synchronized(enrollmentLock) { credentials.discardPending() }
 
-    private fun removePending() {
-        if (Files.deleteIfExists(pending)) syncDirectory(state.toFile())
-    }
+    fun readCredential(): ByteArray = credentials.readVerified()
 
-    private fun writeCredential(destination: Path, bytes: ByteArray) {
-        require(bytes.size in 1..MAX_CREDENTIAL_BYTES)
-        val staged = Files.createTempFile(
-            state, "enrollment-", ".tmp",
-            PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")),
-        )
-        try {
-            FileOutputStream(staged.toFile()).use { output ->
-                output.write(bytes)
-                output.fd.sync()
-            }
-            Files.move(staged, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-            syncDirectory(state.toFile())
-        } finally {
-            Files.deleteIfExists(staged)
-        }
-    }
-
-    fun readCredential(): ByteArray = Files.newInputStream(credential).use { it.readBounded(MAX_CREDENTIAL_BYTES) }
-
-    fun hasCredential(): Boolean = Files.isRegularFile(credential)
+    fun hasCredential(): Boolean = credentials.hasVerified()
 
     private fun site(): EnrollmentSite {
         val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
@@ -142,31 +112,9 @@ internal class WalletProfile(context: Context) {
 
     private fun exactAsset(name: String, size: Int): ByteArray = asset(name, size).also { check(it.size == size) }
 
-    private fun syncDirectory(path: File) {
-        val descriptor = Os.open(path.absolutePath, OsConstants.O_RDONLY, 0)
-        try {
-            Os.fsync(descriptor)
-        } finally {
-            Os.close(descriptor)
-        }
-    }
-
     private companion object {
         val enrollmentLock = Any()
         const val MAX_ROOT_BYTES = 16 * 1024
         const val MAX_HISTORY_BYTES = 64 * 1024 * 1024
-        const val MAX_CREDENTIAL_BYTES = 16 * 1024
     }
-}
-
-internal fun InputStream.readBounded(limit: Int): ByteArray {
-    val bytes = ByteArray(limit + 1)
-    var count = 0
-    while (count < bytes.size) {
-        val read = read(bytes, count, bytes.size - count)
-        if (read == -1) return bytes.copyOf(count)
-        if (read == 0) throw IOException("Could not read selected file")
-        count += read
-    }
-    throw IOException("Selected file is too large")
 }

@@ -3,7 +3,6 @@ import Foundation
 /// Public Site pins and initial histories included in the signed application.
 struct WalletProfile: Sendable {
     enum Failure: Error {
-        case fileSize
         case history
         case invalidIdentifier
     }
@@ -21,10 +20,8 @@ struct WalletProfile: Sendable {
     private let resources: URL
     private let container: URL
     private var state: URL { container.appendingPathComponent("wallet", isDirectory: true) }
-    private var credential: URL { state.appendingPathComponent("member-credential.cbor") }
-    private var pending: URL { state.appendingPathComponent("pending-enrollment.cbor") }
+    private var files: WalletCredentialFiles { WalletCredentialFiles(directory: state) }
     private static let enrollmentLock = NSLock()
-    private static let credentialLimit = 16 * 1024
     private static let historyLimit = 64 * 1024 * 1024
 
     init() throws {
@@ -36,7 +33,7 @@ struct WalletProfile: Sendable {
     }
 
     func approvedDeployment() throws -> Data {
-        try Self.read(resources.appendingPathComponent("deployment-id"), limit: 32, exact: true)
+        try WalletCredentialFiles.read(resources.appendingPathComponent("deployment-id"), limit: 32, exact: true)
     }
 
     func initializeHistories() throws {
@@ -77,42 +74,33 @@ struct WalletProfile: Sendable {
         return try EnrollmentWallet.open(site: site(), stateDirectory: state.path)
     }
 
-    var hasCredential: Bool { FileManager.default.fileExists(atPath: credential.path) }
+    var hasCredential: Bool { files.hasVerified }
 
-    var hasPending: Bool { FileManager.default.fileExists(atPath: pending.path) }
+    var hasPending: Bool { files.hasPending }
 
     func redeem(signer: EnrollmentSigner, offer: Data, pin: String?) throws {
         try Self.enrollmentLock.withLock {
             guard !hasPending else { throw Failure.history }
             let response = try open().redeemOffer(signer: signer, offerJson: offer, pin: pin)
-            try writeCredential(response.retryBytes(), to: pending)
+            try files.savePending(response.retryBytes())
         }
     }
 
     func verifyPending(signer: EnrollmentSigner) throws {
         try Self.enrollmentLock.withLock {
             let wallet = try open()
-            let bytes = try Self.read(pending, limit: Self.credentialLimit)
+            let bytes = try files.readPending()
             let response = try wallet.restorePending(signer: signer, bytes: bytes)
             let verified = try wallet.verifyPending(pending: response)
-            try writeCredential(verified, to: credential)
-            try FileManager.default.removeItem(at: pending)
+            try files.publishVerified(verified)
         }
     }
 
     func discardPending() throws {
-        try Self.enrollmentLock.withLock {
-            if hasPending { try FileManager.default.removeItem(at: pending) }
-        }
+        try Self.enrollmentLock.withLock { try files.discardPending() }
     }
 
-    private func writeCredential(_ data: Data, to destination: URL) throws {
-        guard !data.isEmpty, data.count <= Self.credentialLimit else { throw Failure.fileSize }
-        try data.write(to: destination, options: [.atomic, .completeFileProtection])
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-    }
-
-    func readVerified() throws -> Data { try Self.read(credential, limit: Self.credentialLimit) }
+    func readVerified() throws -> Data { try files.readVerified() }
 
     private func site() throws -> EnrollmentSite {
         let decoder = JSONDecoder()
@@ -136,32 +124,18 @@ struct WalletProfile: Sendable {
         )
         return try EnrollmentSite(
             issuerDid: metadata.issuerDid, issuerUrl: metadata.issuerUrl,
-            issuerTlsRootDer: asset("issuer-tls-root.der", limit: Self.credentialLimit),
+            issuerTlsRootDer: asset("issuer-tls-root.der", limit: WalletCredentialFiles.limit),
             rootKeys: root, requiredCapability: metadata.requiredCapability,
             statusCatalogue: asset("status-catalogue.cbor", limit: 8 * 1024 * 1024),
-            statusTlsRootDer: asset("status-tls-root.der", limit: Self.credentialLimit),
+            statusTlsRootDer: asset("status-tls-root.der", limit: WalletCredentialFiles.limit),
             statusHistoryId: historyId, logOrigin: metadata.logOrigin, logVerifierKey: metadata.logVerifierKey,
-            logTilesUrl: metadata.logTilesUrl, logTlsRootDer: asset("log-tls-root.der", limit: Self.credentialLimit)
+            logTilesUrl: metadata.logTilesUrl, logTlsRootDer: asset("log-tls-root.der", limit: WalletCredentialFiles.limit)
         )
     }
 
     private func asset(_ name: String, limit: Int, exact: Bool = false) throws -> Data {
         let path = resources.appendingPathComponent("wallet", isDirectory: true).appendingPathComponent(name)
-        return try Self.read(path, limit: limit, exact: exact)
-    }
-
-    static func read(_ path: URL, limit: Int, exact: Bool = false) throws -> Data {
-        let file = try FileHandle(forReadingFrom: path)
-        defer { try? file.close() }
-        var data = Data()
-        while data.count <= limit {
-            guard let segment = try file.read(upToCount: min(8192, limit + 1 - data.count)), !segment.isEmpty else {
-                guard !data.isEmpty, !exact || data.count == limit else { throw Failure.fileSize }
-                return data
-            }
-            data.append(segment)
-        }
-        throw Failure.fileSize
+        return try WalletCredentialFiles.read(path, limit: limit, exact: exact)
     }
 }
 

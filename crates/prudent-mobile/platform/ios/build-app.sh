@@ -129,6 +129,7 @@ link_app() {
     xcrun --sdk "$sdk" swiftc -sdk "$sdk_root" -target "$swift_target" -O -swift-version 5 \
         -I "$out/generated" -parse-as-library ${simulator_link_args[@]+"${simulator_link_args[@]}"} \
         "$out/generated/prudent_mobile.swift" "$source_dir/EnrollmentIdentityStore.swift" \
+        "$source_dir/WalletCredentialFiles.swift" \
         "$@" "$CARGO_TARGET_DIR/$target/release/libprudent_mobile.a" "${libraries[@]}" \
         -o "$output"
 }

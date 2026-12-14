@@ -78,4 +78,4 @@ thumbprint=$(run_phase create)
 [[ $thumbprint =~ ^[0-9a-f]{64}$ ]]
 [[ $(run_phase reopen "$thumbprint") == "$thumbprint" ]]
 run_phase corrupt >/dev/null
-printf '%s\n' 'iOS Keychain creation, reopen and damaged-state checks passed'
+printf '%s\n' 'iOS Keychain and wallet storage restart checks passed'

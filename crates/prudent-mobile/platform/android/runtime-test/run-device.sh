@@ -50,5 +50,6 @@ if [[ ! $thumbprint =~ ^[0-9a-f]{64}$ ]]; then
 fi
 "${adb[@]}" shell am force-stop "$package"
 run_phase reopen -e thumbprint "$thumbprint" >/dev/null
+"${adb[@]}" shell am force-stop "$package"
 run_phase corrupt >/dev/null
-printf '%s\n' 'Android Keystore creation, reopen and damaged-state checks passed'
+printf '%s\n' 'Android Keystore and wallet storage restart checks passed'

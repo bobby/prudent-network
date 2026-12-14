@@ -8,6 +8,12 @@ preserves the full thumbprint, and that damaged storage fails explicitly.
 It also requests both issuer challenge proofs and Nebula host authorizations
 through the generated Kotlin binding.
 
+The same phases exercise the production wallet file store with synthetic
+bytes. A restart preserves the pending response and its private permissions.
+An oversized verified write preserves the pending response. A successful
+write clears it and survives another restart. Discarding a new pending
+response keeps the previous verified credential.
+
 ## Build on Linux
 
 Use Android SDK Platform 34, Build Tools 35.0.0, Android NDK r28 or later,

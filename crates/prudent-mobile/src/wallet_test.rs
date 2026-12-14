@@ -127,7 +127,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             NOW,
             NOW + 60_000,
             None,
-            NOW,
+            FixedClock::new(NOW).decision(),
         )
         .expect("witnessed offer");
 

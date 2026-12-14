@@ -106,7 +106,8 @@ unzip -p "$jna" "jni/$abi/libjnidispatch.so" > "$stage/dex/lib/$abi/libjnidispat
 
 "$kotlin/bin/kotlinc" -Werror -jvm-target 1.8 -classpath "$android_jar:$stage/jna.jar" \
     "$stage/generated/uniffi/prudent_mobile/prudent_mobile.kt" \
-    "$source_dir/EnrollmentIdentityStore.kt" "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
+    "$source_dir/EnrollmentIdentityStore.kt" "$source_dir/WalletCredentialFiles.kt" \
+    "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
     -d "$stage/app.jar"
 "$build_tools/d8" --min-api 26 --lib "$android_jar" --output "$stage/dex" \
     "$stage/app.jar" "$stage/jna.jar" "$kotlin/lib/kotlin-stdlib.jar"
