@@ -1,5 +1,5 @@
 // Package roughtime independently verifies the bounded RFC 10049 v1 client
-// profile used by Prudent. It performs no network I/O and reads no clocks.
+// profile used by Prudent and imports bounded time from the local Linux publisher.
 package roughtime
 
 import (
