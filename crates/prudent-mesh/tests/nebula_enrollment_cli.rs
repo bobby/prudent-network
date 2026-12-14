@@ -146,6 +146,13 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         let mut member_note = signed_note::Note::new(member_note_body.as_bytes(), &[]).unwrap();
         member_note.add_sigs(&[&signer]).unwrap();
         fs::write(root.join("member-checkpoint.note"), member_note.to_bytes()).unwrap();
+        CheckpointHistory::initialize(
+            &root.join("older-checkpoint.sqlite"),
+            &pin,
+            &member_note.to_bytes(),
+            now / 1000,
+        )
+        .unwrap();
     }
     CheckpointHistory::initialize(
         &root.join("checkpoint.sqlite"),
@@ -296,43 +303,55 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .success());
     assert!(!rejected_auth.exists());
 
-    let projection_command =
-        |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
-            let mut command = mesh_command();
-            command
-                .args(["project-nebula-enrollment", "--config"])
-                .arg(&config)
-                .arg("--presentation")
-                .arg(&presentation)
-                .arg("--witnessed-device")
-                .arg(hex::encode(device))
-                .args(["--deployment", deployment_id])
-                .arg("--withdrawal-record")
-                .arg(retained)
-                .arg("--host-key-authorization")
-                .arg(proof)
-                .arg("--out")
-                .arg(manifest_path);
-            command
-        };
+    let projection_command = |candidate_config: &Path,
+                              device,
+                              deployment_id: &str,
+                              retained: &Path,
+                              proof: &Path,
+                              manifest_path: &Path| {
+        let mut command = mesh_command();
+        command
+            .args(["project-nebula-enrollment", "--config"])
+            .arg(candidate_config)
+            .arg("--presentation")
+            .arg(&presentation)
+            .arg("--witnessed-device")
+            .arg(hex::encode(device))
+            .args(["--deployment", deployment_id])
+            .arg("--withdrawal-record")
+            .arg(retained)
+            .arg("--host-key-authorization")
+            .arg(proof)
+            .arg("--out")
+            .arg(manifest_path);
+        command
+    };
     let project =
         |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
-            projection_command(device, deployment_id, retained, proof, manifest_path)
-                .output()
-                .unwrap()
+            projection_command(
+                &config,
+                device,
+                deployment_id,
+                retained,
+                proof,
+                manifest_path,
+            )
+            .output()
+            .unwrap()
         };
     let invoke = |device| project(device, &deployment, &record, &host_authorization, &output);
-    let history_fingerprint = |operation| {
+    let fingerprint_at = |operation, candidate_config: &Path| {
         let digest = checked(
             mesh_command()
                 .arg(operation)
                 .arg("--config")
-                .arg(&config)
+                .arg(candidate_config)
                 .output()
                 .unwrap(),
         );
         String::from_utf8(digest).unwrap().trim().to_owned()
     };
+    let history_fingerprint = |operation| fingerprint_at(operation, &config);
     let older_status = history_fingerprint("status-history-fingerprint");
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
@@ -348,6 +367,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         &["did:web:example.test", "did:web:example.test"][..],
     ] {
         let mut command = projection_command(
+            &config,
             member_keys.thumbprint().0,
             &deployment,
             &record,
@@ -375,12 +395,23 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         ] {
             let path = source.directory.join(flag);
             fs::write(&path, []).unwrap();
+            if flag == "checkpoint-offline" {
+                write_status(0, now, 0);
+            }
             let unavailable = invoke(member_keys.thumbprint().0);
             assert!(!unavailable.status.success() && !output.exists() && !record.exists());
             assert!(source
                 .request_log()
                 .lines()
                 .any(|line| line == expected_request));
+            if flag == "checkpoint-offline" {
+                assert_ne!(
+                    history_fingerprint("status-history-fingerprint"),
+                    older_status
+                );
+                fs::copy(root.join("status.sqlite"), root.join("older-status.sqlite")).unwrap();
+                write_status(1, now, 0);
+            }
             fs::remove_file(path).unwrap();
         }
     }
@@ -391,6 +422,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         let timed_out = root.join("timed-manifest.yaml");
         let run_with_time = || {
             projection_command(
+                &config,
                 member_keys.thumbprint().0,
                 &deployment,
                 &record,
@@ -444,8 +476,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert_ne!(older_status, approved_status);
     let recovery_record = records.join("recovery.json");
     let recovery_manifest = root.join("recovery-manifest.yaml");
-    let project_after_restore = |status: &str, checkpoint: &str| {
+    let project_after_restore = |candidate_config: &Path, status: &str, checkpoint: &str| {
         projection_command(
+            candidate_config,
             member_keys.thumbprint().0,
             &deployment,
             &recovery_record,
@@ -461,15 +494,52 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .output()
         .unwrap()
     };
-    let earlier_status = project_after_restore(&older_status, &approved_checkpoint);
+    let earlier_status = project_after_restore(&config, &older_status, &approved_checkpoint);
     assert!(!earlier_status.status.success());
     assert!(String::from_utf8_lossy(&earlier_status.stderr).contains("status history differs"));
-    let incorrect_checkpoint = project_after_restore(&approved_status, &"00".repeat(32));
+    let incorrect_checkpoint = project_after_restore(&config, &approved_status, &"00".repeat(32));
     assert!(!incorrect_checkpoint.status.success());
     assert!(String::from_utf8_lossy(&incorrect_checkpoint.stderr)
         .contains("checkpoint history differs"));
     assert!(!recovery_record.exists() && !recovery_manifest.exists());
+    if let Some(source) = &https {
+        let current_config = fs::read_to_string(&config).unwrap();
+        let restored_config = root.join("restore-candidate.toml");
+        let requests = source.request_log();
+        for (store, command, approved, error) in [
+            (
+                "status",
+                "status-history-fingerprint",
+                &approved_status,
+                "status history differs",
+            ),
+            (
+                "checkpoint",
+                "checkpoint-history-fingerprint",
+                &approved_checkpoint,
+                "checkpoint history differs",
+            ),
+        ] {
+            let older = current_config.replace(
+                &format!("/{store}.sqlite"),
+                &format!("/older-{store}.sqlite"),
+            );
+            fs::write(&restored_config, older).unwrap();
+            // The candidate is a readable authentic image under the current
+            // pins. It must still fail the independently retained comparison.
+            let old = fingerprint_at(command, &restored_config);
+            assert_ne!(&old, approved);
+            let rejected =
+                project_after_restore(&restored_config, &approved_status, &approved_checkpoint);
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains(error));
+            assert!(!recovery_record.exists() && !recovery_manifest.exists());
+            assert_eq!(source.request_log(), requests);
+            assert_eq!(fingerprint_at(command, &restored_config), old);
+        }
+    }
     checked(project_after_restore(
+        &config,
         &approved_status,
         &approved_checkpoint,
     ));
