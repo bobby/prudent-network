@@ -162,6 +162,17 @@ impl EnrollmentWallet {
         self.bind_pending(pending)
     }
 
+    /// Recheck the device, Site signature and log binding of a saved export
+    /// without network I/O. The receiving issuer still checks freshness and
+    /// access policy before projecting the credential.
+    pub fn check_saved_credential(
+        &self,
+        signer: Arc<EnrollmentSigner>,
+        credential: Vec<u8>,
+    ) -> Result<(), EnrollmentWalletError> {
+        self.restore_pending(signer, credential).map(|_| ())
+    }
+
     /// Refresh the two independently pinned sources and verify this response.
     /// Reusing `pending` after a refresh error makes no new issuer request.
     /// Returns the existing canonical logged member credential format.

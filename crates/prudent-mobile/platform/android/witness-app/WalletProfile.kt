@@ -79,9 +79,20 @@ internal class WalletProfile(context: Context) {
 
     fun discardPending() = synchronized(enrollmentLock) { credentials.discardPending() }
 
-    fun readCredential(): ByteArray = credentials.readVerified()
+    fun readCredential(signer: EnrollmentSigner): ByteArray = open().use { wallet ->
+        checkedCredential(wallet, signer)
+    }
 
-    fun hasCredential(): Boolean = credentials.hasVerified()
+    fun credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner): Boolean? {
+        if (!credentials.hasVerified()) return null
+        return runCatching { checkedCredential(wallet, signer) }.isSuccess
+    }
+
+    private fun checkedCredential(wallet: EnrollmentWallet, signer: EnrollmentSigner): ByteArray {
+        val bytes = credentials.readVerified()
+        wallet.checkSavedCredential(signer, bytes)
+        return bytes
+    }
 
     private fun site(): EnrollmentSite {
         val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))

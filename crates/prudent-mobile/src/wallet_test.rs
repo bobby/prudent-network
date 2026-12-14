@@ -275,7 +275,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let saved = std::fs::read(stored).unwrap();
     let other_signer = Arc::new(EnrollmentSigner::new(vec![0xa7; 32]).unwrap());
     assert!(matches!(
-        wallet.restore_pending(other_signer, saved.clone()),
+        wallet.restore_pending(other_signer.clone(), saved.clone()),
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     let mut altered = LoggedEnvelope44::decode(&saved).unwrap();
@@ -285,7 +285,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     let pending = wallet
-        .restore_pending(wallet_signer, saved)
+        .restore_pending(wallet_signer.clone(), saved)
         .expect("resume the original response");
     assert!(matches!(
         wallet.verify_pending(pending.clone()),
@@ -303,6 +303,31 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         thumbprint.as_slice()
     );
     assert_eq!(member.issuer, did);
+    status_available.store(false, Ordering::SeqCst);
+    let wallet = open_wallet();
+    wallet
+        .check_saved_credential(wallet_signer.clone(), verified.clone())
+        .expect("the same saved credential remains exportable offline");
+    assert!(matches!(
+        wallet.check_saved_credential(other_signer, verified.clone()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    let mut wrong_log = LoggedEnvelope44::decode(&verified).unwrap();
+    wrong_log.receipt.inclusion.log_id[0] ^= 1;
+    assert!(matches!(
+        wallet.check_saved_credential(wallet_signer.clone(), wrong_log.encode().unwrap()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    let mut damaged_signature = LoggedEnvelope44::decode(&verified).unwrap();
+    damaged_signature.envelope.signature.ed25519[0] ^= 1;
+    assert!(matches!(
+        wallet.check_saved_credential(wallet_signer.clone(), damaged_signature.encode().unwrap()),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    assert!(matches!(
+        wallet.check_saved_credential(wallet_signer, vec![0xf6]),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
     assert_eq!(log.len().expect("issued count after retry"), 1);
     assert_eq!(material.token_requests.load(Ordering::SeqCst), 1);
     assert_eq!(material.credential_requests.load(Ordering::SeqCst), 1);

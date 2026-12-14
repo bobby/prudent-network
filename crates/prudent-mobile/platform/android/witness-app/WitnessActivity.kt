@@ -32,6 +32,7 @@ class WitnessActivity : Activity() {
     private lateinit var discardOffer: Button
     private lateinit var exportCredential: Button
     private var thumbprint: String? = null
+    private var hasCredential = false
     private var pendingAuthorization: ByteArray? = null
 
     override fun onCreate(state: Bundle?) {
@@ -102,18 +103,23 @@ class WitnessActivity : Activity() {
 
     private fun loadIdentity(create: Boolean) {
         thumbprint = null
+        hasCredential = false
         identity.text = ""
         runOperation("The identity could not be opened or created. Ask the Site operator about recovery.", {
             val signer = if (create) store.create(profile::prepareFirstEnrollment) else store.open()
             signer.use { signer ->
-                profile.open().close()
-                signer.thumbprint().hex()
+                profile.open().use { wallet ->
+                    Pair(signer.thumbprint().hex(), profile.credentialMatches(wallet, signer))
+                }
             }
-        }) { value ->
-            thumbprint = value
-            identity.text = "Device identity to compare in person\n$value"
+        }) { (device, savedCredentialMatches) ->
+            thumbprint = device
+            hasCredential = savedCredentialMatches == true
+            identity.text = "Device identity to compare in person\n$device"
             status.text = if (profile.hasPending()) {
                 "A credential is ready for verification against the current Site status and log."
+            } else if (savedCredentialMatches == false) {
+                "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
             } else {
                 "Compare the full identity with your witness before redeeming an offer."
             }
@@ -144,8 +150,12 @@ class WitnessActivity : Activity() {
             PICK_KEY -> if (result == RESULT_OK && uri != null) authorize(uri)
             PICK_OFFER -> if (result == RESULT_OK && uri != null) enterPin(uri)
             SAVE_CREDENTIAL -> if (result == RESULT_OK && uri != null && thumbprint != null) {
-                runOperation("The credential could not be saved. Try saving it again.", {
-                    saveOutput(uri, profile.readCredential())
+                val expected = thumbprint ?: return
+                runOperation("The saved credential could not be verified or exported. Ask your witness for help.", {
+                    store.open().use { signer ->
+                        check(signer.thumbprint().hex() == expected)
+                        saveOutput(uri, profile.readCredential(signer))
+                    }
                 }) {
                     status.text = "Verified credential saved. Give it to your witness through the approved private channel."
                 }
@@ -214,6 +224,7 @@ class WitnessActivity : Activity() {
                 profile.verifyPending(signer)
             }
         }) {
+            hasCredential = true
             status.text = "Credential verified. Save it and authorize the public key from the original Mobile Nebula setup."
         }
     }
@@ -226,11 +237,13 @@ class WitnessActivity : Activity() {
 
     private fun authorize(uri: Uri) {
         val expected = thumbprint ?: return
+        if (!hasCredential) return
         runOperation("Could not authorize the selected file. Export the original Mobile Nebula public key or ask your Site operator for help.", {
             val pem = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_IMPORT_BYTES) }
                 ?: throw IOException("Could not open selected file")
             store.open().use { signer ->
                 check(signer.thumbprint().hex() == expected)
+                profile.readCredential(signer)
                 signer.authorizeNebulaHost(deployment, pem)
             }
         }) { authorization ->
@@ -262,8 +275,8 @@ class WitnessActivity : Activity() {
         importOffer.isEnabled = ready && !pending
         verifyOffer.isEnabled = ready && pending
         discardOffer.isEnabled = ready && pending
-        exportCredential.isEnabled = ready && profile.hasCredential()
-        importKey.isEnabled = ready
+        exportCredential.isEnabled = ready && hasCredential
+        importKey.isEnabled = ready && hasCredential
     }
 
     private fun LinearLayout.button(label: String, action: () -> Unit): Button =

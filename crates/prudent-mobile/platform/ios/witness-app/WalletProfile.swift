@@ -74,8 +74,6 @@ struct WalletProfile: Sendable {
         return try EnrollmentWallet.open(site: site(), stateDirectory: state.path)
     }
 
-    var hasCredential: Bool { files.hasVerified }
-
     var hasPending: Bool { files.hasPending }
 
     func redeem(signer: EnrollmentSigner, offer: Data, pin: String?) throws {
@@ -100,7 +98,20 @@ struct WalletProfile: Sendable {
         try Self.enrollmentLock.withLock { try files.discardPending() }
     }
 
-    func readVerified() throws -> Data { try files.readVerified() }
+    func readVerified(signer: EnrollmentSigner) throws -> Data {
+        try checkedCredential(wallet: open(), signer: signer)
+    }
+
+    func credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner) -> Bool? {
+        guard files.hasVerified else { return nil }
+        return (try? checkedCredential(wallet: wallet, signer: signer)) != nil
+    }
+
+    private func checkedCredential(wallet: EnrollmentWallet, signer: EnrollmentSigner) throws -> Data {
+        let bytes = try files.readVerified()
+        try wallet.checkSavedCredential(signer: signer, credential: bytes)
+        return bytes
+    }
 
     private func site() throws -> EnrollmentSite {
         let decoder = JSONDecoder()

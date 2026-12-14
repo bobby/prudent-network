@@ -48,7 +48,7 @@ private struct EnrollmentView: View {
                 }
                 Section("Mobile Nebula") {
                     Button("Authorize Mobile Nebula public key") { model.select(.nebula) }
-                        .disabled(!model.ready)
+                        .disabled(!model.ready || !model.hasCredential)
                 }
                 Section {
                     if model.busy { ProgressView() }
@@ -126,15 +126,20 @@ private final class EnrollmentModel: ObservableObject {
         run(failure: "The identity or its history could not be opened. Ask your Site operator about recovery.", work: {
             let store = EnrollmentIdentityStore()
             let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
-            _ = try profile.open()
-            return (signer.thumbprint().hexString, profile.hasCredential, profile.hasPending)
+            let wallet = try profile.open()
+            let savedCredentialMatches = profile.credentialMatches(wallet: wallet, signer: signer)
+            return (signer.thumbprint().hexString, savedCredentialMatches, profile.hasPending)
         }) { value in
             self.identity = value.0
-            self.hasCredential = value.1
+            self.hasCredential = value.1 == true
             self.hasPending = value.2
-            self.status = value.2
-                ? "A credential is ready for verification against the current Site status and log."
-                : "Compare the full identity with your witness before redeeming an offer."
+            if self.hasPending {
+                self.status = "A credential is ready for verification against the current Site status and log."
+            } else if value.1 == false {
+                self.status = "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
+            } else {
+                self.status = "Compare the full identity with your witness before redeeming an offer."
+            }
         }
     }
 
@@ -205,18 +210,23 @@ private final class EnrollmentModel: ObservableObject {
     }
 
     func exportCredential() {
-        guard let profile, ready else { return }
-        run(failure: "The saved credential could not be opened.", work: profile.readVerified) { data in
+        guard let profile, let identity, ready, hasCredential else { return }
+        run(failure: "The saved credential could not be verified or exported. Ask your witness for help.", work: {
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            return try profile.readVerified(signer: signer)
+        }) { data in
             self.export(data, name: "member-credential.cbor")
         }
     }
 
     private func authorizeNebula(_ url: URL) {
-        guard let identity, ready else { return }
+        guard let profile, let identity, ready, hasCredential else { return }
         let deployment = self.deployment
         run(failure: "Could not authorize the selected file. Export the original Mobile Nebula public key.", work: {
             let signer = try EnrollmentIdentityStore().open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            _ = try profile.readVerified(signer: signer)
             return try signer.authorizeNebulaHost(deployment: deployment, publicPem: Self.readSelected(url, limit: 512))
         }) { data in
             self.export(data, name: "nebula-host-authorization.cbor")

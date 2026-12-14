@@ -87,8 +87,11 @@ to create witnessed offers and present the approved HTTPS wallet routes.
    original Mobile Nebula setup.
 
 After restart, reopen the same identity to export a previously verified
-credential. The operator verifies current membership during the normal Nebula
-issuance process. A lost phone's identity and existing certificates require
+credential. The wallet checks the saved credential against the device keys,
+Site signature and log before export or Mobile Nebula authorization. The
+check works offline. If the saved credential is damaged or belongs to a
+different device, ask your witness for a fresh offer. The operator checks
+current membership during normal Nebula issuance. A lost phone's identity and existing certificates require
 withdrawal and a witnessed replacement. Record the actual installation,
 traffic, denial, and recovery outcomes in the
 [physical field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
