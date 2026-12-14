@@ -151,6 +151,14 @@ impl<'a> CoseContext<'a> {
         }
     }
 
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_meshcore_psk(binding: &'a [u8; 112]) -> Self {
+        Self {
+            purpose: CosePurpose::MeshcorePsk,
+            binding,
+        }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

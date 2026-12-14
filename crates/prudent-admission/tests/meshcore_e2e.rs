@@ -8,15 +8,17 @@ use std::sync::Arc;
 
 use prudent_admission::agents::meshcore::{
     crypto::{kem_then_dem_encrypt, HKDF_INFO},
-    MeshCoreAgent, MeshCoreAgentConfig,
+    MeshCoreAgent, MeshCoreAgentConfig, MeshCoreRecipientPolicy,
 };
 use prudent_admission::agents::{
     Agent, AgentState, FixedClock, MemberView, PollerConfig, RevocationPoller,
 };
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_core::capability::ScopeSet;
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, PskDistributionEnvelope, StatusListRef};
+use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
+use prudent_core::credentials::{
+    DidUri, MeshCorePskBinding, PskDistributionEnvelope, StatusListRef,
+};
 use prudent_core::crypto::primitives::mlkem768_decapsulate;
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint};
 use rand_chacha::ChaCha20Rng;
@@ -53,62 +55,134 @@ fn member_view_for_seed(
 }
 
 #[test]
-fn end_to_end_rotation_recipient_recovers_psk() {
-    // Build an agent + a real recipient with known ML-KEM private key.
+fn recovers_only_the_provisioned_site_group_device_and_rotation() {
     let dir = tempfile::tempdir().unwrap();
-    let (site_ks, site_sks) = derive_keyset_from_seed([0x77; 32]);
-    let site_did = DidUri::new("did:web:site.example").unwrap();
-    let cfg = MeshCoreAgentConfig::new(dir.path(), [0xAB; 16], site_did);
-    let rng = Box::new(ChaCha20Rng::from_seed([0xAA; 32]));
-    let agent = MeshCoreAgent::new(cfg, site_sks.ed25519.clone(), rng);
-
-    let (member_view, _, recipient_mlkem_sk) = member_view_for_seed([0x01; 32], 0xA1);
-    let state = AgentState {
-        members: Arc::new(vec![member_view]),
-        now_ms: 1_700_000_000_000,
+    let (site_keys, site_secret) = derive_keyset_from_seed([0x77; 32]);
+    let site = DidUri::new("did:web:site.example").unwrap();
+    let group_id = [0xAB; 16];
+    let cfg = MeshCoreAgentConfig::new(dir.path(), group_id, site.clone());
+    let agent = MeshCoreAgent::new(
+        cfg,
+        site_secret.ed25519.clone(),
+        Box::new(ChaCha20Rng::from_seed([0xAA; 32])),
+    );
+    let (device_keys, device) = derive_keyset_from_seed([0x01; 32]);
+    let (other_device_keys, other_device) = derive_keyset_from_seed([0x02; 32]);
+    let (mut member, _, _) = member_view_for_seed([0x01; 32], 0xA1);
+    member.subject_pubkey_thumbprint = device_keys.thumbprint();
+    let (mut second_member, _, _) = member_view_for_seed([0x02; 32], 0xA2);
+    second_member.subject_pubkey_thumbprint = other_device_keys.thumbprint();
+    let now = 1_700_000_000_000;
+    member.valid_until = now + 1000;
+    let state = |members, generation| AgentState {
+        members: Arc::new(members),
+        now_ms: now,
         revoked_thumbprints: Arc::new(std::collections::HashSet::new()),
-        generation: 1,
+        generation,
     };
-    let out = agent.apply_state(&state).unwrap();
-    assert!(out.did_rotate);
-    assert_eq!(out.emitted_recipients.len(), 1);
-
-    // Read the emitted envelope file from disk.
-    let env_path = dir
-        .path()
-        .join("psk")
-        .join(format!("{}.envelope.cbor", "a1".repeat(32)));
-    let env_bytes = std::fs::read(&env_path).unwrap();
-    let env = Ed25519Envelope::decode(&env_bytes).unwrap();
-
-    // Verify the L25 signature.
-
-    (env)
-        .verify(
-            prudent_core::codec::CosePurpose::MeshcorePsk,
-            &site_ks.ed25519,
+    let path = dir.path().join("psk").join(format!(
+        "{}.envelope.cbor",
+        prudent_admission::agents::common::hex_lower(device_keys.thumbprint().as_bytes())
+    ));
+    let rotation_id = agent
+        .apply_state(&state(vec![member.clone()], 1))
+        .unwrap()
+        .rotation_id
+        .unwrap();
+    let original = std::fs::read(&path).unwrap();
+    let policy = MeshCoreRecipientPolicy {
+        site: &site,
+        site_signing_key: &site_keys.ed25519,
+        group_id,
+        rotation_id,
+    };
+    let decision = || prudent_core::clock::FixedClock::new(now).decision();
+    let first = policy.recover_psk(&original, &device, decision()).unwrap();
+    assert!(policy
+        .recover_psk(&original, &other_device, decision())
+        .is_err());
+    let other_site = DidUri::new("did:web:other.example").unwrap();
+    assert!(MeshCoreRecipientPolicy {
+        site: &other_site,
+        ..policy
+    }
+    .recover_psk(&original, &device, decision())
+    .is_err());
+    assert!(MeshCoreRecipientPolicy {
+        group_id: [0xCD; 16],
+        ..policy
+    }
+    .recover_psk(&original, &device, decision())
+    .is_err());
+    assert!(policy
+        .recover_psk(
+            &original,
+            &device,
+            prudent_core::clock::FixedClock::new(member.valid_until).decision(),
         )
-        .expect("L25 sig verifies");
+        .is_err());
+    // Rotate membership without advancing the clock. Timestamps alone cannot
+    // tell the receiver which envelope is current.
+    let next = agent
+        .apply_state(&state(vec![member, second_member], 2))
+        .unwrap()
+        .rotation_id
+        .unwrap();
+    assert_ne!(next, rotation_id);
+    let latest = std::fs::read(&path).unwrap();
+    assert!(policy.recover_psk(&latest, &device, decision()).is_err());
+    let current = MeshCoreRecipientPolicy {
+        rotation_id: next,
+        ..policy
+    };
+    assert!(current.recover_psk(&original, &device, decision()).is_err());
+    let second = current.recover_psk(&latest, &device, decision()).unwrap();
+    assert_ne!(first.as_ref(), second.as_ref());
+    let other_path = dir.path().join("psk").join(format!(
+        "{}.envelope.cbor",
+        prudent_admission::agents::common::hex_lower(other_device_keys.thumbprint().as_bytes())
+    ));
+    let other_wire = std::fs::read(other_path).unwrap();
+    assert_eq!(
+        current
+            .recover_psk(&other_wire, &other_device, decision())
+            .unwrap()
+            .as_ref(),
+        second.as_ref()
+    );
 
-    // Decode the inner envelope, decapsulate, derive AEAD key, decrypt PSK.
-    let typed = PskDistributionEnvelope::decode_from_envelope(&env).unwrap();
-    let shared =
-        mlkem768_decapsulate(&recipient_mlkem_sk, typed.kem_ciphertext.as_slice()).unwrap();
-
-    use chacha20poly1305::aead::generic_array::GenericArray;
-    use chacha20poly1305::aead::Aead as _;
-    use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _};
-    use hkdf::Hkdf;
-    use sha2::Sha256;
-    let hk = Hkdf::<Sha256>::new(None, &shared);
-    let mut aead_key = [0u8; 32];
-    hk.expand(HKDF_INFO, &mut aead_key).unwrap();
-    let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(&aead_key));
-    let nonce_ga = GenericArray::from_slice(&typed.aead_nonce);
-    let psk = cipher
-        .decrypt(nonce_ga, typed.aead_ciphertext.as_slice())
-        .expect("AEAD decrypt under recipient's private key recovers PSK");
-    assert_eq!(psk.len(), 32);
+    let binding =
+        MeshCorePskBinding::new(&site, group_id, *device_keys.thumbprint().as_bytes(), next);
+    let decoded = Ed25519Envelope::decode(&latest).unwrap();
+    let purpose_replay = Ed25519Envelope::sign(
+        decoded.payload.clone(),
+        CosePurpose::OfflineOffer,
+        &site_secret.ed25519,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let empty_binding = Ed25519Envelope::sign(
+        decoded.payload.clone(),
+        CosePurpose::MeshcorePsk,
+        &site_secret.ed25519,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let mut wrong_claim = PskDistributionEnvelope::decode_payload(&decoded.payload).unwrap();
+    wrong_claim.group_id = [0xCD; 16];
+    let wrong_payload = Ed25519Envelope::sign(
+        wrong_claim.encode_payload(),
+        binding.context(),
+        &site_secret.ed25519,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    for wire in [purpose_replay, empty_binding, wrong_payload] {
+        assert!(current.recover_psk(&wire, &device, decision()).is_err());
+    }
 }
 
 #[test]
@@ -166,88 +240,6 @@ fn poller_membership_change_triggers_agent_rotation() {
     assert!(out3.did_rotate);
     assert_eq!(out3.emitted_recipients.len(), 1);
     assert_eq!(out3.removed_recipients.len(), 1);
-}
-
-#[test]
-fn validate_rejects_cross_protocol_signed_payload() {
-    // L25 cross-protocol-replay regression test (security-review
-    // checklist item 4(c)).
-    //
-    // Construct a payload signed under the OFFLINE_OFFER domain tag,
-    // present it as a PSK distribution envelope. The verifier
-    // recomputes the PSK domain tag's digest and verifies — MUST
-    // fail because the same canonical bytes hashed under a different
-    // tag produce a different digest.
-    let (site_ks, site_sks) = derive_keyset_from_seed([0x99; 32]);
-    let (member_view, _, _) = member_view_for_seed([0x01; 32], 0xD1);
-
-    // Build a sample PSK envelope's canonical payload.
-    let envelope = PskDistributionEnvelope {
-        recipient_thumbprint: member_view.subject_pubkey_thumbprint.0,
-        group_id: [0xAA; 16],
-        kem_ciphertext: Box::new([0u8; 1088]),
-        aead_ciphertext: [0u8; 48],
-        aead_nonce: [0u8; 12],
-        valid_from: 1_700_000_000_000,
-        valid_until: 1_700_000_086_400_000,
-        site_did: DidUri::new("did:web:site.example").unwrap(),
-    };
-    let payload = envelope.encode_payload();
-
-    // Sign the payload under the WRONG domain tag (offline offer).
-
-    let cross_protocol_sig = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::OfflineOffer,
-        &site_sks.ed25519,
-    )
-    .expect("COSE payload must fit the profile")
-    .signature;
-
-    // The recipient computes the PSK domain tag's digest from the
-    // same canonical payload — different digest, signature won't verify.
-
-    let result = (prudent_core::codec::cose_sign1::Ed25519Envelope {
-        payload: payload.to_vec(),
-        signature: (cross_protocol_sig),
-    })
-    .verify(
-        prudent_core::codec::CosePurpose::MeshcorePsk,
-        &site_ks.ed25519,
-    );
-    assert!(
-        result.is_err(),
-        "cross-protocol signature MUST be rejected by the PSK domain-tagged verifier"
-    );
-}
-
-#[test]
-fn psk_signature_rejects_offline_offer_purpose() {
-    // Sibling regression: even on byte-identical canonical-payload
-    // bytes, the two domain tags MUST produce distinct digests.
-    let envelope = PskDistributionEnvelope {
-        recipient_thumbprint: [0xBB; 32],
-        group_id: [0xCC; 16],
-        kem_ciphertext: Box::new([0u8; 1088]),
-        aead_ciphertext: [0u8; 48],
-        aead_nonce: [0u8; 12],
-        valid_from: 1_700_000_000_000,
-        valid_until: 1_700_000_086_400_000,
-        site_did: DidUri::new("did:web:site.example").unwrap(),
-    };
-    let payload = envelope.encode_payload();
-    let (pk, sk) = derive_keyset_from_seed([0x53; 32]);
-    let env = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
-        payload,
-        prudent_core::codec::CosePurpose::MeshcorePsk,
-        &sk.ed25519,
-    )
-    .expect("sign PSK envelope");
-    env.verify(prudent_core::codec::CosePurpose::MeshcorePsk, &pk.ed25519)
-        .expect("correct purpose");
-    assert!(env
-        .verify(prudent_core::codec::CosePurpose::OfflineOffer, &pk.ed25519)
-        .is_err());
 }
 
 #[test]

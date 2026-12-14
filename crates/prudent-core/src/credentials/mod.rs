@@ -64,7 +64,8 @@ pub use federation_group::FederationGroup;
 pub use member_digest::MemberCredentialDigest;
 pub use member_vc::MemberVC;
 pub use meshcore_psk::{
-    PskDistributionEnvelope, AEAD_NONCE_LEN, MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES,
+    MeshCorePskBinding, MeshCorePskError, PskDistributionEnvelope, AEAD_NONCE_LEN,
+    MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES, MAX_PSK_VALIDITY_MS,
 };
 pub use offline_offer::OfflineCredentialOffer;
 pub use rac::Rac;

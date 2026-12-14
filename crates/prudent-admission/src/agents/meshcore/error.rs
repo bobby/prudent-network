@@ -28,9 +28,14 @@ pub enum MeshCoreError {
     #[error("AEAD encrypt failed: {0}")]
     AeadEncryptFailed(String),
 
-    /// CBOR encoding of an envelope failed.
-    #[error("meshcore envelope encode failed: {0}")]
-    Encode(String),
+    #[error("MeshCore PSK envelope: {0}")]
+    Envelope(#[from] prudent_core::credentials::MeshCorePskError),
+
+    #[error(transparent)]
+    Time(#[from] prudent_core::clock::DecisionTimeError),
+
+    #[error("MeshCore PSK ciphertext did not authenticate for the local recipient")]
+    Recovery,
 
     /// Filesystem write of an envelope failed.
     #[error("meshcore agent failed to write `{path}`: {source}")]

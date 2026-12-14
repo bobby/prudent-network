@@ -105,6 +105,11 @@ full Site root, Site identifier and independently approved document revision.
 The shared fixtures cover malformed framing and substituted contexts.
 [DID signature fixtures](../../spec/vectors/did-document-signature/README.md)
 
+Rust and Go reproduce the signed MeshCore PSK carrier and verify the
+configured Site, group, full recipient and rotation. The Go witness
+authenticates the encrypted carrier. The Rust receiver also recovers the
+key. [MeshCore PSK witness](../../spec/vectors/meshcore-psk/README.md)
+
 The X-Site trust discovery bundle has a closed, bounded container decoder.
 Go and Rust reproduce the shared empty and populated containers and reject
 the malformed witnesses. Each enclosed trust link and resulting authority

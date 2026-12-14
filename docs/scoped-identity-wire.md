@@ -325,7 +325,7 @@ isolation.
 | `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
 | `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
 | `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
-| `meshcore-psk` | Verify the expected Site, full recipient and exact LoRa group. Apply the local group and generation checks before installing key material. |
+| `meshcore-psk` | Require the pinned Site key, exact group, full recipient and independently approved rotation ID before releasing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
 | `status-snapshot` | Bind the pinned publisher and independently provisioned status catalogue. A catalogue can supply status across authorized deployments that share the same bucket namespace. |
 | `status-mutation` | Bind the pinned publisher and status catalogue in both the signature and the log commitment. Apply revocation only to an authorized reference in that catalogue, with per-catalogue sequencing. |

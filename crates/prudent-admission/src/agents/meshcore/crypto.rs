@@ -42,10 +42,12 @@ use ::hkdf::Hkdf;
 use chacha20poly1305::aead::generic_array::GenericArray;
 use chacha20poly1305::aead::Aead as _;
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _};
-use prudent_core::credentials::{MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES};
+use prudent_core::credentials::{
+    PskDistributionEnvelope, MAX_AEAD_CIPHERTEXT_BYTES, MAX_KEM_CIPHERTEXT_BYTES,
+};
 use prudent_core::identity::MLKEM768_PUBKEY_LEN;
 use sha2::Sha256;
-use zeroize::Zeroize as _;
+use zeroize::Zeroizing;
 
 use super::error::MeshCoreError;
 
@@ -93,28 +95,13 @@ pub fn kem_then_dem_encrypt(
     })?;
 
     // ML-KEM-768 deterministic encap → (ciphertext, shared_secret).
-    let (kem_ct_vec, mut shared_secret) =
+    let (kem_ct_vec, shared_secret) =
         prudent_core::crypto::primitives::mlkem768_encapsulate_deterministic(&pk, m_i);
-
-    // HKDF-SHA256(shared_secret, info=HKDF_INFO) → 32-byte AEAD key.
-    let hk = Hkdf::<Sha256>::new(None, &shared_secret);
-    let mut aead_key = [0u8; AEAD_KEY_LEN];
-    let hk_result = hk.expand(HKDF_INFO, &mut aead_key);
-    // Shared secret is no longer needed past HKDF — zero it before
-    // any error path so the bytes don't survive on the stack.
-    shared_secret.zeroize();
-    hk_result.map_err(|e| MeshCoreError::HkdfFailed(format!("{e}")))?;
-
-    // ChaCha20-Poly1305 encrypt PSK under derived key + nonce.
-    let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(&aead_key));
-    let nonce_ga = GenericArray::from_slice(aead_nonce);
-    let aead_ct_vec = cipher.encrypt(nonce_ga, psk.as_slice()).map_err(|e| {
-        aead_key.zeroize();
-        MeshCoreError::AeadEncryptFailed(format!("{e}"))
-    })?;
-    // Derived AEAD key no longer needed; scrub it.
-    aead_key.zeroize();
-    drop(cipher);
+    let aead_key = derive_aead_key(Zeroizing::new(shared_secret))?;
+    let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(aead_key.as_ref()));
+    let aead_ct_vec = cipher
+        .encrypt(GenericArray::from_slice(aead_nonce), psk.as_slice())
+        .map_err(|error| MeshCoreError::AeadEncryptFailed(error.to_string()))?;
 
     // Type-tighten Vec<u8> → fixed-size arrays. Both lengths are
     // guaranteed by the primitive contracts (FIPS 203 / RFC 8439 +
@@ -127,6 +114,38 @@ pub fn kem_then_dem_encrypt(
     aead_ct.copy_from_slice(&aead_ct_vec);
 
     Ok((kem_ct, aead_ct))
+}
+
+fn derive_aead_key(shared: Zeroizing<[u8; 32]>) -> Result<Zeroizing<[u8; 32]>, MeshCoreError> {
+    let hkdf = Hkdf::<Sha256>::new(None, shared.as_ref());
+    let mut key = Zeroizing::new([0; AEAD_KEY_LEN]);
+    hkdf.expand(HKDF_INFO, key.as_mut())
+        .map_err(|error| MeshCoreError::HkdfFailed(error.to_string()))?;
+    Ok(key)
+}
+
+/// Recover a PSK only after the caller has authenticated the complete claim.
+pub(super) fn recover_psk(
+    claim: &PskDistributionEnvelope,
+    recipient_key: &ml_kem::DecapsulationKey768,
+) -> Result<Zeroizing<[u8; 32]>, MeshCoreError> {
+    let shared = prudent_core::crypto::primitives::mlkem768_decapsulate(
+        recipient_key,
+        claim.kem_ciphertext.as_slice(),
+    )
+    .map_err(|_| MeshCoreError::Recovery)?;
+    let aead_key = derive_aead_key(Zeroizing::new(shared))?;
+    let cipher = ChaCha20Poly1305::new(GenericArray::from_slice(aead_key.as_ref()));
+    let plaintext = cipher
+        .decrypt(
+            GenericArray::from_slice(&claim.aead_nonce),
+            claim.aead_ciphertext.as_slice(),
+        )
+        .map(Zeroizing::new)
+        .map_err(|_| MeshCoreError::Recovery)?;
+    let mut psk = Zeroizing::new([0; 32]);
+    psk.copy_from_slice(&plaintext);
+    Ok(psk)
 }
 
 /// Bytes → typed [`ml_kem::EncapsulationKey768`]. Pulled out so the

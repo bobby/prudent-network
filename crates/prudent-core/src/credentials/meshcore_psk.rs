@@ -22,7 +22,8 @@
 //!
 //! The Site root authenticates the RFC 9052 Sign1 structure with expected
 //! `CosePurpose::MeshcorePsk` (ADR-0090). Replay under another purpose fails
-//! verification even if the payload bytes are identical.
+//! verification even if the payload bytes are identical. The external binding also
+//! covers the expected Site, group, full recipient and approved rotation.
 //!
 //! # L7 size caps
 //!
@@ -37,14 +38,19 @@ use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use dcbor::{Map, CBOR};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use super::{
     extract_bytes, extract_bytes16, extract_bytes32, extract_protocol_version,
     extract_string_capped, extract_u64, insert_bytes, open_map_with_limit, CredentialError, DidUri,
     MAX_DID_URI_LEN, MAX_TYPE_DISCRIMINATOR_LEN,
 };
-use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::crypto::primitives::ED25519_SIG_LEN;
+use crate::clock::TimeInterval;
+use crate::codec::{
+    cose_sign1::{CoseSign1Error, Ed25519Envelope},
+    CoseContext,
+};
 
 /// ML-KEM-768 ciphertext length per FIPS 203.
 pub const MAX_KEM_CIPHERTEXT_BYTES: usize = 1088;
@@ -64,6 +70,46 @@ pub const AEAD_NONCE_LEN: usize = 12;
 /// timestamps. 4 KiB is comfortable headroom.
 pub const MAX_PSK_ENVELOPE_PAYLOAD: usize = 4 * 1024;
 
+/// Maximum lifetime of an Ed25519-only MeshCore envelope.
+pub const MAX_PSK_VALIDITY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+const MAX_SIGNED_PSK_BYTES: usize = MAX_PSK_ENVELOPE_PAYLOAD + 256;
+
+/// Fixed-width binding selected independently of a presented envelope.
+#[derive(Eq, PartialEq)]
+pub struct MeshCorePskBinding([u8; 112]);
+
+impl MeshCorePskBinding {
+    pub fn new(site: &DidUri, group: [u8; 16], recipient: [u8; 32], rotation: [u8; 32]) -> Self {
+        let mut binding = [0; 112];
+        binding[..32].copy_from_slice(&Sha256::digest(site.as_str().as_bytes()));
+        binding[32..48].copy_from_slice(&group);
+        binding[48..80].copy_from_slice(&recipient);
+        binding[80..].copy_from_slice(&rotation);
+        Self(binding)
+    }
+
+    pub fn context(&self) -> CoseContext<'_> {
+        CoseContext::for_meshcore_psk(&self.0)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum MeshCorePskError {
+    #[error(transparent)]
+    Envelope(#[from] CoseSign1Error),
+    #[error(transparent)]
+    Credential(#[from] CredentialError),
+    #[error("MeshCore PSK payload is not the canonical claim")]
+    Noncanonical,
+    #[error("MeshCore PSK claim does not match the configured Site, group, recipient or rotation")]
+    Scope,
+    #[error("MeshCore PSK validity is inverted, empty, or exceeds 24 hours")]
+    Validity,
+    #[error("MeshCore PSK envelope is outside the current decision interval")]
+    Time,
+}
+
 /// Per-recipient PSK distribution envelope. One emitted per current
 /// `lora.member` per rotation.
 ///
@@ -71,10 +117,11 @@ pub const MAX_PSK_ENVELOPE_PAYLOAD: usize = 4 * 1024;
 ///
 /// | key | shape | meaning |
 /// |-----|-------|---------|
-/// | `v` | uint  | 1       |
+/// | `v` | uint  | 2       |
 /// | `type` | tstr | `"meshcore_psk_distribution"` |
 /// | `recipient_thumbprint` | bstr .size 32 | recipient's `subject_pubkey_thumbprint` (L15) |
 /// | `group_id` | bstr .size 16 | UUIDv7 of the LoRa group this PSK belongs to |
+/// | `rotation_id` | bstr .size 32 | independently approved rotation |
 /// | `kem_ciphertext` | bstr .size 1088 | ML-KEM-768 ciphertext to recipient's `subject_keys.mlkem` |
 /// | `aead_ciphertext` | bstr .size 48 | ChaCha20-Poly1305 encrypted PSK (32 B PT + 16 B tag) |
 /// | `aead_nonce` | bstr .size 12 | ChaCha20-Poly1305 nonce |
@@ -85,6 +132,8 @@ pub const MAX_PSK_ENVELOPE_PAYLOAD: usize = 4 * 1024;
 pub struct PskDistributionEnvelope {
     pub recipient_thumbprint: [u8; 32],
     pub group_id: [u8; 16],
+    /// Identifier of the rotation the operator must approve out of band.
+    pub rotation_id: [u8; 32],
     /// ML-KEM-768 ciphertext (exactly 1088 bytes). Boxed to keep the
     /// envelope cheap to move; type-level length enforcement removes
     /// a class of post-decode mutation bugs.
@@ -105,13 +154,54 @@ impl PskDistributionEnvelope {
         cbor.to_cbor_data()
     }
 
-    /// Wrap a signature produced by the COSE signer with `CosePurpose::MeshcorePsk`.
-    /// This structural helper does not sign or verify; prefer the envelope signing API.
-    pub fn encode_to_envelope(&self, signature: [u8; ED25519_SIG_LEN]) -> Ed25519Envelope {
-        Ed25519Envelope {
-            payload: self.encode_payload(),
-            signature,
+    /// Sign the full recipient envelope for this rotation.
+    pub fn sign(&self, key: &ed25519_dalek::SigningKey) -> Result<Vec<u8>, MeshCorePskError> {
+        self.check_validity()?;
+        Ok(
+            Ed25519Envelope::sign(self.encode_payload(), self.binding().context(), key)?
+                .encode()?,
+        )
+    }
+
+    /// Verify bounded, canonical bytes against the locally approved rotation.
+    pub fn verify(
+        wire: &[u8],
+        binding: &MeshCorePskBinding,
+        key: &ed25519_dalek::VerifyingKey,
+        now: TimeInterval,
+    ) -> Result<Self, MeshCorePskError> {
+        let envelope = Ed25519Envelope::decode_with_limit(wire, MAX_SIGNED_PSK_BYTES)?;
+        envelope.verify(binding.context(), key)?;
+        let claim = Self::decode_payload(&envelope.payload)?;
+        if claim.encode_payload() != envelope.payload {
+            return Err(MeshCorePskError::Noncanonical);
         }
+        if claim.binding() != *binding {
+            return Err(MeshCorePskError::Scope);
+        }
+        claim.check_validity()?;
+        if now.earliest_ms() < claim.valid_from || now.latest_ms() >= claim.valid_until {
+            return Err(MeshCorePskError::Time);
+        }
+        Ok(claim)
+    }
+
+    fn binding(&self) -> MeshCorePskBinding {
+        MeshCorePskBinding::new(
+            &self.site_did,
+            self.group_id,
+            self.recipient_thumbprint,
+            self.rotation_id,
+        )
+    }
+
+    fn check_validity(&self) -> Result<(), MeshCorePskError> {
+        if self.valid_from >= self.valid_until
+            || self.valid_until - self.valid_from > MAX_PSK_VALIDITY_MS
+        {
+            return Err(MeshCorePskError::Validity);
+        }
+        Ok(())
     }
 
     /// Decode the canonical payload bytes back into a typed envelope.
@@ -119,7 +209,7 @@ impl PskDistributionEnvelope {
     /// exact-length checks on fixed-width byte fields.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CredentialError> {
         let map = open_map_with_limit(payload, MAX_PSK_ENVELOPE_PAYLOAD)?;
-        extract_protocol_version(&map, 1)?;
+        extract_protocol_version(&map, 2)?;
 
         let ty = extract_string_capped(&map, "type", MAX_TYPE_DISCRIMINATOR_LEN)?;
         if ty != "meshcore_psk_distribution" {
@@ -131,6 +221,7 @@ impl PskDistributionEnvelope {
 
         let recipient_thumbprint = extract_bytes32(&map, "recipient_thumbprint")?;
         let group_id = extract_bytes16(&map, "group_id")?;
+        let rotation_id = extract_bytes32(&map, "rotation_id")?;
         let kem_vec = extract_bytes(&map, "kem_ciphertext", Some(MAX_KEM_CIPHERTEXT_BYTES))?;
         let mut kem_ciphertext = Box::new([0u8; MAX_KEM_CIPHERTEXT_BYTES]);
         kem_ciphertext.copy_from_slice(&kem_vec);
@@ -148,6 +239,7 @@ impl PskDistributionEnvelope {
         Ok(Self {
             recipient_thumbprint,
             group_id,
+            rotation_id,
             kem_ciphertext,
             aead_ciphertext,
             aead_nonce,
@@ -157,18 +249,13 @@ impl PskDistributionEnvelope {
         })
     }
 
-    /// Decode the typed payload only. Separately verify the envelope with
-    /// `CosePurpose::MeshcorePsk` and the expected signer before authorizing.
-    pub fn decode_from_envelope(env: &Ed25519Envelope) -> Result<Self, CredentialError> {
-        Self::decode_payload(&env.payload)
-    }
-
     fn to_map(&self) -> Map {
         let mut map = Map::new();
-        map.insert("v", 1u64);
+        map.insert("v", 2u64);
         map.insert("type", "meshcore_psk_distribution".to_string());
         insert_bytes(&mut map, "recipient_thumbprint", &self.recipient_thumbprint);
         insert_bytes(&mut map, "group_id", &self.group_id);
+        insert_bytes(&mut map, "rotation_id", &self.rotation_id);
         insert_bytes(&mut map, "kem_ciphertext", self.kem_ciphertext.as_slice());
         insert_bytes(&mut map, "aead_ciphertext", &self.aead_ciphertext);
         insert_bytes(&mut map, "aead_nonce", &self.aead_nonce);
@@ -187,11 +274,12 @@ mod tests {
         PskDistributionEnvelope {
             recipient_thumbprint: [0xAA; 32],
             group_id: [0xBB; 16],
+            rotation_id: [0xCF; 32],
             kem_ciphertext: Box::new([0xCC; MAX_KEM_CIPHERTEXT_BYTES]),
             aead_ciphertext: [0xDD; MAX_AEAD_CIPHERTEXT_BYTES],
             aead_nonce: [0xEE; AEAD_NONCE_LEN],
             valid_from: 1_700_000_000_000,
-            valid_until: 1_700_000_000_000 + 7 * 24 * 60 * 60 * 1000,
+            valid_until: 1_700_000_000_000 + MAX_PSK_VALIDITY_MS,
             site_did: DidUri::new("did:web:site.example").unwrap(),
         }
     }
@@ -276,14 +364,25 @@ mod tests {
     }
 
     #[test]
-    fn ed25519_envelope_wrap_carries_canonical_payload() {
-        let env = sample_envelope();
-        let payload = env.encode_payload();
-        let sig = [0x77; ED25519_SIG_LEN];
-        let wrapped = env.encode_to_envelope(sig);
-        assert_eq!(wrapped.payload, payload);
-        assert_eq!(wrapped.signature, sig);
-        let back = PskDistributionEnvelope::decode_from_envelope(&wrapped).expect("decode");
-        assert_eq!(back, env);
+    fn signed_envelope_checks_both_time_bounds() {
+        let claim = sample_envelope();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let wire = claim.sign(&key).unwrap();
+        assert_eq!(
+            wire,
+            include_bytes!("../../../../spec/vectors/meshcore-psk/scoped.cbor")
+        );
+        let verify = |now| {
+            PskDistributionEnvelope::verify(&wire, &claim.binding(), &key.verifying_key(), now)
+        };
+        assert_eq!(verify(TimeInterval::at(claim.valid_from)).unwrap(), claim);
+        assert!(matches!(
+            verify(TimeInterval::new(claim.valid_from - 1, claim.valid_from).unwrap()),
+            Err(MeshCorePskError::Time)
+        ));
+        assert!(matches!(
+            verify(TimeInterval::new(claim.valid_from, claim.valid_until).unwrap()),
+            Err(MeshCorePskError::Time)
+        ));
     }
 }

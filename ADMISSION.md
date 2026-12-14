@@ -1143,10 +1143,22 @@ Each LoRa group is a single trust domain identified by a rotating group PSK. The
 
 **Honest limitation.** Neither MeshCore nor Reticulum has first-class post-quantum primitives in 2026. The LoRa segment inherits whatever those protocols provide.
 
-The implemented adapter emits encrypted per-recipient PSK envelopes. It does
-not acknowledge their delivery or activation at radios. A native Reticulum
-integration, key-sharing limits, old-key cutoff, partition/restart recovery and
-effective removal still require explicit consumer profiles and tests (#72/#79).
+The adapter emits encrypted per-recipient PSK envelopes. Each successful
+rotation reports one random 32-byte rotation ID shared by its envelopes.
+Provision the currently approved ID at the receiver through the local
+operator's authenticated control path, independently of any presented
+envelope. The COSE external binding covers SHA-256 of the expected Site DID,
+the 16-byte group ID, the recipient's full four-key thumbprint, and the
+approved rotation ID, in that order. The receiver checks the pinned Site
+signing key, this external binding, the canonical signed fields and both
+bounds of the current decision interval before recovering a key. Each
+envelope's interval is at most 24 hours and its expiry cannot exceed the
+projected member authorization deadline.
+
+The receiver API returns recovered key material for the independently approved
+rotation. A radio integration, delivery confirmation, old-key cutoff,
+durable recovery of the operator's rotation pin and effective removal still
+require consumer implementation and testing (#72/#79).
 
 ### 10.4 Tor v3 onion services
 
