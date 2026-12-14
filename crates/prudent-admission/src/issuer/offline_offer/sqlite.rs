@@ -4,6 +4,7 @@ use std::{path::Path, sync::Mutex, time::Duration};
 
 use prudent_core::{codec::domain_separated_digest, credentials::DidUri};
 use rusqlite::{params, Connection, TransactionBehavior};
+use sha2::{Digest, Sha256};
 
 use super::{ReplayCache, ReplayCacheError};
 use crate::verifier::{
@@ -31,6 +32,10 @@ pub enum SqliteReplayCacheError {
     EmptyId,
     #[error("offline offer database ID differs from the configured ID")]
     StoreMismatch,
+    #[error("offline offer history differs from the independently retained fingerprint")]
+    RecoveryMismatch,
+    #[error("offline offer replay store is unavailable")]
+    Unavailable,
 }
 
 struct Store {
@@ -42,7 +47,10 @@ struct Store {
 ///
 /// Initialization is explicit. Normal open requires the configured store ID
 /// and an existing initialized file. Store operations perform blocking I/O.
-pub struct SqliteReplayCache(Mutex<Store>);
+pub struct SqliteReplayCache {
+    store: Mutex<Store>,
+    id: [u8; 32],
+}
 
 impl SqliteReplayCache {
     /// Initialize a new store. An existing file is never overwritten.
@@ -85,10 +93,73 @@ impl SqliteReplayCache {
         }
         tx.commit()?;
 
-        Ok(Self(Mutex::new(Store {
-            connection,
-            poisoned: false,
-        })))
+        Ok(Self {
+            store: Mutex::new(Store {
+                connection,
+                poisoned: false,
+            }),
+            id: store_id,
+        })
+    }
+
+    /// Reopen a supervised restore while redemption workers are stopped.
+    /// The expected fingerprint must come from outside the restored backup.
+    pub fn open_recovered(
+        path: &Path,
+        store_id: [u8; 32],
+        expected: [u8; 32],
+    ) -> Result<Self, SqliteReplayCacheError> {
+        let store = Self::open_existing(path, store_id)?;
+        if store.durable_fingerprint()? != expected {
+            return Err(SqliteReplayCacheError::RecoveryMismatch);
+        }
+        Ok(store)
+    }
+
+    /// Fingerprint the store ID and the sorted retained claim digests.
+    /// Quiesce workers before recording this value for a supervised backup.
+    pub fn durable_fingerprint(&self) -> Result<[u8; 32], SqliteReplayCacheError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| SqliteReplayCacheError::Unavailable)?;
+        if store.poisoned {
+            return Err(SqliteReplayCacheError::Unavailable);
+        }
+        let tx = store.connection.unchecked_transaction()?;
+        let disk_id = tx.query_row(
+            "SELECT store_id FROM prudent_offline_store WHERE id = 1",
+            [],
+            |row| blob(row, 0, 32),
+        )?;
+        if disk_id != self.id {
+            return Err(SqliteReplayCacheError::StoreMismatch);
+        }
+        let (count, last): (i64, i64) = tx.query_row(
+            "SELECT count(*), coalesce(max(sequence), 0) FROM prudent_offline_claims",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        if count != last || count > MAX_DURABLE_REDEEMED_OFFERS {
+            return Err(SqliteReplayCacheError::Format("redemption sequence"));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"prudent-offline-offer-history-v1\0");
+        hash.update(self.id);
+        {
+            let mut statement =
+                tx.prepare("SELECT claim FROM prudent_offline_claims ORDER BY claim")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                let claim = blob(row, 0, 32)?;
+                if claim.len() != 32 {
+                    return Err(SqliteReplayCacheError::Format("claim digest"));
+                }
+                hash.update(claim);
+            }
+        }
+        tx.commit()?;
+        Ok(hash.finalize().into())
     }
 }
 
@@ -142,7 +213,10 @@ fn unavailable(_: rusqlite::Error) -> ReplayCacheError {
 impl ReplayCache for SqliteReplayCache {
     fn redeem_once(&self, issuer: &DidUri, offer_id: [u8; 16]) -> Result<bool, ReplayCacheError> {
         let key = claim_key(issuer, offer_id);
-        let mut store = self.0.lock().map_err(|_| ReplayCacheError::Unavailable)?;
+        let mut store = self
+            .store
+            .lock()
+            .map_err(|_| ReplayCacheError::Unavailable)?;
         if store.poisoned {
             return Err(ReplayCacheError::Unavailable);
         }

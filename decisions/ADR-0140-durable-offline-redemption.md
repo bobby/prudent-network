@@ -47,3 +47,28 @@ formats. Conformance compares their exact claim digest and redemption
 decisions, including restart and racing workers. Operators recover each
 store with its own storage procedure and the independently retained state
 required by the selected recovery policy.
+
+## Supervised restore
+
+Stop redemption workers before capturing the store and its fingerprint.
+Retain the approved fingerprint independently of the backup. The fingerprint
+is SHA-256 over the NUL-terminated ASCII tag
+`prudent-offline-offer-history-v1`, the 32-byte store ID, and every retained
+32-byte claim digest in lexicographic order. SQLite verifies the redemption
+sequence before computing the fingerprint and leaves it out of the digest.
+This compares the set of completed redemptions independently of storage
+format and claim insertion order.
+
+With workers still stopped, open restored state through Rust
+`SqliteReplayCache::open_recovered` or Go `OpenRecoveredOfflineOfferStore`
+using the independently retained store ID and fingerprint. A mismatch
+leaves redemption closed pending supervised recovery. A matching fingerprint
+does not establish fresh time or the embedded credential's authority.
+
+Use Rust `validate_offer_with_time` or Go `RedeemWithTime` to enforce the
+ADR-0141 bounded outage policy. Both require trustworthy interval time
+through release and reject an interval that reaches the offer's expiry.
+A claim that commits before a time failure remains spent even if the
+credential cannot be released. The returned credential still goes through
+ordinary admission. For a SQLite filesystem backup, close every database
+handle first so the main file includes committed WAL state.

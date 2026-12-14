@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"flag"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 )
 
 var offlineOfferFixtureStoreID = [32]byte(bytes.Repeat([]byte{0xb3}, 32))
@@ -209,4 +211,122 @@ func TestOfflineOfferStoreRejectsMalformedRecords(t *testing.T) {
 			}
 		})
 	}
+}
+
+var regenerateOfflineOfferRecovery = flag.Bool("regenerate-offline-offer-recovery", false, "write the common offline-offer recovery fingerprint")
+
+func TestOfflineOfferSupervisedRecoveryCorpus(t *testing.T) {
+	const now = 1_700_000_000_000
+	_, _, keys := fixtureKeys(t, 0x50)
+	offer := func(name string) []byte {
+		return readCredentialFixture(t, "positive", "offline-offer-"+name+".cbor")
+	}
+	first, second, fresh := offer("001"), offer("002"), offer("003")
+	readClock := func(early, late uint64) func() (roughtime.Interval, error) {
+		return func() (roughtime.Interval, error) {
+			return roughtime.Interval{EarliestMS: early, LatestMS: late}, nil
+		}
+	}
+	trusted := readClock(now, now+1)
+	directory, store := initializeOfflineOfferFixture(t)
+	if _, err := store.RedeemWithTime(first, tokenIssuer, keys.Ed25519, trusted); err != nil {
+		t.Fatal(err)
+	}
+	copyStore := func() string {
+		t.Helper()
+		target, empty := initializeOfflineOfferFixture(t)
+		if err := empty.Close(); err != nil {
+			t.Fatal(err)
+		}
+		backup, err := os.ReadFile(filepath.Join(directory, offlineOfferRecordName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(target, offlineOfferRecordName), backup, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return target
+	}
+	older := copyStore()
+	if _, err := store.RedeemWithTime(second, tokenIssuer, keys.Ed25519, trusted); err != nil {
+		t.Fatal(err)
+	}
+	digest, err := store.DurableFingerprint()
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness := filepath.Join(credentialCorpus, "offline-offer-recovery.sha256")
+	if *regenerateOfflineOfferRecovery {
+		if err := os.WriteFile(witness, []byte(hex.EncodeToString(digest[:])+"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(witness)
+	if err != nil || hex.EncodeToString(digest[:]) != strings.TrimSpace(string(want)) {
+		t.Fatalf("restored history digest = %x, want %s, read error %v", digest, want, err)
+	}
+	current := copyStore()
+	if recovered, err := OpenRecoveredOfflineOfferStore(older, offlineOfferFixtureStoreID, digest); !errors.Is(err, ErrOfflineOfferRecovery) {
+		if recovered != nil {
+			recovered.Close()
+		}
+		t.Fatalf("older backup returned %v", err)
+	}
+	// Equal counts are insufficient: a different second claim has a different history.
+	fork, err := OpenOfflineOfferStore(older, offlineOfferFixtureStoreID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fork.RedeemWithTime(fresh, tokenIssuer, keys.Ed25519, trusted); err != nil {
+		t.Fatal(err)
+	}
+	fork.Close()
+	if recovered, err := OpenRecoveredOfflineOfferStore(older, offlineOfferFixtureStoreID, digest); !errors.Is(err, ErrOfflineOfferRecovery) {
+		if recovered != nil {
+			recovered.Close()
+		}
+		t.Fatalf("different backup with the same claim count returned %v", err)
+	}
+	recovered, err := OpenRecoveredOfflineOfferStore(current, offlineOfferFixtureStoreID, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovered.Close()
+	for _, spent := range [][]byte{first, second} {
+		if release, err := recovered.RedeemWithTime(spent, tokenIssuer, keys.Ed25519, trusted); !errors.Is(err, ErrOfflineOfferReplayed) || release != nil {
+			t.Fatalf("restored claim became redeemable: %v", err)
+		}
+	}
+	freshClaim, err := VerifyOfflineOffer(fresh, tokenIssuer, keys.Ed25519[:], now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	times := []func() (roughtime.Interval, error){nil, readClock(freshClaim.ExpiresAt-1, freshClaim.ExpiresAt)}
+	for _, clock := range times {
+		if release, err := recovered.RedeemWithTime(fresh, tokenIssuer, keys.Ed25519, clock); !errors.Is(err, ErrTime) || release != nil {
+			t.Fatalf("uncertain time released the offer: %v", err)
+		}
+	}
+	if current, err := recovered.DurableFingerprint(); err != nil || current != digest {
+		t.Fatalf("a clock failure changed retained claims: %x, %v", current, err)
+	}
+	if release, err := recovered.RedeemWithTime(fresh, tokenIssuer, keys.Ed25519, trusted); err != nil || !bytes.Equal(release.Credential, freshClaim.Credential) {
+		t.Fatalf("valid fresh offer after supervised restore: %v", err)
+	}
+	next := offer("004")
+	observations := 0
+	interrupted := func() (roughtime.Interval, error) {
+		observations++
+		if observations == 3 {
+			return roughtime.Interval{}, ErrTime
+		}
+		return trusted()
+	}
+	if release, err := recovered.RedeemWithTime(next, tokenIssuer, keys.Ed25519, interrupted); !errors.Is(err, ErrTime) || release != nil {
+		t.Fatalf("lost time after commit released a credential: %v", err)
+	}
+	if release, err := recovered.RedeemWithTime(next, tokenIssuer, keys.Ed25519, trusted); !errors.Is(err, ErrOfflineOfferReplayed) || release != nil {
+		t.Fatalf("lost time after commit erased a claim: %v", err)
+	}
+
 }

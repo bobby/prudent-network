@@ -394,11 +394,20 @@ fn full_replay_cache_rejects_new_claims_and_preserves_existing_claims() {
 
 #[cfg(all(feature = "durable-status", unix, not(madsim)))]
 mod durable {
-    use std::{path::PathBuf, process::Command, sync::Barrier, thread};
+    use std::{
+        fs,
+        path::PathBuf,
+        process::Command,
+        sync::{Arc, Barrier, Mutex},
+        thread,
+    };
 
     use prudent_admission::issuer::offline_offer::{
-        SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS,
+        validate_offer_with_time, SqliteReplayCache, SqliteReplayCacheError,
+        MAX_DURABLE_REDEEMED_OFFERS,
     };
+
+    use prudent_core::clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval};
 
     use super::*;
 
@@ -477,6 +486,114 @@ mod durable {
             validate_offer(wire, &issuer, &keys.ed25519, 1_700_000_000_000, &reopened),
             Err(OfferError::Replayed)
         ));
+    }
+
+    #[test]
+    fn supervised_restore_requires_the_exact_authenticated_claim_history() {
+        const NOW: u64 = 1_700_000_000_000;
+        let first =
+            include_bytes!("../../../spec/vectors/credentials/positive/offline-offer-001.cbor");
+        let second =
+            include_bytes!("../../../spec/vectors/credentials/positive/offline-offer-002.cbor");
+        let fresh =
+            include_bytes!("../../../spec/vectors/credentials/positive/offline-offer-003.cbor");
+        let witness =
+            include_str!("../../../spec/vectors/credentials/offline-offer-recovery.sha256");
+        #[derive(Debug)]
+        struct Bounds(Result<TimeInterval, DecisionTimeError>);
+        impl IntervalClock for Bounds {
+            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+                self.0
+            }
+        }
+        let clock = |early, late| {
+            DecisionTime::from_interval_clock(Arc::new(Bounds(TimeInterval::new(early, late))))
+        };
+        let (keys, _) = derive_keyset_from_seed([0x50; 32]);
+        let issuer = DidUri::new("did:web:site-a.example").unwrap();
+        let redeem = |wire: &[u8], store: &SqliteReplayCache| {
+            validate_offer_with_time(wire, &issuer, &keys.ed25519, clock(NOW, NOW + 1), store)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.sqlite");
+        let older = dir.path().join("older.sqlite");
+        let current = dir.path().join("current.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let store = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        redeem(first, &store).unwrap();
+        drop(store);
+        fs::copy(&path, &older).unwrap();
+        let store = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        redeem(second, &store).unwrap();
+        let digest = store.durable_fingerprint().unwrap();
+        assert_eq!(
+            digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>(),
+            witness.trim(),
+        );
+        drop(store);
+        fs::copy(&path, &current).unwrap();
+
+        assert!(matches!(
+            SqliteReplayCache::open_recovered(&older, STORE_ID, digest),
+            Err(SqliteReplayCacheError::RecoveryMismatch)
+        ));
+        let fork = SqliteReplayCache::open_existing(&older, STORE_ID).unwrap();
+        redeem(fresh, &fork).unwrap();
+        drop(fork);
+        assert!(matches!(
+            SqliteReplayCache::open_recovered(&older, STORE_ID, digest),
+            Err(SqliteReplayCacheError::RecoveryMismatch)
+        ));
+        let restored = SqliteReplayCache::open_recovered(&current, STORE_ID, digest).unwrap();
+        for spent in [first.as_slice(), second.as_slice()] {
+            assert!(matches!(
+                redeem(spent, &restored),
+                Err(OfferError::Replayed)
+            ));
+        }
+        let envelope = Ed25519Envelope::decode(fresh).unwrap();
+        let offer = OfflineCredentialOffer::decode_from_envelope(&envelope).unwrap();
+        let unavailable = DecisionTime::from_interval_clock(Arc::new(Bounds(Err(
+            DecisionTimeError::InvalidInterval,
+        ))));
+        let expiry = clock(offer.expires_at - 1, offer.expires_at);
+        for time in [unavailable, expiry] {
+            assert!(matches!(
+                validate_offer_with_time(fresh, &issuer, &keys.ed25519, time, &restored),
+                Err(OfferError::Time(_))
+            ));
+        }
+        assert_eq!(restored.durable_fingerprint().unwrap(), digest);
+        assert_eq!(
+            redeem(fresh, &restored).unwrap().credential_bytes(),
+            offer.credential
+        );
+        let next =
+            include_bytes!("../../../spec/vectors/credentials/positive/offline-offer-004.cbor");
+        #[derive(Debug)]
+        struct Interrupted(Mutex<std::vec::IntoIter<Result<TimeInterval, DecisionTimeError>>>);
+        impl IntervalClock for Interrupted {
+            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+                self.0.lock().unwrap().next().unwrap()
+            }
+        }
+        let time = DecisionTime::from_interval_clock(Arc::new(Interrupted(Mutex::new(
+            vec![
+                Ok(TimeInterval::at(NOW)),
+                Ok(TimeInterval::at(NOW)),
+                Ok(TimeInterval::at(NOW)),
+                Err(DecisionTimeError::InvalidInterval),
+            ]
+            .into_iter(),
+        ))));
+        assert!(matches!(
+            validate_offer_with_time(next, &issuer, &keys.ed25519, time, &restored),
+            Err(OfferError::Time(_))
+        ));
+        assert!(matches!(redeem(next, &restored), Err(OfferError::Replayed)));
     }
 
     #[test]

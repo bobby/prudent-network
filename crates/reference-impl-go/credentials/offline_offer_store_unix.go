@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 )
 
 const (
@@ -30,6 +31,7 @@ var (
 	ErrOfflineOfferReplayed    = errors.New("offline offer was already redeemed")
 	ErrOfflineOfferCapacity    = errors.New("offline offer store is at capacity")
 	ErrOfflineOfferUnavailable = errors.New("offline offer store is unavailable")
+	ErrOfflineOfferRecovery    = errors.New("offline offer history differs from the independently retained fingerprint")
 )
 
 // OfflineOfferStore shares durable redemption decisions across workers on one
@@ -68,6 +70,51 @@ func OpenOfflineOfferStore(directory string, id [32]byte) (*OfflineOfferStore, e
 	return store, nil
 }
 
+// OpenRecoveredOfflineOfferStore reopens a supervised restore while redemption
+// workers are stopped. The expected fingerprint comes from outside the backup.
+func OpenRecoveredOfflineOfferStore(directory string, id, expected [32]byte) (*OfflineOfferStore, error) {
+	store, err := OpenOfflineOfferStore(directory, id)
+	if err != nil {
+		return nil, err
+	}
+	digest, err := store.DurableFingerprint()
+	if err != nil || digest != expected {
+		store.Close()
+		if err != nil {
+			return nil, err
+		}
+		return nil, ErrOfflineOfferRecovery
+	}
+	return store, nil
+}
+
+// DurableFingerprint covers the store ID and sorted retained claim digests.
+// Quiesce workers before recording this value for a supervised backup.
+func (store *OfflineOfferStore) DurableFingerprint() ([32]byte, error) {
+	if store == nil || store.file == nil || store.poisoned.Load() {
+		return [32]byte{}, ErrOfflineOfferUnavailable
+	}
+	var digest [32]byte
+	err := store.file.WithLockFor(false, offlineOfferLockTimeout, func(record *protectedfile.Record) error {
+		if store.poisoned.Load() {
+			return ErrOfflineOfferUnavailable
+		}
+		state, err := readOfflineOfferClaims(record, store.id)
+		if err != nil {
+			return err
+		}
+		hash := sha256.New()
+		hash.Write([]byte("prudent-offline-offer-history-v1\x00"))
+		hash.Write(state[len(offlineOfferStoreMagic):])
+		digest = [32]byte(hash.Sum(nil))
+		return nil
+	})
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("%w: %w", ErrOfflineOfferUnavailable, err)
+	}
+	return digest, nil
+}
+
 func openOfflineOfferFile(directory string, id [32]byte) (*protectedfile.Store, error) {
 	if id == ([32]byte{}) {
 		return nil, ErrOfflineOfferUnavailable
@@ -86,11 +133,61 @@ func (store *OfflineOfferStore) Redeem(wire []byte, issuer string, key [32]byte,
 	if err != nil {
 		return nil, err
 	}
+	return store.redeemClaim(claim)
+}
+
+// RedeemWithTime applies the bounded outage policy. A clock failure after a
+// successful commit can withhold the credential but cannot erase the claim.
+func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [32]byte,
+	clock func() (roughtime.Interval, error)) (*OfflineOfferClaim, error) {
+	if clock == nil {
+		return nil, ErrTime
+	}
+	start, err := clock()
+	if err != nil {
+		return nil, err
+	}
+	if start.EarliestMS > start.LatestMS {
+		return nil, ErrTime
+	}
+	claim, err := VerifyOfflineOffer(wire, issuer, key[:], start.LatestMS)
+	if err != nil {
+		return nil, err
+	}
+	if start.LatestMS >= claim.ExpiresAt {
+		return nil, ErrTime
+	}
+	previous := start
+	check := func() error {
+		at, err := clock()
+		if err != nil {
+			return err
+		}
+		if at.EarliestMS < previous.EarliestMS || at.LatestMS < previous.LatestMS ||
+			at.EarliestMS > at.LatestMS || at.LatestMS >= claim.ExpiresAt {
+			return ErrTime
+		}
+		previous = at
+		return nil
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	if _, err := store.redeemClaim(claim); err != nil {
+		return nil, err
+	}
+	if err := check(); err != nil {
+		return nil, err
+	}
+	return claim, nil
+}
+
+func (store *OfflineOfferStore) redeemClaim(claim *OfflineOfferClaim) (*OfflineOfferClaim, error) {
 	if store == nil || store.file == nil || store.poisoned.Load() {
 		return nil, ErrOfflineOfferUnavailable
 	}
 	digest := offlineOfferClaimKey(claim.Issuer, claim.ID)
-	err = store.file.WithLockFor(true, offlineOfferLockTimeout, func(record *protectedfile.Record) error {
+	err := store.file.WithLockFor(true, offlineOfferLockTimeout, func(record *protectedfile.Record) error {
 		if store.poisoned.Load() {
 			return ErrOfflineOfferUnavailable
 		}
