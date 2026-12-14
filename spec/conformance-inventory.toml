@@ -197,10 +197,10 @@ evidence = [
   "crates/prudent-admission/tests/rac_challenge_state.rs",
   "crates/reference-impl-go/credentials/reaffirmation_flow_test.go",
   "crates/reference-impl-go/credentials/reaffirmation_issuer_test.go",
+  "crates/reference-impl-go/credentials/site_root_membership_unix_test.go",
+  "crates/prudent-admission/tests/site_root_transition.rs",
 ]
-open = [
-  "Compare full lifecycle decisions across Rust and Go with the current status, rotation and bounded outage sources.",
-]
+open = []
 
 [[contract]]
 name = "Bounded emergency authorization, logs and reconciliation"

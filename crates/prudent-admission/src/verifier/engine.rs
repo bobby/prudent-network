@@ -290,7 +290,7 @@ impl VerifiedRac {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        self.validity.check()
+        self.validity.check_interval().map(TimeInterval::latest_ms)
     }
     pub fn claim(&self) -> &prudent_core::credentials::Rac {
         &self.claim
@@ -1040,8 +1040,8 @@ impl Verifier {
         expected_issuer_did: &DidUri,
         time: DecisionTime,
     ) -> Result<VerifiedRac, VerifierError> {
-        let now_ms = time.now_ms()?;
-        member.check_time()?;
+        let now = time.interval()?;
+        member.validity.check_interval()?;
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
@@ -1055,7 +1055,9 @@ impl Verifier {
         if !Arc::ptr_eq(&member.context, &self.policy_context) {
             return Err(VerifierError::MembershipContextMismatch);
         }
-        if now_ms < member.authenticated_at || now_ms >= member.authority_valid_until {
+        if now.earliest_ms() < member.authenticated_at
+            || now.latest_ms() >= member.authority_valid_until
+        {
             return Err(VerifierError::RacAuthorityTime);
         }
         if rac.credential_digest != member.credential_digest {
@@ -1070,15 +1072,15 @@ impl Verifier {
                 actual: rac.issuer_did.as_str().to_string(),
             });
         }
-        if now_ms >= rac.valid_until {
+        if now.latest_ms() >= rac.valid_until {
             return Err(VerifierError::RacExpired {
-                now: now_ms,
+                now: now.latest_ms(),
                 valid_until: rac.valid_until,
             });
         }
-        if now_ms < rac.issued_at {
+        if now.earliest_ms() < rac.issued_at {
             return Err(VerifierError::RacNotYetValid {
-                now: now_ms,
+                now: now.earliest_ms(),
                 issued_at: rac.issued_at,
             });
         }
@@ -1100,9 +1102,11 @@ impl Verifier {
             &time,
             rac.valid_until.min(member.authority_valid_until),
         )?;
-        member.check_time()?;
+        member.validity.check_interval()?;
+        let validity = self.admitted_validity(time, valid_until)?;
+        validity.check_interval()?;
         Ok(VerifiedRac {
-            validity: self.admitted_validity(time, valid_until)?,
+            validity,
             claim: rac,
         })
     }
@@ -1120,7 +1124,7 @@ impl Verifier {
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
-        time.now_ms()?;
+        time.interval()?;
         #[cfg(not(madsim))]
         let result = {
             let verifier = self.clone();
@@ -1140,7 +1144,7 @@ impl Verifier {
         #[cfg(madsim)]
         let result = self.verify_rac(&rac_envelope, &member, &expected_issuer_did, time)?;
         result.check_time()?;
-        member.check_time()?;
+        member.validity.check_interval()?;
         Ok(result)
     }
 

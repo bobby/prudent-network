@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -56,6 +57,40 @@ func (v *MembershipVerifier) VerifyReaffirmationLiveness(wire []byte, member Ver
 		return ReaffirmationLiveness{}, err
 	}
 	return ReaffirmationLiveness{Claim: *claim, ValidUntilMS: deadline}, nil
+}
+
+// VerifyReaffirmationLivenessWithTime checks the entire trusted interval
+// before returning retained liveness. The exclusive deadline cannot be
+// extended by a later clock reading or a status refresh.
+func (v *MembershipVerifier) VerifyReaffirmationLivenessWithTime(wire []byte, member VerifiedMembership,
+	expectedSite string, history *StatusHistory, floor StatusHistoryFloor,
+	clock func() (roughtime.Interval, error)) (ReaffirmationLiveness, error) {
+	if clock == nil {
+		return ReaffirmationLiveness{}, ErrTime
+	}
+	start, err := clock()
+	if err != nil {
+		return ReaffirmationLiveness{}, err
+	}
+	if start.EarliestMS > start.LatestMS {
+		return ReaffirmationLiveness{}, ErrTime
+	}
+	live, err := v.VerifyReaffirmationLiveness(wire, member, expectedSite, history, floor, start.EarliestMS)
+	if err != nil {
+		return ReaffirmationLiveness{}, err
+	}
+	now, err := clock()
+	if err != nil {
+		return ReaffirmationLiveness{}, err
+	}
+	if now.EarliestMS < start.EarliestMS || now.LatestMS < start.LatestMS ||
+		now.EarliestMS > now.LatestMS || now.LatestMS >= live.ValidUntilMS {
+		return ReaffirmationLiveness{}, ErrTime
+	}
+	if err := member.CheckTime(now.EarliestMS); err != nil {
+		return ReaffirmationLiveness{}, err
+	}
+	return live, nil
 }
 
 // MembershipSources creates sources for one exact status floor. Membership
