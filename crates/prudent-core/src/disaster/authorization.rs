@@ -145,6 +145,9 @@ impl DisasterAuthorization {
         binding: Option<&DisasterBinding>,
     ) -> Result<(), DisasterError> {
         use crate::crypto::hybrid::verify_hybrid_44_bytes;
+        if let Some(binding) = binding {
+            binding.check_round(self.round_id)?;
+        }
         let sig = self
             .site_root_sig
             .as_ref()

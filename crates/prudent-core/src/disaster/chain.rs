@@ -9,7 +9,7 @@ use ed25519_dalek::VerifyingKey;
 use super::log_entry::DisasterLogEntry;
 use super::{DisasterBinding, DisasterError, MAX_LOG_ENTRIES_PER_BATCH};
 use crate::codec::cose_sign1::Ed25519Envelope;
-use crate::codec::{CoseContext, CosePurpose};
+use crate::codec::CosePurpose;
 
 /// Verify a hash-chained, site-signed disaster log per
 /// `ADMISSION.md §8.4`.
@@ -47,7 +47,6 @@ pub fn verify_log_chain_with_binding(
     site_root_pk: &VerifyingKey,
     binding: Option<&DisasterBinding>,
 ) -> Result<(), DisasterError> {
-    let context = DisasterBinding::context_for(binding, CosePurpose::DisasterLogEntry);
     // Rule 1: bounded, non-empty.
     if entries.is_empty() {
         return Err(DisasterError::LogChainEmpty);
@@ -81,7 +80,7 @@ pub fn verify_log_chain_with_binding(
     // loop. The current control flow already returns on failure
     // before `prev_hash` is used, but ordering the verify first
     // makes the invariant load-bearing rather than incidental.
-    verify_envelope(&entries[0], &envelopes[0], site_root_pk, context)?;
+    verify_envelope(&entries[0], &envelopes[0], site_root_pk, binding)?;
     let mut prev_hash = first.canonical_hash();
 
     for idx in 1..entries.len() {
@@ -98,7 +97,7 @@ pub fn verify_log_chain_with_binding(
         // Same discipline as the genesis path: verify the envelope
         // BEFORE the current entry's canonical_hash is propagated
         // into `prev_hash` for the next iteration.
-        verify_envelope(cur, &envelopes[idx], site_root_pk, context)?;
+        verify_envelope(cur, &envelopes[idx], site_root_pk, binding)?;
         if cur.prev_hash != prev_hash {
             return Err(DisasterError::LogChainBroken { at_seq: cur.seq });
         }
@@ -115,8 +114,11 @@ fn verify_envelope(
     entry: &DisasterLogEntry,
     envelope: &Ed25519Envelope,
     site_root_pk: &VerifyingKey,
-    context: CoseContext<'_>,
+    binding: Option<&DisasterBinding>,
 ) -> Result<(), DisasterError> {
+    if let Some(binding) = binding {
+        binding.check_round(entry.round_id)?;
+    }
     let expected = entry.encode_payload();
     if envelope.payload != expected {
         return Err(DisasterError::LogChainBroken { at_seq: entry.seq });
@@ -124,12 +126,13 @@ fn verify_envelope(
     // Use the strict RFC COSE signing/verification API with the operation-selected
     // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
-    (envelope).verify(context, site_root_pk).map_err(|source| {
-        DisasterError::LogEntrySigFailed {
+    let context = DisasterBinding::context_for(binding, CosePurpose::DisasterLogEntry);
+    envelope
+        .verify(context, site_root_pk)
+        .map_err(|source| DisasterError::LogEntrySigFailed {
             at_seq: entry.seq,
             source,
-        }
-    })?;
+        })?;
     Ok(())
 }
 
