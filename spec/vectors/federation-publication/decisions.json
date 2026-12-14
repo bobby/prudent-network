@@ -12,6 +12,27 @@
     {"name":"removed_link_cannot_be_reused_during_outage","offset_ms":40,"unavailable":[0],"omitted":[],"want":"publication-unavailable","pulls":[0]},
     {"name":"restored_publication","offset_ms":50,"unavailable":[],"omitted":[],"want":"allow","pulls":[0]},
     {"name":"expired_observation_cannot_cover_an_outage","offset_ms":150,"unavailable":[0],"omitted":[],"want":"publication-unavailable","pulls":[0]},
-    {"name":"status_expiry_prevents_pulls","offset_ms":10000,"unavailable":[],"omitted":[],"want":"status-expired","pulls":[]}
+    {"name":"status_expiry_prevents_pulls","offset_ms":10000,"unavailable":[],"omitted":[],"want":"status-expired","pulls":[]},
+    {"name":"capability_update_respects_path_and_group_ceiling","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"new_decision_uses_renewed_signed_status","offset_ms":1000,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"delta":true,"renewed":true},
+    {"name":"renewed_status_still_has_an_exclusive_deadline","offset_ms":20000,"unavailable":[],"omitted":[],"want":"status-expired","pulls":[],"delta":true},
+    {"name":"member_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_member_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-member","pulls":[],"delta":true,"revoked":[0]},
+    {"name":"older_clear_status_cannot_restore_revoked_member","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[0]},
+    {"name":"link-0_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_link-0_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-link-0","pulls":[],"delta":true,"revoked":[1]},
+    {"name":"older_clear_status_cannot_restore_revoked_link-0","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[1]},
+    {"name":"link-1_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_link-1_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-link-1","pulls":[],"delta":true,"revoked":[2]},
+    {"name":"older_clear_status_cannot_restore_revoked_link-1","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[2]},
+    {"name":"link-2_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_link-2_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-link-2","pulls":[],"delta":true,"revoked":[3]},
+    {"name":"older_clear_status_cannot_restore_revoked_link-2","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[3]},
+    {"name":"group_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_group_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-group","pulls":[],"delta":true,"revoked":[4]},
+    {"name":"older_clear_status_cannot_restore_revoked_group","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[4]},
+    {"name":"delta_is_current_before_revocation","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2],"reset":true,"delta":true},
+    {"name":"signed_delta_revocation_prevents_discovery","offset_ms":2000,"unavailable":[],"omitted":[],"want":"revoked-delta","pulls":[],"delta":true,"revoked":[5]},
+    {"name":"older_clear_status_cannot_restore_revoked_delta","offset_ms":2001,"unavailable":[],"omitted":[],"want":"status-rollback","pulls":[],"delta":true,"clear":[5]}
   ]
 }

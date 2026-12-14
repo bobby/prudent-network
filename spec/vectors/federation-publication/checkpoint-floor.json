@@ -1,7 +1,7 @@
 {
   "origin": "conformance.example/credential-log",
   "log_id": "54cd73c6bc2f076d04f02c619babc4316a85cfaa63410022a9bba956457d284d",
-  "root_hash": "9d34fa33c75a1d09b135a4a172f1906640b8ce0f8a8adec9abcaa3221f6d1b23",
-  "tree_size": 5,
+  "root_hash": "3183ab82b00512c0c7918df40aa6c362ebae4585126e7f303dc9ac7f9c491c30",
+  "tree_size": 6,
   "observed_at": 1750000000
 }

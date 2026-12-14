@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 
@@ -28,6 +29,11 @@ type federationDecisionCorpus struct {
 		Omitted     []int  `json:"omitted"`
 		Want        string `json:"want"`
 		Pulls       []int  `json:"pulls"`
+		Reset       bool   `json:"reset"`
+		Delta       bool   `json:"delta"`
+		Renewed     bool   `json:"renewed"`
+		Revoked     []int  `json:"revoked"`
+		Clear       []int  `json:"clear"`
 	} `json:"decisions"`
 }
 
@@ -101,17 +107,24 @@ func TestFederationPublicationCorpus(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	cache, err := NewPublicationCache(resolver, script.AgeMS)
-	if err != nil {
-		t.Fatal(err)
+	newCache := func() *PublicationCache {
+		t.Helper()
+		cache, err := NewPublicationCache(resolver, script.AgeMS)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cache
 	}
+	cache := newCache()
 	verifier, err := NewMembershipVerifier(map[string]KeySet{"did:web:a.example": keys["did:web:a.example"]},
 		CredentialLogPin{Origin: floor.Origin, ID: pin.LogID()})
 	if err != nil {
 		t.Fatal(err)
 	}
+	var urls [6]string
 	envelopes := map[string][]byte{}
-	for i := range 5 {
+	observations := map[string]StatusObservation{}
+	for i := range urls {
 		wire := read(fmt.Sprintf("status-%d.cose", i))
 		env, err := cose.Decode(wire, cose.Sign1, maxStatusEnvelopeBytes)
 		if err != nil {
@@ -121,8 +134,16 @@ func TestFederationPublicationCorpus(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		urls[i] = claim.URL
 		envelopes[claim.URL] = wire
 	}
+	selectStatuses := func(kind string, ids []int) {
+		for _, i := range ids {
+			envelopes[urls[i]] = read(fmt.Sprintf("%s-%d.cose", kind, i))
+		}
+	}
+	all := []int{0, 1, 2, 3, 4, 5}
+	delta := read("delta.cbor")
 	sources := NewMembershipSources(
 		func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
 			receipt := checkpoint.Receipt()
@@ -132,17 +153,47 @@ func TestFederationPublicationCorpus(t *testing.T) {
 			return receipt, nil
 		},
 		func(issuer string, reference StatusReference, now uint64) (StatusObservation, error) {
-			return VerifyStatusBucket(envelopes[reference.URL], issuer, reference, keys[issuer].Ed25519, now, nil)
+			var previous *StatusObservation
+			if retained, ok := observations[reference.URL]; ok {
+				previous = &retained
+			}
+			current, err := VerifyStatusBucket(envelopes[reference.URL], issuer, reference, keys[issuer].Ed25519, now, previous)
+			if err == nil {
+				observations[reference.URL] = current
+			}
+			return current, err
 		},
 	)
 	expected := map[string]error{
 		"allow": nil, "no-live-publication": ErrNoLivePublication,
 		"publication-mismatch": ErrChainPublication, "publication-unavailable": ErrPublicationUnavailable,
-		"status-expired": ErrTime,
+		"status-expired": ErrTime, "status-rollback": ErrStatusRollback,
 	}
+	revokedEvidence := map[string]string{
+		"revoked-member": "member evidence:", "revoked-link-0": "link 0:",
+		"revoked-link-1": "link 1:", "revoked-link-2": "link 2:",
+		"revoked-group": "group 0:", "revoked-delta": "delta 0:",
+	}
+	deadline := script.NowMS + script.StatusValidityMS
 	for _, step := range script.Steps {
 		t.Run(step.Name, func(t *testing.T) {
+			if step.Reset {
+				cache = newCache()
+				selectStatuses("status", all)
+				clear(observations)
+				deadline = script.NowMS + script.StatusValidityMS
+			}
+			if step.Renewed {
+				selectStatuses("renewed", all)
+				deadline += script.StatusValidityMS
+			}
+			selectStatuses("revoked", step.Revoked)
+			selectStatuses("status", step.Clear)
 			want, found := expected[step.Want]
+			revoked, isRevoked := revokedEvidence[step.Want]
+			if isRevoked {
+				want, found = ErrMembershipRevoked, true
+			}
 			if !found {
 				t.Fatalf("unknown expected decision %q", step.Want)
 			}
@@ -150,11 +201,17 @@ func TestFederationPublicationCorpus(t *testing.T) {
 			unavailable, omitted, pulls = step.Unavailable, step.Omitted, nil
 			mu.Unlock()
 			clock := func() (uint64, error) { return script.NowMS + step.OffsetMS, nil }
-			result, err := verifier.VerifyWithCachedPublication(t.Context(), presentation, nil, sources, cache, clock)
-			if !errors.Is(err, want) {
+			var deltas [][]byte
+			scopes := script.GrantedScopes
+			if step.Delta {
+				deltas = [][]byte{delta}
+				scopes = []string{"mesh.peer"}
+			}
+			result, err := verifier.VerifyWithCachedPublication(t.Context(), presentation, deltas, sources, cache, clock)
+			if !errors.Is(err, want) || (isRevoked && !strings.HasPrefix(err.Error(), revoked)) {
 				t.Fatalf("decision %q: %v", step.Want, err)
 			}
-			if want == nil && (result.Member.Issuer != script.Issuer || !slices.Equal(result.Scopes, script.GrantedScopes) || result.ValidUntilMS != script.NowMS+script.StatusValidityMS) {
+			if want == nil && (result.Member.Issuer != script.Issuer || !slices.Equal(result.Scopes, scopes) || result.ValidUntilMS != deadline) {
 				t.Fatalf("unexpected granted scopes, issuer or deadline: %v, %s, %d", result.Scopes, result.Member.Issuer, result.ValidUntilMS)
 			}
 			mu.Lock()

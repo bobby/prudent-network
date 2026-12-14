@@ -9,8 +9,8 @@ use prudent_admission::{
     discovery::{BundleFetcher, DiscoveryError, PublicationCache},
     transparency::{verify_signed_checkpoint, MemorySTHCache, PinnedContentLog, STHCache},
     verifier::{
-        ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusHistory, TrustedRoot,
-        Verifier, VerifierError, VerifierInput,
+        ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusError, StatusHistory,
+        TrustedRoot, Verifier, VerifierError, VerifierInput,
     },
 };
 use prudent_core::{
@@ -49,6 +49,16 @@ struct Decision {
     omitted: Vec<usize>,
     want: String,
     pulls: Vec<usize>,
+    #[serde(default)]
+    reset: bool,
+    #[serde(default)]
+    delta: bool,
+    #[serde(default)]
+    renewed: bool,
+    #[serde(default)]
+    revoked: Vec<usize>,
+    #[serde(default)]
+    clear: Vec<usize>,
 }
 
 #[derive(Deserialize)]
@@ -114,6 +124,17 @@ fn logged(name: &str) -> LoggedEnvelope44 {
     envelope
 }
 
+fn select_status(source: &InMemoryRawStatusProvider, variant: &str, indices: &[usize]) {
+    for index in indices {
+        let wire = read(&format!("{variant}-{index}.cose"));
+        let envelope = Ed25519Envelope::decode(&wire).unwrap();
+        let bucket = StatusListBucket::decode_payload(&envelope.payload).unwrap();
+        assert_eq!(bucket.encode_payload(), envelope.payload);
+        assert_eq!(envelope.encode().unwrap(), wire);
+        source.insert(bucket.bucket_url, envelope);
+    }
+}
+
 fn digest_hex(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -151,7 +172,7 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
     })
     .collect();
     let anchor = DidUri::new("did:web:a.example").unwrap();
-    let pins = keys
+    let pins: HashMap<_, _> = keys
         .iter()
         .map(|(did, keys)| {
             (
@@ -160,27 +181,25 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
             )
         })
         .collect();
-    let source = InMemoryRawStatusProvider::new();
-    for i in 0..5 {
-        let wire = read(&format!("status-{i}.cose"));
-        let envelope = Ed25519Envelope::decode(&wire).unwrap();
-        let bucket = StatusListBucket::decode_payload(&envelope.payload).unwrap();
-        assert_eq!(bucket.encode_payload(), envelope.payload);
-        assert_eq!(envelope.encode().unwrap(), wire);
-        source.insert(bucket.bucket_url, envelope);
-    }
-    let verifier = Verifier::new(
-        vec![TrustedRoot {
-            site: anchor.clone(),
-            root_pubkeys: keys[&anchor].clone(),
-        }],
-        Arc::new(SignedStatusProvider::new(
-            source,
-            StatusHistory::in_memory(pins),
-        )),
-        checkpoints,
-        pin.id(),
-    );
+    let all_statuses = [0, 1, 2, 3, 4, 5];
+    let build_verifier = || {
+        let source = InMemoryRawStatusProvider::new();
+        select_status(&source, "status", &all_statuses);
+        let verifier = Verifier::new(
+            vec![TrustedRoot {
+                site: anchor.clone(),
+                root_pubkeys: keys[&anchor].clone(),
+            }],
+            Arc::new(SignedStatusProvider::new(
+                source.clone(),
+                StatusHistory::in_memory(pins.clone()),
+            )),
+            checkpoints.clone(),
+            pin.id(),
+        );
+        (source, verifier)
+    };
+    let (mut source, mut verifier) = build_verifier();
     let mut input = VerifierInput::new(
         logged("member.cbor"),
         Scope::admission("mesh.peer").unwrap(),
@@ -192,18 +211,34 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
     input.evidence.federation_groups = vec![logged("group.cbor")];
 
     let step = Arc::new(Mutex::new(NetworkStep::default()));
-    let fetcher = FixturePublicationSource {
-        issuers: [
-            anchor,
-            DidUri::new("did:web:b.example").unwrap(),
-            DidUri::new("did:web:c.example").unwrap(),
-        ],
-        published: std::array::from_fn(|i| bundle(&format!("published-{i}.cbor"))),
-        empty: std::array::from_fn(|i| bundle(&format!("empty-{i}.cbor"))),
-        step: step.clone(),
+    let build_cache = || {
+        let fetcher = FixturePublicationSource {
+            issuers: [
+                anchor.clone(),
+                DidUri::new("did:web:b.example").unwrap(),
+                DidUri::new("did:web:c.example").unwrap(),
+            ],
+            published: std::array::from_fn(|i| bundle(&format!("published-{i}.cbor"))),
+            empty: std::array::from_fn(|i| bundle(&format!("empty-{i}.cbor"))),
+            step: step.clone(),
+        };
+        PublicationCache::new(fetcher, corpus.publication_age_ms).unwrap()
     };
-    let cache = PublicationCache::new(fetcher, corpus.publication_age_ms).unwrap();
+    let mut cache = build_cache();
+    let mut deadline = corpus.now_ms + corpus.status_validity_ms;
+    let delta = logged("delta.cbor");
     for decision in corpus.decisions {
+        if decision.reset {
+            (source, verifier) = build_verifier();
+            cache = build_cache();
+            deadline = corpus.now_ms + corpus.status_validity_ms;
+        }
+        if decision.renewed {
+            select_status(&source, "renewed", &all_statuses);
+            deadline += corpus.status_validity_ms;
+        }
+        select_status(&source, "revoked", &decision.revoked);
+        select_status(&source, "status", &decision.clear);
         *step.lock().unwrap() = NetworkStep {
             unavailable: decision.unavailable,
             omitted: decision.omitted,
@@ -211,14 +246,14 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
         };
         let mut input = input.clone();
         input.time = FixedClock::new(corpus.now_ms + decision.offset_ms).decision();
+        if decision.delta {
+            input.evidence.active_deltas.push(delta.clone());
+        }
         let actual = verifier.verify_with_cached_publication(input, &cache).await;
         match (&actual, decision.want.as_str()) {
             (Ok(member), "allow") => {
                 assert_eq!(member.claim.issuer.as_str(), corpus.issuer);
-                assert_eq!(
-                    member.valid_until(),
-                    corpus.now_ms + corpus.status_validity_ms
-                );
+                assert_eq!(member.valid_until(), deadline, "{}", decision.name);
                 let mut scopes: Vec<_> = member
                     .effective_capabilities
                     .as_slice()
@@ -226,7 +261,12 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
                     .map(Scope::as_string)
                     .collect();
                 scopes.sort();
-                assert_eq!(scopes, corpus.granted_scopes, "{}", decision.name);
+                let expected = if decision.delta {
+                    &["mesh.peer".to_owned()][..]
+                } else {
+                    &corpus.granted_scopes
+                };
+                assert_eq!(scopes, expected, "{}", decision.name);
             }
             (Err(VerifierError::NoLiveChainPublication), "no-live-publication")
             | (Err(VerifierError::ChainPublicationMismatch { .. }), "publication-mismatch")
@@ -240,6 +280,30 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
             | (
                 Err(VerifierError::StatusBucket(StatusListBucketError::Expired { .. })),
                 "status-expired",
+            )
+            | (Err(VerifierError::Revoked { .. }), "revoked-member")
+            | (Err(VerifierError::ChainRevoked { hop: 0, .. }), "revoked-link-0")
+            | (Err(VerifierError::ChainRevoked { hop: 1, .. }), "revoked-link-1")
+            | (Err(VerifierError::ChainRevoked { hop: 2, .. }), "revoked-link-2")
+            | (Err(VerifierError::FederationGroupRevoked { .. }), "revoked-group")
+            | (Err(VerifierError::DeltaRevoked { .. }), "revoked-delta")
+            | (
+                Err(
+                    VerifierError::StatusFetch(StatusError::Rollback(_))
+                    | VerifierError::ChainStatusFetch {
+                        source: StatusError::Rollback(_),
+                        ..
+                    }
+                    | VerifierError::FederationGroupStatusFetch {
+                        source: StatusError::Rollback(_),
+                        ..
+                    }
+                    | VerifierError::DeltaStatusFetch {
+                        source: StatusError::Rollback(_),
+                        ..
+                    },
+                ),
+                "status-rollback",
             ) => {}
             _ => panic!("{} expected {}: {actual:?}", decision.name, decision.want),
         }
