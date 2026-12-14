@@ -899,6 +899,8 @@ device enrollment and the mobile app workflow.
 ```sh
 /path/to/simplex-pilot-venv/bin/pip install 'PyYAML==6.0.3'
 cargo build -p prudent-admission --features agent-nebula --example prudent-nebula-lab-authority
+go -C crates/reference-impl-go test -mod=readonly -c -o "$PWD/target/prudent-nebula-go-witness" ./credentials
+PRUDENT_NEBULA_GO_WITNESS="$PWD/target/prudent-nebula-go-witness" \
 PRUDENT_NEBULA_LAB_BIN_DIR=/path/to/nebula-v1.12.0 \
 PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/debug/examples/prudent-nebula-lab-authority" \
 PRUDENT_NEBULA_LAB_PYTHON=/path/to/simplex-pilot-venv/bin/python \
@@ -914,7 +916,12 @@ certificate and reports the same device key, groups and approved address.
 The certificate expires by the manifest's signed-status deadline. The test
 records a withdrawal in the inventory, checks the actual certificate
 fingerprint in the deny list, and verifies that the signer refuses the
-same manifest while its original validity window is open.
+same manifest while its original validity window is open. The Go witness
+checks the same logged Member VC, checkpoint history, host authorizations,
+signed status and both upstream certificates. It independently signs the
+initial, rotation and withdrawal snapshots and checks exact equality with
+the Rust publisher. The production receiver then loads the Go snapshots
+and verifies traffic through both stock Nebula receivers.
 
 The signed authority fixture uses three independent synthetic Site roots.
 The two participating Sites sign reciprocal grants limited to `mesh.peer`.

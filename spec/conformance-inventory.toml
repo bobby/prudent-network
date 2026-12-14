@@ -265,14 +265,13 @@ evidence = [
   "crates/reference-impl-go/credentials/nebula_host_key_test.go",
   "crates/reference-impl-go/credentials/direct_nebula_test.go",
   "crates/reference-impl-go/credentials/nebula_reconciliation_unix.go",
+  "crates/reference-impl-go/credentials/nebula_live_fixture_unix_test.go",
   "crates/reference-impl-go/credentials/status_https_vectors_unix_test.go",
   "crates/reference-impl-go/credentials/nebula_receiver_test.go",
   "crates/reference-impl-go/cose/nebula_withdrawals_test.go",
   ".github/workflows/consumer-evidence.yml",
 ]
-open = [
-  "Compare the complete issuance and withdrawal inputs and outcomes across Rust and Go through the pinned upstream receiver.",
-]
+open = []
 
 [[contract]]
 name = "Native Mesh addressing, bootstrap and routing"
