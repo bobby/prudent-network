@@ -204,6 +204,51 @@ log_verifier_key = "{verifier_key}"
     };
     let config = root.join("site.toml");
     fs::write(&config, configuration(&hex::encode(audience.as_bytes()))).unwrap();
+    // The Site stages the exact document companion without consulting the log.
+    let document = root.join("did.json");
+    let companion = root.join("did.json.sig");
+    let sign_document = || {
+        Command::new(BIN)
+            .args(["sign-did-document", "--config"])
+            .arg(&config)
+            .arg("--document")
+            .arg(&document)
+            .arg("--out")
+            .arg(&companion)
+            .output()
+            .unwrap()
+    };
+    fs::write(&document, br#"{"id":"did:web:other.example"}"#).unwrap();
+    let rejected = sign_document();
+    assert!(!rejected.status.success() && !companion.exists());
+    let body = br#"{"id":"did:web:site.example"}"#;
+    fs::write(&document, body).unwrap();
+    let signed = sign_document();
+    assert!(
+        signed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&signed.stderr)
+    );
+    let revision: [u8; 32] = Sha256::digest(body).into();
+    assert_eq!(
+        String::from_utf8(signed.stdout).unwrap().trim(),
+        hex::encode(revision)
+    );
+    let signed_bytes = fs::read(&companion).unwrap();
+    let pinned = prudent_admission::verifier::TrustedRoot {
+        site: did.clone(),
+        root_pubkeys: KeySetBytes::from(&site_keys.public_keys()),
+    };
+    assert_eq!(
+        prudent_admission::did_resolver::verify_did_sig(&signed_bytes, body, &pinned, revision)
+            .unwrap()
+            .id,
+        did.as_str()
+    );
+    assert!(!sign_document().status.success());
+    assert_eq!(fs::read(&companion).unwrap(), signed_bytes);
+    assert!(requests.lock().unwrap().is_empty());
+
     let group = FederationGroup {
         group_id: [0x79; 16],
         member_sites: vec![did.clone(), unsigned.subject.clone()],

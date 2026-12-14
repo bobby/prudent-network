@@ -100,9 +100,9 @@ both list signatures, the expected network and the signed freshness window.
 Go reproduces the locked Rust bootstrap envelope byte for byte.
 [Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
-Rust and Go verify the signed DID document companion against exact document
-bytes and an independently supplied Site pin. The shared fixtures exercise
-the discovery service entry, malformed framing and changed signature context.
+Rust and Go verify the signed DID document companion against the current
+full Site root, Site identifier and independently approved document revision.
+The shared fixtures cover malformed framing and substituted contexts.
 [DID signature fixtures](../../spec/vectors/did-document-signature/README.md)
 
 The X-Site trust discovery bundle has a closed, bounded container decoder.

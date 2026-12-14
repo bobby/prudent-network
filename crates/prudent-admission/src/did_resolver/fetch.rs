@@ -71,8 +71,8 @@ struct CachedDocument {
 pub struct ResolvedDocument {
     /// Parsed DID Document.
     pub document: DidDocument,
-    /// Raw bytes the document parsed from (canonical JSON). Pass to
-    /// `verify_did_sig` alongside a matching `did.json.sig`.
+    /// Exact JSON bytes. Offline verification also requires the provisioned
+    /// revision digest and a companion signed by the current Site root.
     pub body: Vec<u8>,
 }
 

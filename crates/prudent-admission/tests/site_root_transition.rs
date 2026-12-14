@@ -696,6 +696,24 @@ mod admission_cutover {
         let (device, device_secret) = derive_keyset_from_seed([12; 32]);
         let partner_did = DidUri::new("did:web:partner.example").unwrap();
         let issuer = &fixture.state.issuer;
+        let document = format!(r#"{{"id":"{issuer}"}}"#);
+        let document = document.as_bytes();
+        let revision = <sha2::Sha256 as sha2::Digest>::digest(document).into();
+        let old_companion =
+            prudent_admission::did_resolver::sign_did_document(document, issuer, &old_secret)
+                .unwrap();
+        let new_companion =
+            prudent_admission::did_resolver::sign_did_document(document, issuer, &new_secret)
+                .unwrap();
+        let discovery = |verifier: &Verifier, wire: &[u8]| {
+            verifier.verify_cached_did_document(
+                issuer,
+                revision,
+                document,
+                wire,
+                fixture.clock.decision(),
+            )
+        };
         let issue_member = |id, did: &DidUri, url: &str, keys, secret| {
             logged_claim(
                 MemberVC {
@@ -810,6 +828,8 @@ mod admission_cutover {
             input.evidence.chain.push(ChainLink::new(link));
             input
         };
+        assert!(discovery(&verifier, &old_companion).is_ok());
+        assert!(discovery(&verifier, &new_companion).is_err());
         let earlier = verifier
             .verify(direct(old_member.clone()))
             .unwrap()
@@ -881,6 +901,10 @@ mod admission_cutover {
         let after = store.floor().unwrap();
         drop(store);
         assert!(matches!(
+            discovery(&verifier, &old_companion),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
             verifier.verify(direct(old_member.clone())),
             Err(VerifierError::RootLineage(_))
         ));
@@ -946,6 +970,8 @@ mod admission_cutover {
         assert!(replacement.verify(direct(old_member)).is_err());
         assert!(replacement.verify(delegated(old_link)).is_err());
 
+        assert!(discovery(&replacement, &new_companion).is_ok());
+        assert!(discovery(&replacement, &old_companion).is_err());
         let evidence = MembershipEvidence::new(new_member);
         let new_membership = replacement
             .authenticate_member(&evidence, fixture.clock.decision())

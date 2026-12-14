@@ -2,7 +2,7 @@ package credentials
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"os"
@@ -26,9 +26,14 @@ func TestDIDDocumentSignatureVectors(t *testing.T) {
 		return data
 	}
 	body := read("did.json")
-	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x57}, ed25519.SeedSize))
-	pin := [32]byte(key.Public().(ed25519.PublicKey))
-	encode := func(purpose string, binding []byte) []byte {
+	const site = "did:web:site-a.example"
+	key, _, keys := fixtureKeys(t, 0x57)
+	binding, err := didDocumentBinding(site, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := sha256.Sum256(body)
+	encode := func(body []byte, purpose string, binding []byte) []byte {
 		t.Helper()
 		env, err := cose.Sign(cose.Sign1, body, purpose, binding, key, nil)
 		if err != nil {
@@ -40,16 +45,17 @@ func TestDIDDocumentSignatureVectors(t *testing.T) {
 		}
 		return wire
 	}
-	positive := encode(didDocumentPurpose, nil)
+	positive := encode(body, didDocumentPurpose, binding[:])
 	for _, fixture := range []struct {
 		name string
 		wire []byte
 	}{
-		{"root-ed25519.bin", pin[:]},
+		{"root-ed25519.bin", keys.Ed25519[:]},
 		{"did.json.sig", positive},
-		{"negative/wrong-purpose.cbor", encode("status-bucket", nil)},
-		{"negative/bound-elsewhere.cbor", encode(didDocumentPurpose, []byte("another context"))},
+		{"negative/wrong-purpose.cbor", encode(body, "status-bucket", binding[:])},
+		{"negative/bound-elsewhere.cbor", encode(body, didDocumentPurpose, []byte("another context"))},
 		{"negative/truncated.cbor", positive[:len(positive)-1]},
+		{"negative/empty-binding.cbor", encode(body, didDocumentPurpose, nil)},
 	} {
 		if *regenerateDIDCompanion {
 			if err := os.WriteFile(filepath.Join(didCompanionVectors, fixture.name), fixture.wire, 0644); err != nil {
@@ -60,32 +66,45 @@ func TestDIDDocumentSignatureVectors(t *testing.T) {
 			t.Fatalf("%s differs from the independent Go producer", fixture.name)
 		}
 	}
-	document, err := VerifyDIDDiscovery(read("did.json.sig"), body, "did:web:site-a.example", pin)
+	document, err := VerifyDIDDiscovery(read("did.json.sig"), body, site, keys, revision)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if endpoint, ok := document.ServiceEndpoint("XSiteTrustBundle"); !ok || endpoint != "https://site-a.example/trust.cbor" {
 		t.Fatalf("X-Site discovery endpoint = %q, %v", endpoint, ok)
 	}
-	if _, err := VerifyDIDDiscovery(positive, body, "did:web:site-b.example", pin); !errors.Is(err, ErrIssuer) {
+	if _, err := VerifyDIDDiscovery(positive, body, "did:web:site-b.example", keys, revision); err == nil {
 		t.Fatalf("signed document for another Site: %v", err)
 	}
-	for _, bad := range []string{"wrong-purpose", "bound-elsewhere", "truncated"} {
+	for _, bad := range []string{"wrong-purpose", "bound-elsewhere", "truncated", "empty-binding"} {
 		t.Run(bad, func(t *testing.T) {
-			if err := VerifyDIDDocumentSignature(read("negative/"+bad+".cbor"), body, pin); err == nil {
+			if _, err := VerifyDIDDiscovery(read("negative/"+bad+".cbor"), body, site, keys, revision); err == nil {
 				t.Fatal("verified a malformed or context-mismatched companion")
 			}
 		})
 	}
-	if err := VerifyDIDDocumentSignature(positive, append(bytes.Clone(body), ' '), pin); !errors.Is(err, ErrDIDBodyMismatch) {
+	alternate := append(bytes.Clone(body), ' ')
+	if _, err := VerifyDIDDiscovery(positive, alternate, site, keys, revision); !errors.Is(err, ErrDIDBodyMismatch) {
 		t.Fatalf("changed body: %v", err)
 	}
-	otherKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x58}, ed25519.SeedSize))
-	otherPin := [32]byte(otherKey.Public().(ed25519.PublicKey))
-	if err := VerifyDIDDocumentSignature(positive, body, otherPin); err == nil {
-		t.Fatal("verified with a different Site pin")
+	signedAlternate := encode(alternate, didDocumentPurpose, binding[:])
+	if _, err := VerifyDIDDiscovery(signedAlternate, alternate, site, keys, revision); !errors.Is(err, ErrDIDRevision) {
+		t.Fatalf("unapproved signed revision: %v", err)
 	}
-	if err := VerifyDIDDocumentSignature(make([]byte, maxDIDCompanionBytes+1), body, pin); !errors.Is(err, ErrDIDCompanionSize) {
+	successor := keys
+	successor.X25519[31] ^= 1
+	if _, err := VerifyDIDDiscovery(positive, body, site, successor, revision); err == nil {
+		t.Fatal("verified a previous root's companion with a reused Ed25519 key")
+	}
+	if _, err := VerifyDIDDiscovery(make([]byte, maxDIDCompanionBytes+1), body, site, keys, revision); !errors.Is(err, ErrDIDCompanionSize) {
 		t.Fatalf("over-cap companion: %v", err)
+	}
+	if _, err := VerifyDIDDiscovery(positive, make([]byte, maxDIDDocumentBytes+1), site, keys, revision); !errors.Is(err, ErrDIDDocument) {
+		t.Fatalf("over-cap document: %v", err)
+	}
+	wrong := []byte(`{"id":"did:web:site-b.example"}`)
+	signedWrong := encode(wrong, didDocumentPurpose, binding[:])
+	if _, err := VerifyDIDDiscovery(signedWrong, wrong, site, keys, sha256.Sum256(wrong)); !errors.Is(err, ErrIssuer) {
+		t.Fatalf("valid signature over a document naming another Site: %v", err)
 	}
 }

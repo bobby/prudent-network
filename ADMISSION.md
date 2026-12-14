@@ -1038,7 +1038,21 @@ may be nested, counting the document itself. The first service entry of a
 requested type supplies the endpoint. The caller establishes authority for
 keys and endpoints separately.
 
-**Document signing.** For host-only `did:web` identifiers, Prudent fetches the document directly from the requested host over HTTPS and rejects redirects. The resolver enforces a 64 KiB body limit while receiving the response and checks the document's `id` before caching. Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification. The companion uses the strict COSE profile with purpose `did-document` and empty external binding. Its embedded payload must exactly equal the provisioned or fetched body bytes. The signature verifier limits the companion to 96 KiB. The offline verifier supplies the independently trusted Ed25519 Site root and selects the intended Site and an acceptable document revision.
+**Document signing.** For host-only `did:web` identifiers, Prudent fetches the
+document directly from the requested host over HTTPS and rejects redirects.
+The resolver enforces a 64 KiB body limit while receiving the response and
+checks the document's `id` before caching. Sites may publish a `did.json.sig`
+companion to authenticate a provisioned revision during offline verification.
+The companion uses COSE_Sign1 with purpose `did-document`. Its 64-byte
+external binding is SHA-256 of the configured `did:web` identifier's UTF-8
+bytes followed by the current Site root's full four-key thumbprint. Prudent
+derives the canonical HTTPS origin from that Site identifier. The current
+Site root signs the exact JSON bytes using its Ed25519 key. The offline
+verifier enforces the 64 KiB body and 96 KiB companion limits, verifies the
+signature and document ID against its independently pinned Site and root, and
+requires SHA-256 of the exact body to match the revision provisioned through
+trusted local state. A valid document can supply discovery metadata. Admission
+and Site authority changes still require their respective verification.
 
 **DisasterOfficerSet wire format:**
 

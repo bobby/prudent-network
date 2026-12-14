@@ -22,6 +22,7 @@ use axum::{
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
 use prudent_admission::{
+    did_resolver::{document::MAX_DID_DOCUMENT_BYTES, sign_did_document},
     issuer::oid4vci::{
         http::{wallet_routes_with_time, CredentialMaterial, RequestMaterial, TokenMaterial},
         CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
@@ -99,6 +100,15 @@ enum Command {
     StatusHistoryInspect {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Stage a signed companion for the Site's exact DID document.
+    SignDidDocument {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        document: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Stage a verified X-Site Trust Bundle for the Site's HTTPS publisher.
     FederationBundle {
@@ -803,10 +813,6 @@ async fn stage_federation_bundle(
     if carrier_paths.len() > MAX_TCS_PER_BUNDLE {
         return Err("too many X-Site Trust Bundle carriers".into());
     }
-    let directory = out
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
     if out.exists() {
         return Err("federation bundle output already exists".into());
     }
@@ -843,8 +849,16 @@ async fn stage_federation_bundle(
         published_at,
         &carriers,
     )?;
+    stage_publication(out, &bundle)
+}
+
+fn stage_publication(out: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let directory = out
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut output = tempfile::NamedTempFile::new_in(directory)?;
-    output.write_all(&bundle)?;
+    output.write_all(bytes)?;
     output.as_file().sync_all()?;
     output.persist_noclobber(out)?;
     File::open(directory)?.sync_all()?;
@@ -901,6 +915,20 @@ pub async fn run() -> Result<(), Failure> {
                 "{}",
                 serde_json::to_string(&history.retained_summary(&issuer, &reference)?)?
             );
+            Ok(())
+        }
+        Command::SignDidDocument {
+            config,
+            document,
+            out,
+        } => {
+            let config: Config = read_config(&config)?;
+            let issuer = DidUri::new(&config.issuer_did)?;
+            require_directory(&config.site_keys, 0o077)?;
+            let keys = load_keyset(&config.site_keys)?;
+            let body = read_bounded(&document, MAX_DID_DOCUMENT_BYTES)?;
+            stage_publication(&out, &sign_did_document(&body, &issuer, &keys)?)?;
+            println!("{}", hex::encode(Sha256::digest(&body)));
             Ok(())
         }
         Command::FederationBundle {

@@ -329,7 +329,7 @@ isolation.
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
 | `status-snapshot` | Bind the pinned publisher and independently provisioned status catalogue. A catalogue can supply status across authorized deployments that share the same bucket namespace. |
 | `status-mutation` | Bind the pinned publisher and status catalogue in both the signature and the log commitment. Apply revocation only to an authorized reference in that catalogue, with per-catalogue sequencing. |
-| `did-document` | Bind the configured Site DID/origin and applicable authority epoch. A document establishes issuer keys. Audience-specific admission remains a separate verifier decision. |
+| `did-document` | Bind the configured Site DID and current full root thumbprint. Offline verification requires the independently approved body revision. A verified document supplies discovery metadata under the pinned authority. |
 | `site-root-successor` | Bind the relying Site scope and sign the full canonical transition claim with the replacement keys. |
 | `site-root-predecessor` | Bind the relying Site scope and exact transition event under the still-pinned predecessor keys. |
 | `site-root-recovery` | Bind the relying Site scope and exact transition event under the independently pinned recovery quorum. |

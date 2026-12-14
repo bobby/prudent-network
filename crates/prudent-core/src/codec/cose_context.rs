@@ -143,6 +143,14 @@ impl<'a> CoseContext<'a> {
         Self { purpose, binding }
     }
 
+    /// Create the context for a fixed-width Site and root bound DID companion.
+    pub const fn for_did_document(binding: &'a [u8; 64]) -> Self {
+        Self {
+            purpose: CosePurpose::DidDocument,
+            binding,
+        }
+    }
+
     pub fn with_binding(purpose: CosePurpose, binding: &'a [u8]) -> Result<Self, CoseContextError> {
         if binding.len() > MAX_COSE_BINDING_BYTES {
             return Err(CoseContextError {

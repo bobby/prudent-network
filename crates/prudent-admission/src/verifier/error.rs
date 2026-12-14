@@ -118,10 +118,7 @@ pub enum VerifierError {
     #[error("issuer DID document missing service entry: {0}")]
     MissingServiceEntry(&'static str),
 
-    /// The optional `did.json.sig` validation rejected the bytes.
-    /// Only fires when the verifier was constructed with a pinned
-    /// Site root key; without a pinned root, TLS authenticity is the
-    /// sole authentication mechanism per ADMISSION.md §9.
+    /// Offline DID companion or pinned revision validation failed.
     #[error("did.json.sig rejected: {0}")]
     DidSigInvalid(#[from] DidSigError),
 

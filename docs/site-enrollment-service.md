@@ -312,3 +312,12 @@ identifier. Direct enrollment needs no publication flags.
 
 Record device replacement and actual network acceptance using the
 [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
+
+### Stage a DID document companion
+
+Run `prudent-enrollmentd sign-did-document --config site.toml --document did.json --out did.json.sig`
+with the configured Site root keys. The command prints the SHA-256 of the
+exact signed JSON and refuses to overwrite an existing output. Publish the
+companion beside the unchanged body. Provision the approved revision digest
+and current Site pin through the relying verifier's trusted configuration
+before using the offline discovery API.
