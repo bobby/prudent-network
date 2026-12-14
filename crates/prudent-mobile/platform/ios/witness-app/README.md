@@ -30,11 +30,15 @@ exact bundle identifier that includes the test device. Provision physical
 devices and signing material through the Site's authorized Apple account.
 [Apple device provisioning](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
 
-Use the simulator's tools or Xcode's Devices and Simulators window to install
-the corresponding `PrudentEnrollment.app`. The signed app has one approved
-Site and deployment. Compare its displayed deployment ID with the operator
-record before the enrollment rehearsal. Installation and field evidence on a
-physical phone remain separate from the simulator build check.
+Install `PrudentEnrollment.app` through the simulator tools or install the
+provisioned build on an iPhone through Xcode's Devices and Simulators window.
+Compare the app's displayed deployment ID with the operator record before
+enrollment.
+
+The hosted iOS workflow links a synthetic arm64 build against the iPhoneOS
+SDK and checks its Mach-O platform. To reproduce that check on macOS with a
+disposable profile, select `device` and append `--build-only`. Use the
+provisioned build for installation.
 
 ## Witness and enroll the phone
 
@@ -45,9 +49,12 @@ physical phone remain separate from the simulator build check.
    compares and records the full device thumbprint.
 3. Save the witnessed offer JSON in a private local location. Choose **Redeem
    witnessed offer**, select it, and enter the PIN if supplied. Choose **Verify
-   credential**. An unavailable authority source can be retried while the
-   pending credential remains in the app. If the process exits at this stage,
-   ask the witness for a fresh offer.
+   credential**. If authority is unavailable or the app restarts, open the
+   same identity and retry verification. The app protects one pending response
+   with iOS Complete Protection and excludes it from backups. It restores the
+   response into the current wallet and checks its device, Site and log binding
+   before refreshing authority. A verified save
+   clears the pending copy. Discard it explicitly to request a new offer.
 4. Save the verified member credential. Then choose **Authorize Mobile Nebula
    public key** and select the exact public PEM from the original setup. Send
    the two exports to the operator through the approved private channel.
@@ -56,7 +63,11 @@ physical phone remain separate from the simulator build check.
    original Mobile Nebula setup and complete the
    [physical acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
 
-A restart preserves the identity, histories, and verified credential. Missing
-or damaged state requires the Site's witnessed recovery workflow. The initial
+A restart preserves the identity, histories, and verified credential. Before
+export or Mobile Nebula authorization, the wallet checks the saved credential
+against the same device keys, Site signature and log without contacting the
+Site. If only the saved credential is damaged or mismatched, ask the witness
+for a fresh offer. Missing or damaged identity or history state requires the
+Site's witnessed recovery workflow. The initial
 bundled histories are installed only before the first creation of the device
 identity.

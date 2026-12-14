@@ -48,7 +48,7 @@ private struct EnrollmentView: View {
                 }
                 Section("Mobile Nebula") {
                     Button("Authorize Mobile Nebula public key") { model.select(.nebula) }
-                        .disabled(!model.ready)
+                        .disabled(!model.ready || !model.hasCredential)
                 }
                 Section {
                     if model.busy { ProgressView() }
@@ -92,7 +92,7 @@ private final class EnrollmentModel: ObservableObject {
     @Published private(set) var status = "Open your existing identity or create one with your witness present."
     @Published private(set) var busy = false
     @Published private(set) var hasCredential = false
-    @Published private var pending: PendingMobileEnrollment?
+    @Published private(set) var hasPending = false
     @Published var importing = false
     @Published var enteringPin = false
     @Published var pin = ""
@@ -103,9 +103,8 @@ private final class EnrollmentModel: ObservableObject {
     private let profile: WalletProfile?
     private var selected: Input?
     private var offerURL: URL?
-    var hasPending: Bool { pending != nil }
     var ready: Bool { !busy && identity != nil }
-    var canOpen: Bool { !busy && !hasPending && profile != nil }
+    var canOpen: Bool { !busy && profile != nil }
     var canRedeem: Bool { ready && !hasPending }
 
     init() {
@@ -127,12 +126,20 @@ private final class EnrollmentModel: ObservableObject {
         run(failure: "The identity or its history could not be opened. Ask your Site operator about recovery.", work: {
             let store = EnrollmentIdentityStore()
             let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
-            _ = try profile.open()
-            return (signer.thumbprint().hexString, profile.hasCredential)
+            let wallet = try profile.open()
+            let savedCredentialMatches = profile.credentialMatches(wallet: wallet, signer: signer)
+            return (signer.thumbprint().hexString, savedCredentialMatches, profile.hasPending)
         }) { value in
             self.identity = value.0
-            self.hasCredential = value.1
-            self.status = "Compare the full identity with your witness before redeeming an offer."
+            self.hasCredential = value.1 == true
+            self.hasPending = value.2
+            if self.hasPending {
+                self.status = "A credential is ready for verification against the current Site status and log."
+            } else if value.1 == false {
+                self.status = "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
+            } else {
+                self.status = "Compare the full identity with your witness before redeeming an offer."
+            }
         }
     }
 
@@ -172,44 +179,54 @@ private final class EnrollmentModel: ObservableObject {
             defer { offer.resetBytes(in: offer.startIndex..<offer.endIndex) }
             let signer = try EnrollmentIdentityStore().open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
-            return try profile.open().redeemOffer(signer: signer, offerJson: offer, pin: suppliedPin)
-        }) { issued in
-            self.pending = issued
+            try profile.redeem(signer: signer, offer: offer, pin: suppliedPin)
+        }) { _ in
+            self.hasPending = true
             self.status = "The offer was redeemed. Verify the credential against current Site status and log."
         }
     }
 
     func verify() {
-        guard let profile, let pending, ready else { return }
+        guard let profile, let identity, ready, hasPending else { return }
         run(failure: "Verification did not finish. Check your Site connection and retry or ask your witness for help.", work: {
-            let verified = try profile.open().verifyPending(pending: pending)
-            try profile.saveVerified(verified)
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            try profile.verifyPending(signer: signer)
         }) { _ in
-            self.pending = nil
+            self.hasPending = false
             self.hasCredential = true
             self.status = "Credential verified. Save it and authorize the original Mobile Nebula public key."
         }
     }
 
     func discard() {
-        guard ready else { return }
-        pending = nil
-        status = "Pending credential discarded."
+        guard let profile, ready else { return }
+        run(failure: "The pending credential could not be discarded.", work: {
+            try profile.discardPending()
+        }) { _ in
+            self.hasPending = false
+            self.status = "Pending credential discarded."
+        }
     }
 
     func exportCredential() {
-        guard let profile, ready else { return }
-        run(failure: "The saved credential could not be opened.", work: profile.readVerified) { data in
+        guard let profile, let identity, ready, hasCredential else { return }
+        run(failure: "The saved credential could not be verified or exported. Ask your witness for help.", work: {
+            let signer = try EnrollmentIdentityStore().open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            return try profile.readVerified(signer: signer)
+        }) { data in
             self.export(data, name: "member-credential.cbor")
         }
     }
 
     private func authorizeNebula(_ url: URL) {
-        guard let identity, ready else { return }
+        guard let profile, let identity, ready, hasCredential else { return }
         let deployment = self.deployment
         run(failure: "Could not authorize the selected file. Export the original Mobile Nebula public key.", work: {
             let signer = try EnrollmentIdentityStore().open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            _ = try profile.readVerified(signer: signer)
             return try signer.authorizeNebulaHost(deployment: deployment, publicPem: Self.readSelected(url, limit: 512))
         }) { data in
             self.export(data, name: "nebula-host-authorization.cbor")
@@ -252,7 +269,7 @@ private final class EnrollmentModel: ObservableObject {
     nonisolated private static func readSelected(_ url: URL, limit: Int) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        return try WalletProfile.read(url, limit: limit)
+        return try WalletCredentialFiles.read(url, limit: limit)
     }
 
 

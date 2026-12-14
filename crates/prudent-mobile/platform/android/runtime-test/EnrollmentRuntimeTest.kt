@@ -5,7 +5,10 @@ import android.app.Instrumentation
 import android.os.Bundle
 import java.io.File
 import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
 import org.prudent.mobile.EnrollmentIdentityStore
+import org.prudent.mobile.witness.WalletCredentialFiles
 import uniffi.prudent_mobile.EnrollmentSigner
 
 /** Local synthetic checks in a dedicated app package with no network permission. */
@@ -21,6 +24,10 @@ class EnrollmentRuntimeTest : Instrumentation() {
         val report = Bundle()
         try {
             val store = EnrollmentIdentityStore(targetContext)
+            val walletDirectory = File(targetContext.noBackupFilesDir, "synthetic-wallet").toPath()
+            val credentials = WalletCredentialFiles(walletDirectory)
+            val pending = byteArrayOf(0x21, 0x31)
+            val verified = byteArrayOf(0x41, 0x51)
             when (arguments.getString("phase")) {
                 "create" -> {
                     expectFailure<IOException> { store.open().close() }
@@ -29,6 +36,10 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(store.open().use(::exerciseSigner) == identifier) {
                         "Duplicate creation changed the device identity"
                     }
+                    Files.createDirectory(walletDirectory)
+                    credentials.savePending(pending)
+                    expectFailure<IllegalStateException> { credentials.savePending(verified) }
+                    check(!credentials.hasVerified())
                     report.putString("thumbprint", identifier)
                 }
                 "reopen" -> {
@@ -37,8 +48,19 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(store.open().use(::exerciseSigner) == expected) {
                         "Restart changed the device identity"
                     }
+                    check(credentials.readPending().contentEquals(pending))
+                    check(Files.getPosixFilePermissions(walletDirectory.resolve("pending-enrollment.cbor")) ==
+                        PosixFilePermissions.fromString("rw-------"))
+                    expectFailure<IllegalArgumentException> { credentials.publishVerified(ByteArray(16 * 1024 + 1)) }
+                    check(credentials.readPending().contentEquals(pending) && !credentials.hasVerified())
+                    credentials.publishVerified(verified)
+                    check(!credentials.hasPending())
                 }
                 "corrupt" -> {
+                    check(credentials.readVerified().contentEquals(verified) && !credentials.hasPending())
+                    credentials.savePending(pending)
+                    credentials.discardPending()
+                    check(!credentials.hasPending() && credentials.readVerified().contentEquals(verified))
                     store.open().close()
                     val state = File(targetContext.noBackupFilesDir, "prudent-member-v1")
                     state.appendBytes(byteArrayOf(0))

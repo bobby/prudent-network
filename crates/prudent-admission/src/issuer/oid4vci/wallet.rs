@@ -56,12 +56,27 @@ pub enum EnrollmentCheckpointError {
 
 /// A response bound to the selected issuer and device that still needs the
 /// full admission decision. Keep it while refreshing the wallet's sources.
-/// This value exposes credential bytes only after successful verification.
+/// The pending encoding is intended for private retry storage.
 pub struct PendingEnrollment {
     credential: LoggedEnvelope44,
 }
 
 impl PendingEnrollment {
+    /// Encode the original response for device-private retry storage.
+    pub fn retry_bytes(&self) -> Result<Vec<u8>, BundleError> {
+        self.credential.encode()
+    }
+
+    /// Bind the stored response to the configured Site and log without network I/O.
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    pub fn check_retry_binding(
+        &self,
+        issuer: &TrustedRoot,
+        log: LogId,
+    ) -> Result<(), EnrollmentCheckpointError> {
+        direct_member_receipt_binding(&self.credential, issuer, log)
+    }
+
     /// Refresh the independently selected log and authenticate the receipt's
     /// checkpoint, even if the log advanced before the wallet observed it.
     /// Check the issuer signature and the receipt's local binding before any
@@ -104,6 +119,18 @@ pub(crate) async fn refresh_direct_member_receipt(
     log: LogId,
     time: DecisionTime,
 ) -> Result<std::sync::Arc<dyn STHCache>, EnrollmentCheckpointError> {
+    direct_member_receipt_binding(credential, issuer, log)?;
+    Ok(source
+        .refresh_for_receipt(log, &credential.receipt.inclusion.checkpoint, time)
+        .await?)
+}
+
+#[cfg(all(feature = "durable-status", not(madsim)))]
+fn direct_member_receipt_binding(
+    credential: &LoggedEnvelope44,
+    issuer: &TrustedRoot,
+    log: LogId,
+) -> Result<(), EnrollmentCheckpointError> {
     use prudent_core::codec::CosePurpose;
 
     let member = MemberVC::decode_from_envelope(&credential.envelope)
@@ -123,10 +150,7 @@ pub(crate) async fn refresh_direct_member_receipt(
     let leaf = credential
         .expected_leaf(CosePurpose::MemberVc, &issuer.root_pubkeys, &log.0)
         .map_err(|_| EnrollmentCheckpointError::Binding)?;
-    verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)?;
-    Ok(source
-        .refresh_for_receipt(log, &inclusion.checkpoint, time)
-        .await?)
+    verify_content_math(&leaf, inclusion).map_err(|_| EnrollmentCheckpointError::Binding)
 }
 
 /// Client-side binding for an enrollment. The caller keeps the member keys on
@@ -189,8 +213,17 @@ impl<'a> DeviceEnrollment<'a> {
         let bytes = URL_SAFE_NO_PAD
             .decode(&response.credential)
             .map_err(|_| EnrollmentResponseError::Encoding)?;
+        self.restore_pending(&bytes)
+    }
+
+    /// Restore the original response from the device's private retry storage.
+    /// The pending value still needs the configured admission verification.
+    pub fn restore_pending(
+        &self,
+        bytes: &[u8],
+    ) -> Result<PendingEnrollment, EnrollmentResponseError> {
         let credential =
-            LoggedEnvelope44::decode_with_limit(&bytes, MAX_OID4VCI_ENVELOPE_STRING_BYTES * 3 / 4)?;
+            LoggedEnvelope44::decode_with_limit(bytes, MAX_OID4VCI_ENVELOPE_STRING_BYTES * 3 / 4)?;
         // Reject a response for a different enrollment before looking up
         // status or other authority state. A matching claim still needs the
         // complete verifier; its decoded fields alone establish no authority.
