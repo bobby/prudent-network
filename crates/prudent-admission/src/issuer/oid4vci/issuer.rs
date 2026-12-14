@@ -1,7 +1,10 @@
 //! `OID4VCIIssuer` — sync state machine driving the three-step
 //! Pre-Authorized Code Flow.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    num::NonZeroU64,
+    sync::{Arc, Mutex},
+};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
@@ -66,6 +69,7 @@ pub struct OID4VCIIssuerBuilder {
     access_token_store: Arc<dyn AccessTokenStore>,
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
+    status_max_age_ms: u64,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -94,6 +98,7 @@ impl OID4VCIIssuerBuilder {
             access_token_store,
             rekor_submitter,
             status_provider: None,
+            status_max_age_ms: u64::MAX,
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
@@ -109,6 +114,13 @@ impl OID4VCIIssuerBuilder {
     /// Require an authenticated current status observation for each issuance decision.
     pub fn status_provider(mut self, provider: Arc<dyn StatusBucketProvider>) -> Self {
         self.status_provider = Some(provider);
+        self
+    }
+
+    /// Require authenticated status and tighten its deadline using the
+    /// bucket's signed issue time.
+    pub fn status_max_age(mut self, age_ms: NonZeroU64) -> Self {
+        self.status_max_age_ms = self.status_max_age_ms.min(age_ms.get());
         self
     }
 
@@ -134,6 +146,7 @@ impl OID4VCIIssuerBuilder {
             access_token_store: self.access_token_store,
             rekor_submitter: self.rekor_submitter,
             status_provider: self.status_provider,
+            status_max_age_ms: self.status_max_age_ms,
             pre_auth_code_ttl_ms: self.pre_auth_code_ttl_ms,
             access_token_ttl_ms: self.access_token_ttl_ms,
             token_exchange: Arc::new(Mutex::new(())),
@@ -164,6 +177,7 @@ pub struct OID4VCIIssuer {
     access_token_store: Arc<dyn AccessTokenStore>,
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
+    status_max_age_ms: u64,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
     token_exchange: Arc<Mutex<()>>,
@@ -175,6 +189,7 @@ fn check_enrollment_status(
     reference: &StatusListRef,
     time: &DecisionTime,
     allocating: bool,
+    max_age_ms: u64,
 ) -> Result<u64, OID4VCIError> {
     let read_time = time.interval()?;
     let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(
@@ -186,7 +201,10 @@ fn check_enrollment_status(
     if allocating && bucket.frozen {
         return Err(OID4VCIError::StatusBucketFrozen);
     }
-    let deadline = bucket.valid_until;
+    let deadline = bucket.deadline_with_max_age(max_age_ms);
+    if deadline < bucket.valid_until && time.interval()?.latest_ms() >= deadline {
+        return Err(OID4VCIError::StatusUnavailable);
+    }
     if bucket
         .into_withdrawals()
         .has_revocation(reference.bucket_index)
@@ -221,7 +239,9 @@ impl OID4VCIIssuer {
                 reference,
                 time,
                 allocating,
+                self.status_max_age_ms,
             ),
+            None if self.status_max_age_ms < u64::MAX => Err(OID4VCIError::StatusUnavailable),
             None => Ok(u64::MAX),
         }
     }
@@ -238,12 +258,20 @@ impl OID4VCIIssuer {
         #[cfg(not(madsim))]
         {
             let Some(provider) = self.status_provider.clone() else {
-                return Ok(u64::MAX);
+                return self.status_deadline(reference, time, false);
             };
             let (issuer, reference, time) =
                 (self.issuer_did.clone(), reference.clone(), time.clone());
+            let max_age_ms = self.status_max_age_ms;
             tokio::task::spawn_blocking(move || {
-                check_enrollment_status(provider.as_ref(), &issuer, &reference, &time, false)
+                check_enrollment_status(
+                    provider.as_ref(),
+                    &issuer,
+                    &reference,
+                    &time,
+                    false,
+                    max_age_ms,
+                )
             })
             .await
             .map_err(|_| OID4VCIError::StatusUnavailable)?

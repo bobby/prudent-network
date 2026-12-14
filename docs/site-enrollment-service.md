@@ -60,6 +60,15 @@ for retry within its existing deadlines. Preserve the slot directory and
 status history in the Site's protected backups. A reserved slot remains
 reserved after a failed offer or service restart.
 
+Set `status_max_age_ms` to the approved signed-status age for issuance.
+The service requires the full current-time interval to precede both the
+bucket's signed expiry and its signed issue time plus this limit. It uses
+that ceiling at slot allocation, token exchange and credential release.
+Re-fetching unchanged status, including after restart, leaves its age
+unchanged. A fresh publication can support a later retry while the original
+offer or token remains valid. With this setting omitted, the signed bucket
+expiry remains in force.
+
 The status history and private slot directory form one issuer recovery set.
 Capture their [enrollment state fingerprint](status-history.md#check-status-history-during-supervised-recovery)
 with the service stopped and keep it outside the backup. During supervised
@@ -79,10 +88,11 @@ bucket URL. Offers, token exchange, and credential issuance read the
 protected local history. The service authenticates each publication with the
 Site's pinned signing key and checks the configured bucket identity before
 updating history. During an outage, existing signed observations are usable
-through their original expiry. A cold start with no current retained
-observation can serve the sockets, but issuance waits for an authenticated
-publication. Configure one status source. Logs report transitions in source
-availability without including the publication URL, slot, or device.
+until the earlier of their signed expiry and the configured age limit. A cold
+start with no current retained observation can serve the sockets, but issuance
+waits for an authenticated publication. Configure one status source. Logs report
+transitions in source availability without including the publication URL, slot,
+or device.
 
 Set `max_clock_deviation_ms` to the positive allowance approved for the
 Site host to check clock continuity. The service compares each wall-clock

@@ -265,6 +265,11 @@ impl CheckedStatusBucket {
         })
     }
 
+    pub(crate) fn deadline_with_max_age(&self, max_age_ms: u64) -> u64 {
+        self.valid_until
+            .min(self.issued_at.saturating_add(max_age_ms))
+    }
+
     pub(crate) fn into_withdrawals(self) -> WithdrawalEvidence {
         WithdrawalEvidence(self.bits)
     }
@@ -343,8 +348,7 @@ impl<'a> StatusChecks<'a> {
                     CheckedStatusBucket::fetch(self.provider, issuer, reference, &self.time, now)?;
                 self.valid_until = self
                     .valid_until
-                    .min(bucket.valid_until)
-                    .min(bucket.issued_at.saturating_add(self.max_age_ms));
+                    .min(bucket.deadline_with_max_age(self.max_age_ms));
                 entry.insert(bucket)
             }
         };

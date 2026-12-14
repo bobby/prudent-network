@@ -1274,11 +1274,12 @@ async fn transparency_completion_requires_current_enrollment_time() {
 
     let token_deadline = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS;
     let vc_deadline = NOW_MS + 1_000;
-    for (credential_expiry, completed_at_ms, guarded) in [
-        (VC_VALID_UNTIL, token_deadline, false),
-        (vc_deadline, vc_deadline, false),
-        (VC_VALID_UNTIL, NOW_MS - 1, false),
-        (VC_VALID_UNTIL, NOW_MS + 500, true),
+    for (credential_expiry, completed_at_ms, guarded, status_age_ms) in [
+        (VC_VALID_UNTIL, token_deadline, false, None),
+        (vc_deadline, vc_deadline, false, None),
+        (VC_VALID_UNTIL, NOW_MS - 1, false, None),
+        (VC_VALID_UNTIL, NOW_MS + 500, true, None),
+        (VC_VALID_UNTIL, NOW_MS + 500, false, Some(500)),
     ] {
         let did = DidUri::new("did:web:test-issuer.example").unwrap();
         let clock = Arc::new(FixedClock::new(NOW_MS));
@@ -1307,15 +1308,18 @@ async fn transparency_completion_requires_current_enrollment_time() {
                 bitstring: gzip_bitstring(128, &[]),
             },
         );
-        let issuer = OID4VCIIssuerBuilder::new(
+        let mut builder = OID4VCIIssuerBuilder::new(
             did.clone(),
             site_keys,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
             log.clone(),
         )
-        .status_provider(status)
-        .build();
+        .status_provider(status);
+        if let Some(age) = status_age_ms {
+            builder = builder.status_max_age(std::num::NonZeroU64::new(age).unwrap());
+        }
+        let issuer = builder.build();
         let offer = issuer.generate_offer(
             [0x63; 32],
             enrollment.thumbprint().unwrap(),
