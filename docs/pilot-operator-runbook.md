@@ -287,15 +287,17 @@ and status authority changes in the field acceptance record.
 Stop the issuing workflow and publication timer while evaluating a candidate
 restore. Use independently held values captured with writers quiesced. The
 Site issuer and the Nebula projector may use different status histories.
-Retain the issuer status digest separately from the projector's matching status
-and checkpoint pair.
+Retain the issuer's combined status and reservation fingerprint separately
+from the projector's matching status and checkpoint pair. With the issuer
+stopped, capture the combined value with `prudent-enrollmentd enrollment-state-fingerprint`
+using its service configuration.
 
 Before binding the restored issuer's sockets, start it with its approved
-status fingerprint.
+enrollment state fingerprint.
 
 ```sh
 prudent-enrollmentd serve --config "$enrollment_service_config" \
-  --expected-status-fingerprint "$approved_issuer_status_fingerprint"
+  --expected-state-fingerprint "$approved_enrollment_state_fingerprint"
 ```
 
 Keep publication stopped while the second operator verifies the first

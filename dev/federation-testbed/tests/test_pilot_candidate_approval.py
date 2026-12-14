@@ -303,7 +303,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 }
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
-            self.assertEqual(set(histories), {"issuer-status", "projection-status", "projection-checkpoint"})
+            self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
             for row in histories.values():
                 self.assertTrue(all(value is None for value in row.values()))
                 row.update(
@@ -397,7 +397,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["outage"]["outage_checks_pass"])
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
-        self.assertEqual(summary["outage"]["authority_restore"]["pass"], 6)
+        self.assertEqual(summary["outage"]["authority_restore"]["pass"], 8)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
@@ -481,7 +481,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         summary = json.loads(result.stdout)
         restore = summary["outage"]["authority_restore"]
-        self.assertEqual(restore["pass"], 3)
+        self.assertEqual(restore["pass"], 5)
         self.assertEqual(restore["missing"], 1)
         self.assertEqual(restore["digest-mismatch"], 1)
         self.assertEqual(restore["unexpected-startup-result"], 1)
@@ -493,6 +493,16 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("invalid authority restore history roster", result.stderr)
         self.assertFalse(result.stdout)
+
+    def test_issuer_restore_trials_must_use_the_same_approved_state(self):
+        options, _, _ = self.prepare_review()
+        slots = self.outage["authority_restore"]["a"]["issuer-slots"]
+        slots.update(retained_sha256="89" * 32, restored_sha256="89" * 32)
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("issuer restore trials must use the same independently retained state", result.stderr)
+        self.assertNotIn(slots["retained_sha256"], result.stderr)
 
     def test_review_rejects_a_restore_that_does_not_match_the_retained_state(self):
         options, _, _ = self.prepare_review()

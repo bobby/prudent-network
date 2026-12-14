@@ -272,7 +272,7 @@ demonstrate the expected outcome.
 
 ### Verify retained authority during restoration
 
-The outage worksheet contains three `authority_restore` entries at each
+The outage worksheet contains four `authority_restore` entries at each
 Site. Use a second operator and isolated copies of the approved synthetic
 deployment. Quiesce the history writers before recording the later backup.
 Keep the fingerprint and its authenticated provenance in restricted storage
@@ -281,13 +281,16 @@ history for the refusal trial.
 
 | Entry | Production operation |
 | --- | --- |
-| `issuer-status` | Restart the issuer with the independently retained status fingerprint. Observe that the older copy fails before either service socket is bound. |
+| `issuer-status` | Restart the issuer with the independently retained enrollment state fingerprint. Substitute the older status history while holding the approved slot directory fixed. Observe that the older copy fails before either service socket is bound. |
+| `issuer-slots` | Repeat with the older reservation directory and approved status history. Use the same independently retained enrollment state fingerprint, and observe the same refusal. |
 | `projection-status` | Run witnessed Nebula projection with both retained fingerprints. Substitute the older status copy while holding the checkpoint copy fixed. Observe that neither a manifest nor a withdrawal record is created. |
 | `projection-checkpoint` | Repeat projection with the older checkpoint copy and the approved status copy. Observe the same refusal. |
 
 Use the [status and checkpoint recovery commands](status-history.md) to
 fingerprint each authentic older and restored copy before launching the
-operation. Apply the independently retained fingerprint or pair to each
+operation. For the issuer use the combined status and slot fingerprint,
+keeping the other input fixed for each refusal case. Apply the independently
+retained fingerprint or pair to each
 attempt. For the projection trials, use separate copies and fresh output
 paths because a successful projection can advance the local history. Keep
 the approved clock source and all other inputs usable so an unrelated

@@ -6,7 +6,7 @@ from pilot_evidence import (
 )
 
 SITES = ("a", "b")
-AUTHORITY_HISTORIES = ("issuer-status", "projection-status", "projection-checkpoint")
+AUTHORITY_HISTORIES = ("issuer-status", "issuer-slots", "projection-status", "projection-checkpoint")
 RECOVERY_DIGESTS = ("retained_sha256", "older_sha256", "restored_sha256")
 RECOVERY_CHECKS = ("older_refused", "restored_accepted")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
@@ -71,6 +71,9 @@ def check_authority_restore(sites):
                 totals["unexpected-startup-result"] += 1
             else:
                 totals["pass"] += 1
+        issuer_states = [site[case]["retained_sha256"] for case in ("issuer-status", "issuer-slots")]
+        if all(issuer_states) and issuer_states[0] != issuer_states[1]:
+            raise InputError("issuer restore trials must use the same independently retained state")
     expected = len(SITES) * len(AUTHORITY_HISTORIES)
     return {"expected": expected, **totals, "authority_restore_checks_pass": totals["pass"] == expected}
 
