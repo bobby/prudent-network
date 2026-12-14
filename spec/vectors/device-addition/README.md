@@ -11,3 +11,7 @@ and the exact single-use successor reservation.
 
 Regenerate using the Go credential test TestDeviceAdditionApproval with
 the test argument -regenerate-device-addition.
+
+The Go generator also writes `rotation.cbor` for the exact same claim and
+key set under the `device-rotation` purpose. Both implementations verify
+that the two approvals are rejected when used for the other operation.

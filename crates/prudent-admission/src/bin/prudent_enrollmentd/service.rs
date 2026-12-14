@@ -21,7 +21,7 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use futures_util::StreamExt as _;
 use prudent_admission::{
     did_resolver::{document::MAX_DID_DOCUMENT_BYTES, sign_did_document},
@@ -46,8 +46,8 @@ use prudent_core::{
     },
     credentials::{
         x_site_trust_bundle::{MAX_BUNDLE_PAYLOAD, MAX_TCS_PER_BUNDLE, MAX_TC_BYTES},
-        AdmissionAudience, DeviceAddition, DidUri, MemberCredentialDigest, MemberVC, StatusListRef,
-        MAX_PRESENTED_CREDENTIAL_BYTES,
+        AdmissionAudience, DeviceApproval, DeviceApprovalAction, DidUri, MemberCredentialDigest,
+        MemberVC, StatusListRef, MAX_PRESENTED_CREDENTIAL_BYTES,
     },
     identity::{keyfile::load_keyset, KeySetBytes, PubkeyThumbprint},
     status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
@@ -75,7 +75,7 @@ mod receiver_time;
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MAX_APPROVER_BYTES: usize = MAX_PRESENTED_CREDENTIAL_BYTES;
 const MAX_DEVICE_APPROVAL_BYTES: usize =
-    prudent_core::credentials::device_addition::MAX_DEVICE_ADDITION_BYTES;
+    prudent_core::credentials::device_approval::MAX_DEVICE_APPROVAL_BYTES;
 const MAX_OPERATOR_BODY_BYTES: usize =
     (MAX_APPROVER_BYTES + MAX_DEVICE_APPROVAL_BYTES).div_ceil(3) * 4 + 1024;
 const MAX_OFFER_BYTES: usize = 8 * 1024;
@@ -184,25 +184,10 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
-    /// Sign an approval on the already enrolled device using its local keys.
-    ApproveDeviceAddition {
-        #[arg(long)]
-        member: PathBuf,
-        #[arg(long)]
-        device_keys: PathBuf,
-        #[arg(long)]
-        audience: String,
-        #[arg(long)]
-        new_device: String,
-        #[arg(long)]
-        status_url: String,
-        #[arg(long)]
-        status_bucket: u32,
-        #[arg(long)]
-        status_index: u32,
-        #[arg(long)]
-        out: PathBuf,
-    },
+    /// Sign approval for an additional device using the enrolled device's local keys.
+    ApproveDeviceAddition(DeviceApprovalArgs),
+    /// Sign approval for a planned replacement using the enrolled device's local keys.
+    ApproveDeviceRotation(DeviceApprovalArgs),
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
         #[arg(long)]
@@ -232,6 +217,26 @@ enum Command {
         #[arg(long)]
         out: PathBuf,
     },
+}
+
+#[derive(Args)]
+struct DeviceApprovalArgs {
+    #[arg(long)]
+    member: PathBuf,
+    #[arg(long)]
+    device_keys: PathBuf,
+    #[arg(long)]
+    audience: String,
+    #[arg(long)]
+    new_device: String,
+    #[arg(long)]
+    status_url: String,
+    #[arg(long)]
+    status_bucket: u32,
+    #[arg(long)]
+    status_index: u32,
+    #[arg(long)]
+    out: PathBuf,
 }
 
 #[derive(Deserialize)]
@@ -1080,6 +1085,48 @@ fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
     Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
 }
 
+fn sign_device_approval(
+    args: DeviceApprovalArgs,
+    action: DeviceApprovalAction,
+) -> Result<(), Failure> {
+    let DeviceApprovalArgs {
+        member,
+        device_keys,
+        audience,
+        new_device,
+        status_url,
+        status_bucket,
+        status_index,
+        out,
+    } = args;
+    let audience = approved_audience(&audience)?;
+    require_directory(&device_keys, 0o077)?;
+    let keys = load_keyset(&device_keys)?;
+    let member = LoggedEnvelope44::decode(&read_bounded(&member, MAX_APPROVER_BYTES)?)?;
+    let claim = MemberVC::decode_from_envelope(&member.envelope)?;
+    if claim.subject_pubkey_thumbprint != keys.public_keys().thumbprint() {
+        return Err("member credential does not identify the local approving keys".into());
+    }
+    let mut new_thumbprint = [0; 32];
+    hex::decode_to_slice(&new_device, &mut new_thumbprint)?;
+    if PubkeyThumbprint(new_thumbprint) == claim.subject_pubkey_thumbprint {
+        return Err("the successor device must have different keys".into());
+    }
+    https_url(&status_url)?;
+    let issued_at = SystemClock.now_ms();
+    let valid_until = issued_at
+        .checked_add(prudent_core::credentials::device_approval::MAX_DEVICE_APPROVAL_VALIDITY_MS)
+        .ok_or("invalid approval time")?;
+    let approval = DeviceApproval {
+        member: MemberCredentialDigest::from_envelope(&member.envelope)?,
+        device: PubkeyThumbprint(new_thumbprint),
+        status: StatusListRef::new(status_url, status_bucket, status_index)?,
+        issued_at,
+        valid_until: valid_until.min(claim.valid_until),
+    };
+    stage_publication(&out, &approval.sign(action, audience, &keys)?)
+}
+
 pub async fn run() -> Result<(), Failure> {
     match Cli::parse().command {
         Command::Serve {
@@ -1176,44 +1223,11 @@ pub async fn run() -> Result<(), Failure> {
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
         #[cfg(target_os = "linux")]
         Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,
-        Command::ApproveDeviceAddition {
-            member,
-            device_keys,
-            audience,
-            new_device,
-            status_url,
-            status_bucket,
-            status_index,
-            out,
-        } => {
-            let audience = approved_audience(&audience)?;
-            require_directory(&device_keys, 0o077)?;
-            let keys = load_keyset(&device_keys)?;
-            let member = LoggedEnvelope44::decode(&read_bounded(&member, MAX_APPROVER_BYTES)?)?;
-            let claim = MemberVC::decode_from_envelope(&member.envelope)?;
-            if claim.subject_pubkey_thumbprint != keys.public_keys().thumbprint() {
-                return Err("member credential does not identify the local approving keys".into());
-            }
-            let mut new_thumbprint = [0; 32];
-            hex::decode_to_slice(&new_device, &mut new_thumbprint)?;
-            if PubkeyThumbprint(new_thumbprint) == claim.subject_pubkey_thumbprint {
-                return Err("the additional device must have different keys".into());
-            }
-            https_url(&status_url)?;
-            let issued_at = SystemClock.now_ms();
-            let valid_until = issued_at
-                .checked_add(
-                    prudent_core::credentials::device_addition::MAX_DEVICE_ADDITION_VALIDITY_MS,
-                )
-                .ok_or("invalid approval time")?;
-            let approval = DeviceAddition {
-                member: MemberCredentialDigest::from_envelope(&member.envelope)?,
-                device: PubkeyThumbprint(new_thumbprint),
-                status: StatusListRef::new(status_url, status_bucket, status_index)?,
-                issued_at,
-                valid_until: valid_until.min(claim.valid_until),
-            };
-            stage_publication(&out, &approval.sign(audience, &keys)?)
+        Command::ApproveDeviceAddition(args) => {
+            sign_device_approval(args, DeviceApprovalAction::Add)
+        }
+        Command::ApproveDeviceRotation(args) => {
+            sign_device_approval(args, DeviceApprovalAction::Rotate)
         }
         Command::Offer {
             admin_socket,

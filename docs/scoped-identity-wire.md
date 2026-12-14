@@ -318,6 +318,32 @@ witnessed procedure.
 
 [Device addition CDDL](../spec/cddl/credentials/device-addition.cddl)
 
+## Planned device rotation at one Site
+
+The still-enrolled device signs a rotation approval for the exact successor
+key set and unused status reference. The signed member digest identifies
+the exact predecessor credential. Use the same canonical claim fields and
+ten-minute maximum approval interval as device addition. Use the distinct
+`device-rotation` COSE purpose and the verifier's configured Admission
+audience. Neither action's approval validates for the other action.
+
+At preparation, the Site must verify the current direct membership, exact
+target reservation, approval interval, and effective capability ceiling.
+The pending transition must retain the predecessor and successor, its
+authority deadline and ceiling across restart. Only one transition may
+reserve a successor for a device. A staged approval cannot issue a grant.
+The successor must prove possession of its own keys. The Site must verify
+authenticated withdrawal of every predecessor slot before offering successor
+authority, and it must withhold issuance while authority is uncertain.
+An expired approval requires a new approval while the predecessor can still
+authorize a rotation, or witnessed recovery after withdrawal. Keep
+transition records private and require separate correspondent reverification.
+
+`prudent-enrollmentd approve-device-rotation` signs the approval with the
+same input options as `approve-device-addition`. The issuer's current
+addition endpoint rejects a rotation approval. The durable prepare and
+cutover workflow still needs to consume the rotation approval.
+
 ## Witnessed device replacement at one Site
 
 The stock Site operator can authorize replacement of a lost device in the
@@ -390,6 +416,7 @@ isolation.
 | `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
 | `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
 | `device-addition` | Verify the configured Admission audience, direct approving membership, exact successor keys and target status slot. Recheck the approving membership status through issuance. |
+| `device-rotation` | Bind the exact predecessor credential, successor keys and slot to the expected Admission audience. Require current authority at preparation and authenticated withdrawal before cutover. |
 | `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
 | `meshcore-psk` | Require the pinned Site key, exact group, full recipient and independently approved rotation ID before releasing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |

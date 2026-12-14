@@ -27,7 +27,7 @@ pub enum OID4VCIError {
     #[error("device addition does not match the approved device, slot or issuing authority")]
     DeviceAdditionScope,
     #[error("the enrolled device's addition approval was rejected: {0}")]
-    DeviceAdditionProof(#[from] prudent_core::credentials::DeviceAdditionError),
+    DeviceAdditionProof(#[from] prudent_core::credentials::DeviceApprovalError),
     #[error("the approving membership did not authorize adding a device: {0}")]
     DeviceAdditionMembership(#[source] Box<crate::verifier::VerifierError>),
     #[error("the selected status bucket is frozen")]

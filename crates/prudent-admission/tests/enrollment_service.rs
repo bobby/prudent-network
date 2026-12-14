@@ -32,11 +32,12 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
-    clock::{Clock, SystemClock},
+    clock::{Clock, SystemClock, TimeInterval},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{
-        AdmissionAudience, CapabilityDelta, DidUri, FederationGroup, MemberVC, StatusListRef,
-        XSiteTC, XSiteTrustBundle,
+        AdmissionAudience, CapabilityDelta, DeviceApproval, DeviceApprovalAction, DidUri,
+        FederationGroup, MemberCredentialDigest, MemberVC, StatusListRef, XSiteTC,
+        XSiteTrustBundle,
     },
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
     status_list::StatusListBucket,
@@ -1293,12 +1294,9 @@ log_verifier_key = "{key}"
     let approval_file = root.join("private/device-approval.cbor");
     let member_file = root.join("private/approving-credential.cbor");
     fs::write(&member_file, &replacement_credential).unwrap();
-    let digest = prudent_core::credentials::MemberCredentialDigest::from_envelope(
-        &replacement_bundle.envelope,
-    )
-    .unwrap();
+    let digest = MemberCredentialDigest::from_envelope(&replacement_bundle.envelope).unwrap();
     let issued_at = SystemClock.now_ms();
-    let approval = |device, slot| prudent_core::credentials::DeviceAddition {
+    let approval = |device, slot| DeviceApproval {
         member: digest,
         device,
         status: StatusListRef::new(STATUS_URL, 0, slot).unwrap(),
@@ -1328,27 +1326,55 @@ log_verifier_key = "{key}"
     fs::create_dir(&approving_keys).unwrap();
     fs::set_permissions(&approving_keys, fs::Permissions::from_mode(0o700)).unwrap();
     write_keyset(&approving_keys, &new_device_keys).unwrap();
-    let signed = Command::new(BIN)
-        .args(["approve-device-addition", "--member"])
-        .arg(&member_file)
-        .arg("--device-keys")
-        .arg(&approving_keys)
-        .args([
-            "--audience",
-            &hex::encode(audience.as_bytes()),
-            "--new-device",
-            &third_device,
-            "--status-url",
-            STATUS_URL,
-            "--status-bucket",
-            "0",
-            "--status-index",
-            "5",
-        ])
-        .arg("--out")
-        .arg(&approval_file)
-        .output()
-        .unwrap();
+    let sign_approval = |action: &str| {
+        Command::new(BIN)
+            .args([action, "--member"])
+            .arg(&member_file)
+            .arg("--device-keys")
+            .arg(&approving_keys)
+            .args([
+                "--audience",
+                &hex::encode(audience.as_bytes()),
+                "--new-device",
+                &third_device,
+                "--status-url",
+                STATUS_URL,
+                "--status-bucket",
+                "0",
+                "--status-index",
+                "5",
+            ])
+            .arg("--out")
+            .arg(&approval_file)
+            .output()
+            .unwrap()
+    };
+    let rotation = sign_approval("approve-device-rotation");
+    assert!(
+        rotation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rotation.stderr)
+    );
+    let rotation = DeviceApproval::verify(
+        &fs::read(&approval_file).unwrap(),
+        DeviceApprovalAction::Rotate,
+        audience,
+        &replacement_claim.subject_keys,
+        TimeInterval::at(SystemClock.now_ms()),
+    )
+    .expect("the real CLI signs the approved rotation claim");
+    assert_eq!(rotation.member, digest);
+    assert_eq!(rotation.device, third_keys.thumbprint());
+    assert_eq!(
+        rotation.status,
+        StatusListRef::new(STATUS_URL, 0, 5).unwrap()
+    );
+    let wrong_action = add(&third_device, 5, "wrong-action.json");
+    assert!(!wrong_action.status.success());
+    assert!(String::from_utf8_lossy(&wrong_action.stderr).contains("HTTP 403"));
+    assert!(!root.join("private/wrong-action.json").exists());
+    fs::remove_file(&approval_file).unwrap();
+    let signed = sign_approval("approve-device-addition");
     assert!(
         signed.status.success(),
         "{}",
@@ -1424,7 +1450,7 @@ log_verifier_key = "{key}"
     fs::write(
         &approval_file,
         approval(fourth_keys.thumbprint(), 6)
-            .sign(audience, &new_device_keys)
+            .sign(DeviceApprovalAction::Add, audience, &new_device_keys)
             .unwrap(),
     )
     .unwrap();

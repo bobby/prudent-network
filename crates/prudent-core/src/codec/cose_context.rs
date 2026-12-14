@@ -11,6 +11,7 @@ pub const COSE_AAD_TAG: &[u8] = b"prudent-cose-v1\0";
 pub enum CosePurpose {
     Oid4vciProof,
     DeviceAddition,
+    DeviceRotation,
     ReaffirmationChallenge,
     MemberVc,
     XSiteTrust,
@@ -45,6 +46,7 @@ impl CosePurpose {
         match self {
             Self::Oid4vciProof => b"oid4vci-proof",
             Self::DeviceAddition => b"device-addition",
+            Self::DeviceRotation => b"device-rotation",
             Self::ReaffirmationChallenge => b"reaffirmation-challenge",
             Self::MemberVc => b"member-vc",
             Self::XSiteTrust => b"x-site-trust",

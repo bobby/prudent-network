@@ -388,8 +388,9 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
         .expect("saved credential and local keys can approve a second device offline");
     let audience = AdmissionAudience::new(DEPLOYMENT).unwrap();
-    let approved = DeviceAddition::verify(
+    let approved = DeviceApproval::verify(
         &approval,
+        DeviceApprovalAction::Add,
         audience,
         &member.subject_keys,
         prudent_core::clock::TimeInterval::at(NOW),
@@ -410,7 +411,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         approved.valid_until,
         member
             .valid_until
-            .min(NOW + MAX_DEVICE_ADDITION_VALIDITY_MS)
+            .min(NOW + MAX_DEVICE_APPROVAL_VALIDITY_MS)
     );
 
     for (device, index) in [

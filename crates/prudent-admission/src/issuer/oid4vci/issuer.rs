@@ -14,7 +14,7 @@ use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::credentials::{
-    AdmissionAudience, DeviceAddition, DidUri, MemberVC, StatusListRef,
+    AdmissionAudience, DeviceApproval, DeviceApprovalAction, DidUri, MemberVC, StatusListRef,
 };
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::{oid4vci, status_list::MAX_BUCKET_SIZE};
@@ -335,8 +335,9 @@ impl OID4VCIIssuer {
             .authenticate_member(&MembershipEvidence::new(request.membership), time.clone())
             .map_err(|error| OID4VCIError::DeviceAdditionMembership(Box::new(error)))?;
         let claim = member.claim();
-        let approval = DeviceAddition::verify(
+        let approval = DeviceApproval::verify(
             request.approval,
+            DeviceApprovalAction::Add,
             audience,
             &claim.subject_keys,
             time.interval()?,

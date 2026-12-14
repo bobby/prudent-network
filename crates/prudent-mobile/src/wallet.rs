@@ -20,8 +20,8 @@ use prudent_core::{
     capability::Scope,
     clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
     credentials::{
-        device_addition::MAX_DEVICE_ADDITION_VALIDITY_MS, AdmissionAudience, DeviceAddition,
-        DidUri, MemberCredentialDigest, MemberVC,
+        device_approval::MAX_DEVICE_APPROVAL_VALIDITY_MS, AdmissionAudience, DeviceApproval,
+        DeviceApprovalAction, DidUri, MemberCredentialDigest, MemberVC,
     },
     identity::{KeySetBytes, PubkeyThumbprint},
     status_list::MAX_BUCKET_SIZE,
@@ -225,12 +225,12 @@ impl EnrollmentWallet {
             .map_err(|_| EnrollmentWalletError::Clock)?;
         let issued_at = interval.earliest_ms();
         let valid_until = issued_at
-            .saturating_add(MAX_DEVICE_ADDITION_VALIDITY_MS)
+            .saturating_add(MAX_DEVICE_APPROVAL_VALIDITY_MS)
             .min(member.valid_until);
         if issued_at < member.valid_from || interval.latest_ms() >= valid_until {
             return Err(EnrollmentWalletError::Clock);
         }
-        DeviceAddition {
+        DeviceApproval {
             member: MemberCredentialDigest::from_envelope(&credential.envelope)
                 .map_err(|_| EnrollmentWalletError::IssuerResponse)?,
             device,
@@ -238,7 +238,7 @@ impl EnrollmentWallet {
             issued_at,
             valid_until,
         }
-        .sign(self.audience, &signer.keys)
+        .sign(DeviceApprovalAction::Add, self.audience, &signer.keys)
         .map_err(|_| EnrollmentWalletError::DeviceAddition)
     }
 
