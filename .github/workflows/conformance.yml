@@ -126,6 +126,7 @@ jobs:
           cargo test --locked -p prudent-admission --test did_document_signature_vectors --test did_discovery_vectors
           cargo test --locked -p prudent-admission --lib did_resolver::
           cargo test --locked -p prudent-admission --test federation_revocation_e2e --test federation_publication_vectors
+          cargo test --locked -p prudent-admission --lib verifier::status_https::tests
           cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
           cargo test --locked -p prudent-admission --test admission_snapshot_vectors
           cargo test --locked -p prudent-mesh --test site_root_pin_vectors

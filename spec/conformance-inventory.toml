@@ -146,15 +146,17 @@ evidence = [
   "crates/prudent-admission/tests/admission_snapshot_vectors.rs",
   "crates/prudent-admission/tests/durable_status_history.rs",
   "crates/prudent-admission/tests/status_io_boundaries.rs",
+  "crates/prudent-admission/src/verifier/status_https.rs",
   "crates/prudent-admission/src/operations/snapshot_signer.rs",
   "crates/reference-impl-go/credentials/status_test.go",
   "crates/reference-impl-go/credentials/status_history_unix_test.go",
+  "crates/reference-impl-go/credentials/status_https_unix_test.go",
   "crates/reference-impl-go/credentials/status_snapshot_test.go",
   "crates/reference-impl-go/credentials/status_mutation_test.go",
   "crates/reference-impl-go/credentials/admission_snapshot_test.go",
 ]
 open = [
-  "Run the selected status refresh and failure-isolation sequence end to end against both implementations.",
+  "Compare both refresh implementations against one locked status and failure-isolation sequence through the selected consumer.",
 ]
 
 [[contract]]

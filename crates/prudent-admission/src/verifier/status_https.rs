@@ -560,6 +560,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap();
         let url = format!("https://{host}/bucket");
+        let healthy_url = format!("https://{host}/healthy");
         let test_cert = rcgen::generate_simple_self_signed(vec![host.ip().to_string()]).unwrap();
         let test_root = reqwest::Certificate::from_der(test_cert.cert.der()).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -582,9 +583,10 @@ mod tests {
         let initial = signed_bucket(&url, &issuer, &key, 0);
         let revoked = signed_bucket(&url, &issuer, &key, 1);
         let wrong = signed_bucket(&url, &issuer, &wrong_key, 1);
+        let healthy = signed_bucket(&healthy_url, &issuer, &key, 0);
         let server_clock = clock.clone();
         let server = tokio::spawn(async move {
-            for (step, body) in [
+            let mut main = [
                 initial.clone(),
                 wrong,
                 revoked,
@@ -596,7 +598,9 @@ mod tests {
             ]
             .into_iter()
             .enumerate()
-            {
+            .peekable();
+            let mut healthy_requests = 0;
+            while main.peek().is_some() || healthy_requests < 2 {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let mut stream = acceptor.accept(tcp).await.unwrap();
                 let mut request = vec![];
@@ -604,7 +608,24 @@ mod tests {
                     assert!(request.len() < 2048);
                     request.push(stream.read_u8().await.unwrap());
                 }
+                if request.starts_with(b"GET /healthy HTTP/1.1") {
+                    healthy_requests += 1;
+                    let (status, body) = match healthy_requests {
+                        1 => ("200 OK", healthy.as_slice()),
+                        2 => ("503 Service Unavailable", b"".as_slice()),
+                        _ => panic!("unexpected refresh of the healthy bucket"),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len(),
+                    );
+                    stream.write_all(head.as_bytes()).await.unwrap();
+                    stream.write_all(body).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    continue;
+                }
                 assert!(request.starts_with(b"GET /bucket HTTP/1.1"));
+                let (step, body) = main.next().unwrap();
                 let head = match step {
                     4 => format!("HTTP/1.1 302 Found\r\nLocation: https://{host}/unexpected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
                     5 => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", MAX_BUCKET_ENVELOPE_BYTES + 1),
@@ -626,16 +647,23 @@ mod tests {
             }
         });
         let provider = HttpsStatusProvider::new_with_tls_root(
-            &[SnapshotBucket {
-                url: url.clone(),
-                envelope_bytes: signed_bucket(&url, &issuer, &key, 0),
-            }],
+            &[
+                SnapshotBucket {
+                    url: url.clone(),
+                    envelope_bytes: signed_bucket(&url, &issuer, &key, 0),
+                },
+                SnapshotBucket {
+                    url: healthy_url.clone(),
+                    envelope_bytes: signed_bucket(&healthy_url, &issuer, &key, 0),
+                },
+            ],
             StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())])),
             clock.clone(),
             test_root,
         )
         .unwrap();
         let reference = StatusListRef::new(url, 0, 0).unwrap();
+        let healthy_ref = StatusListRef::new(healthy_url, 0, 0).unwrap();
         let entry = provider.catalogue.get(&reference.bucket_url).unwrap();
         assert!(matches!(
             provider.fetch(&issuer, &reference, NOW),
@@ -644,7 +672,7 @@ mod tests {
         assert_eq!(
             provider.refresh().await,
             StatusRefreshSummary {
-                observed: 1,
+                observed: 2,
                 unavailable: 0
             }
         );
@@ -664,9 +692,12 @@ mod tests {
             provider.refresh().await,
             StatusRefreshSummary {
                 observed: 1,
-                unavailable: 0
+                unavailable: 1
             }
         );
+        let retained_healthy = provider.fetch(&issuer, &healthy_ref, NOW).unwrap();
+        assert_eq!(retained_healthy.generation, 0);
+        assert_eq!(retained_healthy.valid_until, NOW + 100);
         assert!(provider
             .fetch(&issuer, &reference, NOW)
             .unwrap()
