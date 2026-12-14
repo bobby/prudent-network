@@ -548,7 +548,7 @@ fn publish_status(
     issuer: &DidUri,
     key: &ed25519_dalek::SigningKey,
     generation: u64,
-    bits: u8,
+    bits: u16,
     frozen: bool,
 ) {
     publish_status_at(
@@ -567,11 +567,19 @@ fn publish_status_at(
     issuer: &DidUri,
     key: &ed25519_dalek::SigningKey,
     generation: u64,
-    bits: u8,
+    bits: u16,
     frozen: bool,
     issued_at: u64,
 ) {
-    let envelope = sign_status(STATUS_URL, issuer, key, generation, bits, frozen, issued_at);
+    let envelope = sign_status(
+        STATUS_URL,
+        issuer,
+        key,
+        generation,
+        &bits.to_be_bytes(),
+        frozen,
+        issued_at,
+    );
     let snapshot = AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: [0x31; 32],
@@ -591,17 +599,17 @@ fn sign_status(
     issuer: &DidUri,
     key: &ed25519_dalek::SigningKey,
     generation: u64,
-    bits: u8,
+    bits: &[u8],
     frozen: bool,
     issued_at: u64,
 ) -> Vec<u8> {
     let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
-    compressed.write_all(&[bits]).expect("fixture status byte");
+    compressed.write_all(bits).expect("fixture status byte");
     let bucket = StatusListBucket {
         bucket: 0,
         bucket_url: url.into(),
         issuer_did: issuer.clone(),
-        size: 8,
+        size: u32::try_from(bits.len() * 8).unwrap(),
         frozen,
         issued_at,
         valid_until: issued_at + 600_000,
@@ -636,7 +644,7 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
         &did,
         &issuer_keys.ed25519,
         1,
-        0b0010_0000,
+        0b0010_0000_0000_0000,
         false,
     );
     let initial_snapshot = fs::read(&status_path).expect("original publication");
@@ -758,7 +766,7 @@ member_scope = "mesh.peer"
 member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
-status_capacity = 8
+status_capacity = 16
 status_max_age_ms = 180000
 status_snapshot = "{root}/status.cbor"
 status_history = "{root}/status.sqlite"
@@ -864,7 +872,7 @@ log_verifier_key = "{key}"
             .status(),
         StatusCode::NOT_FOUND
     );
-    let rejected = run_offer(root, &device_hex, 8, "out-of-range.json");
+    let rejected = run_offer(root, &device_hex, 16, "out-of-range.json");
     assert!(!rejected.status.success());
     assert!(!root.join("private/out-of-range.json").exists());
     publish_status_at(
@@ -872,7 +880,7 @@ log_verifier_key = "{key}"
         &did,
         &issuer_keys.ed25519,
         0,
-        0b0010_0000,
+        0b0010_0000_0000_0000,
         false,
         SystemClock.now_ms() - 240_000,
     );
@@ -1096,7 +1104,7 @@ log_verifier_key = "{key}"
         &did,
         &issuer_keys.ed25519,
         2,
-        0b0011_0000,
+        0b0011_0000_0000_0000,
         false,
     );
     let wrong_predecessor = replacement(&"e3".repeat(32), 3, &new_device, 4, "replacement.json");
@@ -1112,7 +1120,7 @@ log_verifier_key = "{key}"
         &did,
         &issuer_keys.ed25519,
         3,
-        0b0111_0000,
+        0b0111_0000_0000_0000,
         false,
     );
     let authorized = replacement(&device_hex, 3, &new_device, 4, "replacement.json");
@@ -1462,25 +1470,16 @@ log_verifier_key = "{key}"
     let token = issue_added("pending-addition.json").await.unwrap();
     assert_eq!(token.status(), StatusCode::OK);
     let token: TokenResponse = serde_json::from_slice(&token.bytes().await.unwrap()).unwrap();
-    let (successor_keys, successor_secret) = derive_keyset_from_seed([0xD2; 32]);
-    let successor = hex::encode(successor_keys.thumbprint().as_bytes());
     let rotation_path = root.join("private/planned-rotation.cbor");
-    fs::write(
-        &rotation_path,
-        approval(successor_keys.thumbprint(), 7)
-            .sign(DeviceApprovalAction::Rotate, audience, &new_device_keys)
-            .unwrap(),
-    )
-    .unwrap();
-    let prepare = || {
+    let prepare = |device: &str, slot: u32| {
         Command::new(BIN)
             .args(["prepare-device-rotation", "--admin-socket"])
             .arg(root.join("private/admin.sock"))
             .args([
                 "--witnessed-device",
-                &successor,
+                device,
                 "--status-index",
-                "7",
+                &slot.to_string(),
                 "--approving-credential",
             ])
             .arg(&member_file)
@@ -1489,13 +1488,63 @@ log_verifier_key = "{key}"
             .output()
             .unwrap()
     };
-    let prepared = prepare();
+    let cancel = |device: &str, slot: u32| {
+        Command::new(BIN)
+            .args(["cancel-device-rotation", "--admin-socket"])
+            .arg(root.join("private/admin.sock"))
+            .args([
+                "--witnessed-device",
+                device,
+                "--status-index",
+                &slot.to_string(),
+            ])
+            .output()
+            .unwrap()
+    };
+    let (unused_keys, _) = derive_keyset_from_seed([0xD3; 32]);
+    let unused = hex::encode(unused_keys.thumbprint().as_bytes());
+    fs::write(
+        &rotation_path,
+        approval(unused_keys.thumbprint(), 0)
+            .sign(DeviceApprovalAction::Rotate, audience, &new_device_keys)
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(prepare(&unused, 0).status.success());
+    let wrong_cancel = cancel(&new_device, 0);
+    assert!(String::from_utf8_lossy(&wrong_cancel.stderr).contains("HTTP 409"));
+    assert_eq!(
+        wallet
+            .post("http://localhost/cancel-rotation")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND,
+    );
+    fs::rename(&status_path, &displaced_status).expect("isolate status before cancellation");
+    assert!(cancel(&unused, 0).status.success());
+    assert!(cancel(&unused, 0).status.success());
+    fs::rename(&displaced_status, &status_path).expect("restore status after cancellation");
+    let cancelled_replay = prepare(&unused, 0);
+    assert!(String::from_utf8_lossy(&cancelled_replay.stderr).contains("HTTP 409"));
+
+    let (successor_keys, successor_secret) = derive_keyset_from_seed([0xD2; 32]);
+    let successor = hex::encode(successor_keys.thumbprint().as_bytes());
+    fs::write(
+        &rotation_path,
+        approval(successor_keys.thumbprint(), 7)
+            .sign(DeviceApprovalAction::Rotate, audience, &new_device_keys)
+            .unwrap(),
+    )
+    .unwrap();
+    let prepared = prepare(&successor, 7);
     assert!(
         prepared.status.success(),
         "{}",
         String::from_utf8_lossy(&prepared.stderr)
     );
-    assert!(!prepare().status.success());
+    assert!(!prepare(&successor, 7).status.success());
     let complete = || {
         Command::new(BIN)
             .args(["offer", "--admin-socket"])
@@ -1515,7 +1564,7 @@ log_verifier_key = "{key}"
     let prior_active = complete();
     assert!(String::from_utf8_lossy(&prior_active.stderr).contains("HTTP 409"));
     assert!(!root.join("private/rotation-offer.json").exists());
-    let bypass = run_offer(root, &successor, 0, "unprepared-slot.json");
+    let bypass = run_offer(root, &successor, 8, "unprepared-slot.json");
     assert!(String::from_utf8_lossy(&bypass.stderr).contains("HTTP 409"));
     assert!(!root.join("private/unprepared-slot.json").exists());
 
@@ -1524,7 +1573,7 @@ log_verifier_key = "{key}"
         &did,
         &issuer_keys.ed25519,
         4,
-        0b0111_1000,
+        0b0111_1000_0000_0000,
         false,
     );
     let rejected = prove(&token, &fourth_secret).send().await.unwrap();
@@ -1560,6 +1609,11 @@ log_verifier_key = "{key}"
         "{}",
         String::from_utf8_lossy(&completed.stderr)
     );
+    let committed_cancel = cancel(&successor, 7);
+    assert!(String::from_utf8_lossy(&committed_cancel.stderr).contains("HTTP 409"));
+    let cancelled_target = run_offer(root, &unused, 8, "cancelled-target.json");
+    assert!(String::from_utf8_lossy(&cancelled_target.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/cancelled-target.json").exists());
     let rotated_token = issue_added("rotation-offer.json").await.unwrap();
     assert_eq!(rotated_token.status(), StatusCode::OK);
     let rotated_token: TokenResponse =
@@ -1611,15 +1665,34 @@ log_verifier_key = "{key}"
     let replay = complete();
     assert!(String::from_utf8_lossy(&replay.stderr).contains("HTTP 409"));
 
+    let (recovery_keys, _) = derive_keyset_from_seed([0xD4; 32]);
+    let recovery = hex::encode(recovery_keys.thumbprint().as_bytes());
+    let early_recovery = replacement(&successor, 7, &recovery, 8, "recovery.json");
+    assert!(String::from_utf8_lossy(&early_recovery.stderr).contains("HTTP 409"));
     publish_status(
         &status_path,
         &did,
         &issuer_keys.ed25519,
         5,
-        0b0111_1000,
+        0b0111_1001_0000_0000,
+        false,
+    );
+    let recovered = replacement(&successor, 7, &recovery, 8, "recovery.json");
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        6,
+        0b0111_1001_0000_0000,
         true,
     );
-    let frozen = run_offer(root, &fourth_device, 0, "frozen.json");
+    let frozen = run_offer(root, &fourth_device, 9, "frozen.json");
     assert!(!frozen.status.success());
     assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
 
@@ -1660,6 +1733,22 @@ log_verifier_key = "{key}"
         .success());
     assert!(!unsafe_output.exists());
 
+    let cancelled_report = root.join("private/cancelled-reservation.json");
+    assert!(reservation_report(&unused, &cancelled_report)
+        .status
+        .success());
+    let cancelled_report: Value =
+        serde_json::from_slice(&fs::read(cancelled_report).unwrap()).unwrap();
+    assert_eq!(cancelled_report["rotation_state"], "cancelled");
+    assert_eq!(cancelled_report["reserved_slots"], json!([0]));
+    let committed_report = root.join("private/committed-reservation.json");
+    assert!(reservation_report(&successor, &committed_report)
+        .status
+        .success());
+    let committed_report: Value =
+        serde_json::from_slice(&fs::read(committed_report).unwrap()).unwrap();
+    assert_eq!(committed_report["rotation_state"], "committed");
+    assert_eq!(committed_report["successor_reserved"], true);
     let approved = state_fingerprint(root, None);
     assert!(approved.status.success());
     let approved = std::str::from_utf8(&approved.stdout).unwrap().trim();
@@ -1708,7 +1797,7 @@ log_verifier_key = "{key}"
     fs::write(&reservation, substituted).unwrap();
     assert!(!state_fingerprint(root, Some(approved)).status.success());
     fs::write(&reservation, original_reservation).unwrap();
-    let reservation = namespace.join("7");
+    let reservation = namespace.join("8");
     fs::rename(&reservation, &retained_reservation).unwrap();
     let older = state_fingerprint(root, None);
     assert!(
@@ -2150,7 +2239,7 @@ log_verifier_key = "{log_pin}"
         &issuer,
         &keys.ed25519,
         1,
-        0b0001_0000, // Slot 3, with bit 0 at the most significant position.
+        &[0b0001_0000], // Slot 3, with bit 0 at the most significant position.
         false,
         issued_at,
     ));

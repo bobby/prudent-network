@@ -5,14 +5,16 @@
 ;   32-byte opaque Admission audience
 ;   32-byte full witnessed four-key device thumbprint
 ;   4-byte unsigned big-endian predecessor status index
-;   1-byte rotation state: 0 ordinary, 1 prepared, 2 committed
+;   1-byte rotation state: 0 ordinary, 1 prepared, 2 committed, 3 cancelled
 ;   8-byte unsigned big-endian rotation authorization expiry in milliseconds
 ;   8-byte unsigned big-endian predecessor credential expiry in milliseconds
 ;   32-byte digest of the Site root and configured grant scope
 ;
 ; The predecessor value 0xffffffff denotes enrollment without a predecessor.
 ; A prior index names a distinct device in the same namespace and audience
-; and consumes that device's single successor allowance. Ordinary records
-; have zero rotation fields. The exact prepared record may be committed once.
+; and consumes that device's single successor allowance except after a
+; cancellation. Ordinary records have zero rotation fields. A prepared record
+; may become committed or cancelled once. A cancelled record keeps the slot
+; and successor keys unavailable and releases its predecessor's allowance.
 ; No predecessor or planned rotation data enters the wallet offer.
 enrollment-reservation = bstr .size 117

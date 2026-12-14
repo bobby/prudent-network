@@ -28,12 +28,25 @@ pub(super) struct RotationReservation {
     pub deadline: u64,
     pub member_valid_until: u64,
     pub policy: [u8; 32],
-    pub committed: bool,
+    pub state: RotationState,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub(super) enum RotationState {
+    Prepared = 1,
+    Committed = 2,
+    Cancelled = 3,
 }
 
 impl Reservation {
     fn device_key(self) -> DeviceKey {
         (*self.audience.as_bytes(), self.device)
+    }
+
+    fn rotation_state(self) -> Option<RotationState> {
+        self.rotation.map(|rotation| rotation.state)
     }
 
     fn encode(self) -> [u8; RECORD_BYTES] {
@@ -42,7 +55,7 @@ impl Reservation {
         record[32..64].copy_from_slice(&self.device);
         record[64..68].copy_from_slice(&self.predecessor.unwrap_or(NO_PREDECESSOR).to_be_bytes());
         if let Some(rotation) = self.rotation {
-            record[68] = if rotation.committed { 2 } else { 1 };
+            record[68] = rotation.state as u8;
             record[69..77].copy_from_slice(&rotation.deadline.to_be_bytes());
             record[77..85].copy_from_slice(&rotation.member_valid_until.to_be_bytes());
             record[85..].copy_from_slice(&rotation.policy);
@@ -60,7 +73,7 @@ impl Reservation {
         let slot = u32::from_be_bytes(slot);
         let rotation = match record[68] {
             0 if record[69..].iter().all(|byte| *byte == 0) => None,
-            state @ (1 | 2) if slot != NO_PREDECESSOR => {
+            state @ 1..=3 if slot != NO_PREDECESSOR => {
                 let deadline =
                     u64::from_be_bytes(record[69..77].try_into().map_err(|_| invalid())?);
                 let member_valid_until =
@@ -72,7 +85,12 @@ impl Reservation {
                     deadline,
                     member_valid_until,
                     policy: record[85..].try_into().map_err(|_| invalid())?,
-                    committed: state == 2,
+                    state: match state {
+                        1 => RotationState::Prepared,
+                        2 => RotationState::Committed,
+                        3 => RotationState::Cancelled,
+                        _ => return Err(invalid()),
+                    },
                 })
             }
             _ => return Err(invalid()),
@@ -97,7 +115,7 @@ pub(super) struct SlotReservations {
 struct DeviceReservations {
     slots: Vec<u32>,
     replaced: bool,
-    pending_rotation: bool,
+    rotation: Option<RotationState>,
 }
 
 impl SlotReservations {
@@ -134,16 +152,23 @@ impl SlotReservations {
             records.insert(slot, record);
             let device = devices.entry(record.device_key()).or_default();
             device.slots.push(slot);
-            device.pending_rotation |= record.rotation.is_some_and(|rotation| !rotation.committed);
+            if let Some(rotation) = record.rotation_state() {
+                if device.rotation.replace(rotation).is_some() {
+                    return Err(invalid());
+                }
+            }
         }
         for (slot, record) in &records {
             if let Some(prior) = record.predecessor {
                 let old = records.get(&prior).ok_or_else(invalid)?;
-                if prior == *slot
-                    || old.audience != record.audience
-                    || old.device == record.device
-                    || replaced.insert(prior, *slot).is_some()
+                if prior == *slot || old.audience != record.audience || old.device == record.device
                 {
+                    return Err(invalid());
+                }
+                if record.rotation_state() == Some(RotationState::Cancelled) {
+                    continue;
+                }
+                if replaced.insert(prior, *slot).is_some() {
                     return Err(invalid());
                 }
                 let prior_device = devices.get_mut(&old.device_key()).ok_or_else(invalid)?;
@@ -153,10 +178,12 @@ impl SlotReservations {
                 prior_device.replaced = true;
             }
         }
-        if devices
-            .values()
-            .any(|device| device.pending_rotation && (device.slots.len() != 1 || device.replaced))
-        {
+        if devices.values().any(|device| {
+            matches!(
+                device.rotation,
+                Some(RotationState::Prepared | RotationState::Cancelled)
+            ) && (device.slots.len() != 1 || device.replaced)
+        }) {
             return Err(invalid());
         }
         // Every successor has one predecessor and every predecessor at most
@@ -164,7 +191,9 @@ impl SlotReservations {
         // exactly once unless restored data contains a disconnected cycle.
         let mut visited = 0;
         for (slot, record) in &records {
-            if record.predecessor.is_none() {
+            if record.predecessor.is_none()
+                || record.rotation_state() == Some(RotationState::Cancelled)
+            {
                 let mut next = Some(slot);
                 while let Some(current) = next {
                     visited += 1;
@@ -197,10 +226,21 @@ impl SlotReservations {
             .is_some_and(|record| record.replaced)
     }
 
-    pub fn has_pending_rotation(&self, audience: AdmissionAudience, device: [u8; 32]) -> bool {
+    pub fn rotation_state(
+        &self,
+        audience: AdmissionAudience,
+        device: [u8; 32],
+    ) -> Option<RotationState> {
         self.devices
             .get(&(*audience.as_bytes(), device))
-            .is_some_and(|record| record.pending_rotation)
+            .and_then(|record| record.rotation)
+    }
+
+    pub fn has_unissued_rotation(&self, audience: AdmissionAudience, device: [u8; 32]) -> bool {
+        matches!(
+            self.rotation_state(audience, device),
+            Some(RotationState::Prepared | RotationState::Cancelled)
+        )
     }
 
     pub fn device_slots(&self, audience: AdmissionAudience, device: [u8; 32]) -> Option<&[u32]> {
@@ -211,6 +251,7 @@ impl SlotReservations {
 
     pub fn reserve(&mut self, slot: u32, record: Reservation) -> io::Result<()> {
         if self.records.contains_key(&slot)
+            || self.has_unissued_rotation(record.audience, record.device)
             || record
                 .predecessor
                 .is_some_and(|prior| self.replaced.contains_key(&prior))
@@ -229,7 +270,10 @@ impl SlotReservations {
             })
             .transpose()?;
 
-        if previous.is_some_and(|(_, old)| self.is_replaced_device(old.audience, old.device)) {
+        if previous.is_some_and(|(_, old)| {
+            self.is_replaced_device(old.audience, old.device)
+                || self.has_unissued_rotation(old.audience, old.device)
+        }) {
             return Err(io::ErrorKind::AlreadyExists.into());
         }
 
@@ -242,7 +286,9 @@ impl SlotReservations {
         self.records.insert(slot, record);
         let device = self.devices.entry(record.device_key()).or_default();
         device.slots.push(slot);
-        device.pending_rotation |= record.rotation.is_some_and(|rotation| !rotation.committed);
+        if let Some(rotation) = record.rotation_state() {
+            device.rotation = Some(rotation);
+        }
         if let Some((prior, old)) = previous {
             self.replaced.insert(prior, slot);
             self.devices.entry(old.device_key()).or_default().replaced = true;
@@ -251,20 +297,40 @@ impl SlotReservations {
     }
 
     pub fn commit_rotation(&mut self, slot: u32) -> io::Result<()> {
+        self.finish_rotation(slot, RotationState::Committed)
+    }
+
+    pub fn cancel_rotation(&mut self, slot: u32) -> io::Result<()> {
+        if self.get(slot).and_then(Reservation::rotation_state) == Some(RotationState::Cancelled) {
+            return File::open(&self.path)?.sync_all();
+        }
+        self.finish_rotation(slot, RotationState::Cancelled)
+    }
+
+    fn finish_rotation(&mut self, slot: u32, state: RotationState) -> io::Result<()> {
         let mut record = self.get(slot).ok_or_else(invalid)?;
         let rotation = record
             .rotation
             .as_mut()
-            .filter(|rotation| !rotation.committed)
+            .filter(|rotation| rotation.state == RotationState::Prepared)
             .ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
-        rotation.committed = true;
+        let prior = record.predecessor.ok_or_else(invalid)?;
+        let predecessor = self.get(prior).ok_or_else(invalid)?;
+        rotation.state = state;
         let staged = self.stage(record)?;
         staged.persist(self.path.join(slot.to_string()))?;
         self.records.insert(slot, record);
         self.devices
             .entry(record.device_key())
             .or_default()
-            .pending_rotation = false;
+            .rotation = Some(state);
+        if state == RotationState::Cancelled {
+            self.replaced.remove(&prior);
+            self.devices
+                .entry(predecessor.device_key())
+                .or_default()
+                .replaced = false;
+        }
         File::open(&self.path)?.sync_all()
     }
 

@@ -347,7 +347,12 @@ withdrawal. The protected reservation records the authority and credential
 deadlines and the digest of the approved Site root and grant scope. The Site
 checks that configuration again at cutover. Completion issues one offer and
 retains the committed reservation across restart. The same authority deadline
-applies through token exchange and credential release.
+applies through token exchange and credential release. The Site can cancel a
+prepared reservation even with unavailable time or status. Cancellation
+keeps the target slot and keys unavailable and clears the predecessor's
+reservation without changing its signed status. An offer may have left the
+Site once committed, so recovery requires authenticated withdrawal of the
+committed successor before witnessed replacement.
 
 ## Witnessed device replacement at one Site
 

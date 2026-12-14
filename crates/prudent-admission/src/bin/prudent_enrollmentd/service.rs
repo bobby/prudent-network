@@ -68,7 +68,7 @@ mod authenticated_time;
 mod federation;
 #[path = "reservations.rs"]
 mod reservations;
-use reservations::{Reservation, RotationReservation, SlotReservations};
+use reservations::{Reservation, RotationReservation, RotationState, SlotReservations};
 #[cfg(target_os = "linux")]
 #[path = "receiver_time.rs"]
 mod receiver_time;
@@ -202,6 +202,15 @@ enum Command {
         #[arg(long)]
         rotation_approval: PathBuf,
     },
+    /// Cancel an exact prepared rotation and retire its unused reservation.
+    CancelDeviceRotation {
+        #[arg(long)]
+        admin_socket: PathBuf,
+        #[arg(long)]
+        witnessed_device: String,
+        #[arg(long)]
+        status_index: u32,
+    },
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
         #[arg(long)]
@@ -291,6 +300,8 @@ struct DeviceReservationReport<'a> {
     status_bucket: u32,
     reserved_slots: Vec<u32>,
     successor_reserved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation_state: Option<RotationState>,
 }
 
 #[derive(Deserialize)]
@@ -328,6 +339,13 @@ struct DeviceApprovalEvidence {
     member: String,
     #[serde(deserialize_with = "read_addition_text::<_, MAX_DEVICE_APPROVAL_BYTES>")]
     approval: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct CancelRotation {
+    device: [u8; 32],
+    status_index: u32,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -441,6 +459,10 @@ fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
             "/prepare-rotation",
             post(prepare_rotation).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
         )
+        .route(
+            "/cancel-rotation",
+            post(cancel_rotation).layer(DefaultBodyLimit::max(512)),
+        )
         .with_state(policy)
 }
 
@@ -480,6 +502,20 @@ async fn prepare_rotation(
         return StatusCode::BAD_REQUEST;
     };
     match tokio::task::spawn_blocking(move || policy.prepare_rotation(request)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(status)) => status,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
+async fn cancel_rotation(
+    State(policy): State<Arc<OfferPolicy>>,
+    request: Result<Json<CancelRotation>, JsonRejection>,
+) -> StatusCode {
+    let Ok(Json(request)) = request else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tokio::task::spawn_blocking(move || policy.cancel_rotation(request)).await {
         Ok(Ok(())) => StatusCode::NO_CONTENT,
         Ok(Err(status)) => status,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
@@ -526,7 +562,7 @@ impl OfferPolicy {
                 record.device == approver.0 && record.audience == self.audience
             })
             || reservations.is_replaced_device(self.audience, approver.0)
-            || reservations.has_pending_rotation(self.audience, approver.0)
+            || reservations.has_unissued_rotation(self.audience, approver.0)
             || reservations.contains_device(self.audience, device)
         {
             return Err(StatusCode::CONFLICT);
@@ -571,10 +607,31 @@ impl OfferPolicy {
                         deadline: rotation.authority_deadline(),
                         member_valid_until: rotation.member_valid_until(),
                         policy: self.rotation_policy,
-                        committed: false,
+                        state: RotationState::Prepared,
                     }),
                 },
             )
+            .map_err(reservation_error)
+    }
+
+    fn cancel_rotation(&self, request: CancelRotation) -> Result<(), StatusCode> {
+        if request.status_index >= self.status_capacity {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut reservations = self
+            .reservations
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !reservations
+            .get(request.status_index)
+            .is_some_and(|record| {
+                record.audience == self.audience && record.device == request.device
+            })
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        reservations
+            .cancel_rotation(request.status_index)
             .map_err(reservation_error)
     }
 
@@ -595,7 +652,9 @@ impl OfferPolicy {
         }
         let rotation = record
             .rotation
-            .filter(|rotation| !rotation.committed && rotation.policy == self.rotation_policy)
+            .filter(|rotation| {
+                rotation.state == RotationState::Prepared && rotation.policy == self.rotation_policy
+            })
             .ok_or(conflict)?;
         let prior = record.predecessor.ok_or(unavailable)?;
         let old = reservations.get(prior).ok_or(unavailable)?;
@@ -665,7 +724,7 @@ impl OfferPolicy {
             );
         }
         if reservations.is_replaced_device(self.audience, request.device)
-            || reservations.has_pending_rotation(self.audience, request.device)
+            || reservations.has_unissued_rotation(self.audience, request.device)
         {
             return Err(StatusCode::CONFLICT);
         }
@@ -696,6 +755,7 @@ impl OfferPolicy {
                 || reserved.device != prior.device
                 || reservations.contains_device(self.audience, request.device)
                 || reservations.is_replaced_device(self.audience, prior.device)
+                || reservations.has_unissued_rotation(self.audience, prior.device)
             {
                 return Err(StatusCode::CONFLICT);
             }
@@ -1279,6 +1339,7 @@ fn export_device_reservations(config: Config, device: [u8; 32], out: &Path) -> R
         status_bucket: config.status_bucket,
         reserved_slots,
         successor_reserved: reservations.is_replaced_device(audience, device),
+        rotation_state: reservations.rotation_state(audience, device),
     };
     stage_publication(out, &serde_json::to_vec(&report)?)
 }
@@ -1462,6 +1523,26 @@ pub async fn run() -> Result<(), Failure> {
             operator_request(
                 admin_socket,
                 "http://localhost/prepare-rotation",
+                serde_json::to_vec(&request)?,
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            Ok(())
+        }
+        Command::CancelDeviceRotation {
+            admin_socket,
+            witnessed_device,
+            status_index,
+        } => {
+            let mut device = [0; 32];
+            hex::decode_to_slice(witnessed_device, &mut device)?;
+            let request = CancelRotation {
+                device,
+                status_index,
+            };
+            operator_request(
+                admin_socket,
+                "http://localhost/cancel-rotation",
                 serde_json::to_vec(&request)?,
                 StatusCode::NO_CONTENT,
             )

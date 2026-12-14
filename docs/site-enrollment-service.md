@@ -396,8 +396,31 @@ device must redeem the offer before the preparation's authority deadline,
 which can be earlier than the approval's ten-minute maximum. It proves
 possession of its own keys. The Site allows one release of the offer and
 keeps the reservation across restart. A prepared rotation with an elapsed
-deadline cannot issue an offer. Resolve expired or undelivered transitions
-through supervised witnessed recovery. Do not edit or reuse a reservation.
+deadline cannot issue an offer.
+
+#### Recover an interrupted rotation
+
+If no offer was committed, cancel the exact prepared rotation using the
+witnessed successor thumbprint and its reserved slot.
+
+```sh
+prudent-enrollmentd cancel-device-rotation --admin-socket "$admin_socket" \
+  --witnessed-device "$new_device_thumbprint" --status-index "$unused_slot"
+```
+
+Repeating the same cancellation succeeds. The Site retains the cancelled
+slot and keys as unavailable. It releases the old device's successor
+reservation without changing signed status. If the old credential is still
+authorized, prepare a fresh rotation. If it was already withdrawn, use
+witnessed replacement with independently generated keys and a fresh slot.
+
+If the Site committed the offer, treat it as potentially delivered. Identify
+the committed successor with the private reservation report. Publish and
+confirm withdrawal of all slots for that successor, then use witnessed
+replacement with fresh keys and a fresh slot. Use the committed successor as
+the predecessor in the replacement command. This also covers a committed
+offer whose response was lost. Keep the retired device's signed withdrawal
+in effect and reverify the new correspondent on each application endpoint.
 
 ### Authorize a witnessed replacement
 
@@ -413,7 +436,8 @@ prudent-enrollmentd device-reservations --config /etc/prudent/enrollment.toml \
 
 The report lists the configured bucket URL and number, the device's reserved
 slots in numerical order, and whether a successor slot has already been
-reserved. Keep it in restricted Site records. It describes local reservations
+reserved. A device reserved through rotation also reports its state
+(`prepared`, `committed`, or `cancelled`). Keep it in restricted Site records. It describes local reservations
 and carries no status publication or proof of successful credential delivery.
 
 Publish revocation for every listed slot and confirm withdrawal in the
