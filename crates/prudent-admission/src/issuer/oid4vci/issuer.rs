@@ -195,12 +195,19 @@ pub struct OID4VCIIssuer {
     token_exchange: Arc<Mutex<()>>,
 }
 
+#[derive(Clone, Copy)]
+enum SlotUse {
+    Allocate,
+    Issue,
+    Replace,
+}
+
 fn check_enrollment_status(
     provider: &dyn StatusBucketProvider,
     issuer: &DidUri,
     reference: &StatusListRef,
     time: &DecisionTime,
-    allocating: bool,
+    usage: SlotUse,
     max_age_ms: u64,
 ) -> Result<u64, OID4VCIError> {
     let read_time = time.interval()?;
@@ -210,19 +217,21 @@ fn check_enrollment_status(
             _ => OID4VCIError::StatusUnavailable,
         },
     )?;
-    if allocating && bucket.frozen {
+    if matches!(usage, SlotUse::Allocate) && bucket.frozen {
         return Err(OID4VCIError::StatusBucketFrozen);
     }
     let deadline = bucket.deadline_with_max_age(max_age_ms);
     if deadline < bucket.valid_until && time.interval()?.latest_ms() >= deadline {
         return Err(OID4VCIError::StatusUnavailable);
     }
-    if bucket
+    let revoked = bucket
         .into_withdrawals()
         .has_revocation(reference.bucket_index)
-        .map_err(|_| OID4VCIError::StatusUnavailable)?
-    {
-        return Err(OID4VCIError::StatusSlotRevoked);
+        .map_err(|_| OID4VCIError::StatusUnavailable)?;
+    match (usage, revoked) {
+        (SlotUse::Replace, false) => return Err(OID4VCIError::PredecessorNotRevoked),
+        (SlotUse::Issue | SlotUse::Allocate, true) => return Err(OID4VCIError::StatusSlotRevoked),
+        _ => {}
     }
     Ok(deadline)
 }
@@ -234,7 +243,18 @@ impl OID4VCIIssuer {
         reference: &StatusListRef,
         time: &DecisionTime,
     ) -> Result<(), OID4VCIError> {
-        self.status_deadline(reference, time, true)?;
+        self.status_deadline(reference, time, SlotUse::Allocate)?;
+        Ok(())
+    }
+
+    /// Authorize replacement only after fresh authenticated evidence
+    /// marks the exact preceding status reference revoked.
+    pub fn check_replacement_status(
+        &self,
+        previous: &StatusListRef,
+        time: &DecisionTime,
+    ) -> Result<(), OID4VCIError> {
+        self.status_deadline(previous, time, SlotUse::Replace)?;
         Ok(())
     }
 
@@ -242,7 +262,7 @@ impl OID4VCIIssuer {
         &self,
         reference: &StatusListRef,
         time: &DecisionTime,
-        allocating: bool,
+        usage: SlotUse,
     ) -> Result<u64, OID4VCIError> {
         match &self.status_provider {
             Some(provider) => check_enrollment_status(
@@ -250,10 +270,12 @@ impl OID4VCIIssuer {
                 &self.issuer_did,
                 reference,
                 time,
-                allocating,
+                usage,
                 self.status_max_age_ms,
             ),
-            None if self.status_max_age_ms < u64::MAX => Err(OID4VCIError::StatusUnavailable),
+            None if self.status_max_age_ms < u64::MAX || matches!(usage, SlotUse::Replace) => {
+                Err(OID4VCIError::StatusUnavailable)
+            }
             None => Ok(u64::MAX),
         }
     }
@@ -265,12 +287,12 @@ impl OID4VCIIssuer {
     ) -> Result<u64, OID4VCIError> {
         #[cfg(madsim)]
         {
-            self.status_deadline(reference, time, false)
+            self.status_deadline(reference, time, SlotUse::Issue)
         }
         #[cfg(not(madsim))]
         {
             let Some(provider) = self.status_provider.clone() else {
-                return self.status_deadline(reference, time, false);
+                return self.status_deadline(reference, time, SlotUse::Issue);
             };
             let (issuer, reference, time) =
                 (self.issuer_did.clone(), reference.clone(), time.clone());
@@ -281,7 +303,7 @@ impl OID4VCIIssuer {
                     &issuer,
                     &reference,
                     &time,
-                    false,
+                    SlotUse::Issue,
                     max_age_ms,
                 )
             })
@@ -322,7 +344,7 @@ impl OID4VCIIssuer {
         if vc_valid_from_ms >= vc_valid_until_ms {
             return Err(OID4VCIError::CredentialWindowElapsed);
         }
-        let status_deadline = self.status_deadline(&status_list_ref, &time, true)?;
+        let status_deadline = self.status_deadline(&status_list_ref, &time, SlotUse::Allocate)?;
         self.pre_auth_store
             .evict_expired(time.interval()?.earliest_ms());
         let deadline = enrollment_deadline(
@@ -418,7 +440,8 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        let status_deadline = self.status_deadline(&pre_auth.status_list_ref, &time, false)?;
+        let status_deadline =
+            self.status_deadline(&pre_auth.status_list_ref, &time, SlotUse::Issue)?;
         self.access_token_store
             .evict_expired(check_offer(status_deadline)?.earliest_ms());
         let expires_at_ms = enrollment_deadline(

@@ -288,6 +288,38 @@ verifier provisioning, plus independent Rust and Go enforcement. Enrollment
 proofs, reaffirmation challenge and response, application authorization and
 offline issuance have separate entries in the inventory below.
 
+## Witnessed device replacement at one Site
+
+The stock Site operator can authorize replacement of a lost device in the
+current issuer, deployment and status bucket after independently witnessing
+fresh device keys. The operator identifies the exact prior device
+thumbprint and its assigned slot. Only an authenticated, current status
+observation showing that slot revoked can authorize its replacement.
+The Site checks the original audience and full device thumbprint against
+its private enrollment reservation and allows one distinct successor slot.
+Subsequent offers in that namespace and audience refuse the replaced keys.
+The new device uses the normal witnessed enrollment proof for fresh keys.
+The reservation does not reestablish application contact trust or move keys.
+
+The Site stores one [68-byte record](../spec/cddl/local/enrollment-reservation.cddl) per reserved index in the
+existing Site, status URL, and bucket namespace. In order, it contains the
+32-byte Admission audience, the 32-byte device thumbprint, and a
+four-byte big-endian predecessor slot. All-ones in the last field denotes
+ordinary enrollment. The reservation consumes its index across all
+audiences served by the namespace. The private namespace lock and one
+atomic durable record prevent concurrent successor forks. The supervised
+state fingerprint includes the exact reservation contents, keyed by index
+and ordered ascending. No device identifiers, predecessor links or human
+details are added to the offer, public log entry, or Member VC.
+
+Hold the protected slot records and independent state fingerprint through
+restart and restore. A reservation can remain after unsuccessful delivery.
+Do not recycle the slot or authorize a second successor for the same
+predecessor. A Site authorizes resolution using its witnessed enrollment
+process and retains the audit trail. This operator flow covers same-Site
+replacement in a single status bucket; separate application reverification
+and receiver withdrawal apply to the pilot.
+
 ## Signed scope inventory
 
 The expected binding for an operation comes from the verified request,

@@ -22,6 +22,8 @@ pub enum OID4VCIError {
     CredentialWindowNotStarted,
     #[error("the selected status slot is revoked")]
     StatusSlotRevoked,
+    #[error("the preceding device's status slot is not revoked")]
+    PredecessorNotRevoked,
     #[error("the selected status bucket is frozen")]
     StatusBucketFrozen,
     #[error("current enrollment status is unavailable")]
@@ -178,7 +180,7 @@ impl OID4VCIError {
             | AccessTokenExpired
             | CredentialWindowElapsed
             | CredentialWindowNotStarted => "invalid_token",
-            StatusSlotRevoked | StatusBucketFrozen => "invalid_grant",
+            StatusSlotRevoked | StatusBucketFrozen | PredecessorNotRevoked => "invalid_grant",
             Clock(_) | Store(_) | TokenExchangeUnavailable | StatusUnavailable => {
                 "temporarily_unavailable"
             }

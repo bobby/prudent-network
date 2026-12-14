@@ -2,13 +2,13 @@
 
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     future::IntoFuture,
     io::{self, Read, Write},
     num::NonZeroU64,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -59,6 +59,9 @@ use zeroize::{Zeroize, Zeroizing};
 mod authenticated_time;
 #[path = "federation.rs"]
 mod federation;
+#[path = "reservations.rs"]
+mod reservations;
+use reservations::{Reservation, SlotReservations};
 #[cfg(target_os = "linux")]
 #[path = "receiver_time.rs"]
 mod receiver_time;
@@ -168,6 +171,12 @@ enum Command {
         witnessed_device: String,
         #[arg(long)]
         status_index: u32,
+        /// Reserved slot of the device being replaced.
+        #[arg(long, requires = "replaces_device")]
+        replaces_status_index: Option<u32>,
+        /// Full witnessed thumbprint of the withdrawn device.
+        #[arg(long, requires = "replaces_status_index")]
+        replaces_device: Option<String>,
         #[arg(long)]
         pin_file: Option<PathBuf>,
         #[arg(long)]
@@ -214,8 +223,17 @@ struct TimeConfig {
 struct WitnessedOffer {
     device: [u8; 32],
     status_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replaces: Option<ReplacesDevice>,
     #[serde(default, deserialize_with = "read_pin")]
     pin: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReplacesDevice {
+    status_index: u32,
+    device: [u8; 32],
 }
 
 fn read_pin<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
@@ -265,8 +283,9 @@ struct OfferPolicy {
     issuer: Arc<OID4VCIIssuer>,
     clock: DecisionTimeSource,
     authenticated_clock: Option<Arc<authenticated_time::AuthenticatedClock>>,
-    slot_directory: PathBuf,
+    reservations: Mutex<SlotReservations>,
     _slot_lock: File,
+    audience: AdmissionAudience,
     scope: ScopeSet,
     lifetime_ms: u64,
     status_url: String,
@@ -329,17 +348,55 @@ impl OfferPolicy {
             .map_err(|_| unavailable)?
             .earliest_ms();
         let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
+        let mut reservations = self.reservations.lock().map_err(|_| unavailable)?;
+        if reservations.is_replaced_device(self.audience, request.device) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let predecessor = if let Some(prior) = request.replaces {
+            if prior.status_index == request.status_index
+                || prior.device == request.device
+                || prior.status_index >= self.status_capacity
+            {
+                return Err(invalid);
+            }
+            let reserved = reservations
+                .get(prior.status_index)
+                .ok_or(StatusCode::CONFLICT)?;
+            if reserved.audience != self.audience
+                || reserved.device != prior.device
+                || reservations.contains_device(self.audience, request.device)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            let old = StatusListRef::new(&self.status_url, self.status_bucket, prior.status_index)
+                .map_err(|_| invalid)?;
+            self.issuer
+                .check_replacement_status(&old, &time)
+                .map_err(offer_status)?;
+            Some(prior.status_index)
+        } else {
+            None
+        };
         self.issuer
             .check_offer_status(&reference, &time)
             .map_err(offer_status)?;
         let code = entropy().map_err(|_| unavailable)?;
-        reserve_slot(&self.slot_directory, request.status_index).map_err(|error| {
-            if error.kind() == io::ErrorKind::AlreadyExists {
-                StatusCode::CONFLICT
-            } else {
-                unavailable
-            }
-        })?;
+        reservations
+            .reserve(
+                request.status_index,
+                Reservation {
+                    audience: self.audience,
+                    device: request.device,
+                    predecessor,
+                },
+            )
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::AlreadyExists {
+                    StatusCode::CONFLICT
+                } else {
+                    unavailable
+                }
+            })?;
         self.issuer
             .generate_offer(
                 *code,
@@ -357,19 +414,11 @@ impl OfferPolicy {
 
 fn offer_status(error: OID4VCIError) -> StatusCode {
     match error {
-        OID4VCIError::StatusSlotRevoked | OID4VCIError::StatusBucketFrozen => StatusCode::CONFLICT,
+        OID4VCIError::StatusSlotRevoked
+        | OID4VCIError::StatusBucketFrozen
+        | OID4VCIError::PredecessorNotRevoked => StatusCode::CONFLICT,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
-}
-
-fn reserve_slot(directory: &Path, index: u32) -> io::Result<()> {
-    let marker = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(directory.join(index.to_string()))?;
-    marker.sync_all()?;
-    File::open(directory)?.sync_all()
 }
 
 fn slot_namespace(
@@ -492,47 +541,21 @@ fn open_status_history(
 /// independently. Operators quiesce other writers while recording or restoring it.
 fn checked_state_fingerprint(
     history: &StatusHistory,
-    directory: &Path,
+    reservations: &SlotReservations,
     namespace: [u8; 32],
     issuer_key: PubkeyThumbprint,
     audience: AdmissionAudience,
     capacity: u32,
     expected: Option<[u8; 32]>,
 ) -> Result<[u8; 32], Failure> {
-    if !(1..=MAX_BUCKET_SIZE).contains(&capacity) {
-        return Err("invalid enrollment status capacity".into());
-    }
-    let mut reservations = vec![0u8; capacity.div_ceil(8) as usize];
-    for (count, entry) in fs::read_dir(directory)?.enumerate() {
-        if count >= capacity as usize {
-            return Err("too many enrollment slot reservation entries".into());
-        }
-        let entry = entry?;
-        let name = entry.file_name();
-        let name = name.to_str().ok_or("invalid enrollment slot reservation")?;
-        let index: u32 = name
-            .parse()
-            .map_err(|_| "invalid enrollment slot reservation")?;
-        let metadata = entry.path().symlink_metadata()?;
-        if index >= capacity
-            || index.to_string() != name
-            || !metadata.is_file()
-            || metadata.len() != 0
-            || metadata.permissions().mode() & 0o077 != 0
-        {
-            return Err("invalid enrollment slot reservation".into());
-        }
-        reservations[index as usize / 8] |= 1 << (index % 8);
-    }
-
     let mut digest = Sha256::new();
-    digest.update(b"prudent-enrollment-state-v2\0");
+    digest.update(b"prudent-enrollment-state-v3\0");
     digest.update(namespace);
     digest.update(issuer_key.0);
     digest.update(audience.as_bytes());
     digest.update(capacity.to_be_bytes());
     digest.update(history.durable_fingerprint()?);
-    digest.update(reservations);
+    reservations.hash_into(&mut digest);
     let fingerprint = digest.finalize().into();
     if expected.is_some_and(|expected| fingerprint != expected) {
         return Err("enrollment state differs from the independently retained fingerprint".into());
@@ -575,13 +598,14 @@ async fn serve(
         expected_state_fingerprint.is_none(),
     )?;
     let slot_lock = lock_slot_namespace(&slot_directory)?;
+    let reservations = SlotReservations::open(&slot_directory, config.status_capacity)?;
     require_directory(&config.site_keys, 0o077)?;
     let site_keys = load_keyset(&config.site_keys)?;
     let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
     if let Some(expected) = expected_state_fingerprint {
         checked_state_fingerprint(
             &history,
-            &slot_directory,
+            &reservations,
             slot_namespace,
             site_keys.public_keys().thumbprint(),
             audience,
@@ -655,8 +679,9 @@ async fn serve(
         issuer,
         clock,
         authenticated_clock: time_poller.as_ref().map(authenticated_time::Poller::clock),
-        slot_directory,
+        reservations: Mutex::new(reservations),
         _slot_lock: slot_lock,
+        audience,
         scope,
         lifetime_ms: config.member_validity_hours * HOUR_MS,
         status_url: config.status_url,
@@ -737,12 +762,11 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
 
 async fn write_offer(
     socket: PathBuf,
-    device: [u8; 32],
-    index: u32,
+    mut request: WitnessedOffer,
     pin_file: Option<PathBuf>,
     out: PathBuf,
 ) -> Result<(), Failure> {
-    let pin = pin_file
+    request.pin = pin_file
         .as_deref()
         .map(|path| -> Result<String, Failure> {
             let bytes = read_bounded(path, MAX_PIN_BYTES + 2)?;
@@ -753,11 +777,6 @@ async fn write_offer(
             Ok(pin.to_owned())
         })
         .transpose()?;
-    let mut request = WitnessedOffer {
-        device,
-        status_index: index,
-        pin,
-    };
     let body = Zeroizing::new(serde_json::to_vec(&request)?);
     request.pin.zeroize();
     let directory = out
@@ -889,12 +908,13 @@ pub async fn run() -> Result<(), Failure> {
                 false,
             )?;
             let _slot_lock = lock_slot_namespace(&directory)?;
+            let reservations = SlotReservations::open(&directory, config.status_capacity)?;
             require_directory(&config.site_keys, 0o077)?;
             let keys = load_keyset(&config.site_keys)?;
             let history = open_status_history(&config, issuer, keys.ed25519.verifying_key())?;
             let fingerprint = checked_state_fingerprint(
                 &history,
-                &directory,
+                &reservations,
                 namespace,
                 keys.public_keys().thumbprint(),
                 audience,
@@ -960,12 +980,32 @@ pub async fn run() -> Result<(), Failure> {
             admin_socket,
             witnessed_device,
             status_index,
+            replaces_status_index,
+            replaces_device,
             pin_file,
             out,
         } => {
             let mut device = [0; 32];
             hex::decode_to_slice(witnessed_device, &mut device)?;
-            write_offer(admin_socket, device, status_index, pin_file, out).await
+            let replaces = match (replaces_status_index, replaces_device) {
+                (Some(status_index), Some(previous)) => {
+                    let mut device = [0; 32];
+                    hex::decode_to_slice(previous, &mut device)?;
+                    Some(ReplacesDevice {
+                        status_index,
+                        device,
+                    })
+                }
+                (None, None) => None,
+                _ => return Err("supply the preceding slot and device together".into()),
+            };
+            let request = WitnessedOffer {
+                device,
+                status_index,
+                replaces,
+                pin: None,
+            };
+            write_offer(admin_socket, request, pin_file, out).await
         }
     }
 }

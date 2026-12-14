@@ -335,8 +335,9 @@ prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
 ```
 
 The Site enrollment service has its own recovery fingerprint. It combines
-the authenticated status history with the reservation set and binds both to
-the configured Site keys, status namespace and slot capacity. Stop the issuer
+the authenticated status history with the exact indexed reservation records.
+It binds them to the configured Site keys, Admission audience, status
+namespace and slot capacity. Stop the issuer
 and quiesce the writers before capturing or verifying a backup. Save the
 fingerprint outside the backup. The issuer holds the slot namespace lock
 while serving. A second issuer or fingerprint command using that namespace

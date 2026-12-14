@@ -313,6 +313,28 @@ identifier. Direct enrollment needs no publication flags.
 Record device replacement and actual network acceptance using the
 [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
 
+### Authorize a witnessed replacement
+
+Publish the lost device's revocation through the configured status publisher
+and confirm withdrawal in the selected consumers. Witness the new device
+with fresh local keys, then add both replacement options to the existing
+offer command.
+
+```sh
+prudent-enrollmentd offer --admin-socket "$admin_socket" \
+  --witnessed-device "$new_device_thumbprint" --status-index "$unused_slot" \
+  --replaces-device "$old_device_thumbprint" --replaces-status-index "$old_slot" \
+  --out "$private_offer"
+```
+
+Use the same Site, deployment and bucket for this operation. The Site needs
+a current signed revocation for the exact retained reservation. It refuses a
+second successor to the old slot and retains both reservations across
+restart. Existing pre-release zero-length reservations require fresh
+provisioning in a fresh bucket namespace. Keep the prior status publication
+available for its existing credentials. Repeat correspondent verification
+on each application endpoint. [Scoped replacement contract](scoped-identity-wire.md#witnessed-device-replacement-at-one-site)
+
 ### Stage a DID document companion
 
 Run `prudent-enrollmentd sign-did-document --config site.toml --document did.json --out did.json.sig`

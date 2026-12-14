@@ -66,6 +66,16 @@ fn fixture_log_response(
     log_id: LogId,
     signer: &signed_note::Ed25519NoteSigner,
 ) -> (Vec<u8>, String) {
+    let (body, note, _) = fixture_log_entry(request, log_id, signer, None);
+    (body, note)
+}
+
+fn fixture_log_entry(
+    request: &[u8],
+    log_id: LogId,
+    signer: &signed_note::Ed25519NoteSigner,
+    prior_leaf: Option<[u8; 32]>,
+) -> (Vec<u8>, String, [u8; 32]) {
     let payload: Value = serde_json::from_slice(request).expect("public log request");
     let anchor = &payload["hashedRekordRequestV002"];
     assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
@@ -80,18 +90,27 @@ fn fixture_log_response(
     let mut leaf = Sha256::new();
     leaf.update([0]);
     leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
-    let leaf = leaf.finalize();
-    let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
+    let leaf: [u8; 32] = leaf.finalize().into();
+    let (index, root, siblings) = if let Some(prior_leaf) = prior_leaf {
+        let mut root = Sha256::new();
+        root.update([1]);
+        root.update(prior_leaf);
+        root.update(leaf);
+        (1, root.finalize().into(), vec![STANDARD.encode(prior_leaf)])
+    } else {
+        (0, leaf, vec![])
+    };
+    let text = format!("{ORIGIN}\n{}\n{}\n", index + 1, STANDARD.encode(root));
     let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
     note.add_sigs(&[signer]).expect("signed checkpoint");
     let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
     let body = serde_json::to_vec(&json!({
-        "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
+        "logIndex": index.to_string(), "logId": {"keyId": STANDARD.encode(log_id.0)},
         "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
-        "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
+        "integratedTime": "0", "inclusionProof": {"hashes": siblings, "checkpoint": {"envelope": note}},
     }))
     .expect("log response JSON");
-    (body, note)
+    (body, note, leaf)
 }
 
 #[tokio::test]
@@ -649,11 +668,14 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let log_status = status_path.clone();
     let displaced_status = root.join("displaced-status.cbor");
     let log_displaced_status = displaced_status.clone();
+    let (first_note_tx, first_note) = tokio::sync::oneshot::channel();
     let log_task = tokio::spawn(async move {
         let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
         let mut previous_request = None;
         let mut checked_note = None;
-        for attempt in 0..2 {
+        let mut first_note_tx = Some(first_note_tx);
+        let mut prior_leaf = None;
+        for attempt in 0..3 {
             let (stream, _) = listener.accept().await.expect("log connection");
             let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
             let mut headers = Vec::new();
@@ -672,14 +694,25 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
             assert!(length < 4096);
             let mut request = vec![0; length];
             stream.read_exact(&mut request).await.expect("log request");
-            if let Some(previous) = &previous_request {
+            let prior = if attempt == 2 {
+                assert_ne!(previous_request.as_ref(), Some(&request));
+                prior_leaf
+            } else {
+                None
+            };
+            if attempt == 1 {
                 assert_eq!(
-                    previous, &request,
+                    previous_request.as_ref(),
+                    Some(&request),
                     "retry must log the same credential commitment"
                 );
             }
-            let (body, note) = fixture_log_response(&request, log_id, &signer);
+            let (body, note, leaf) = fixture_log_entry(&request, log_id, &signer, prior);
             previous_request = Some(request);
+            if attempt == 1 {
+                prior_leaf = Some(leaf);
+                first_note_tx.take().unwrap().send(note.clone()).unwrap();
+            }
             if attempt == 0 {
                 fs::rename(&log_status, &log_displaced_status)
                     .expect("isolate status during logging");
@@ -969,19 +1002,19 @@ log_verifier_key = "{key}"
     let claim = MemberVC::decode_from_envelope(&bundle.envelope).unwrap();
     assert_eq!(claim.subject_pubkey_thumbprint, thumbprint);
     assert_eq!(claim.status_list_ref.bucket_index, 3);
-    let note = log_task.await.expect("synthetic log completion");
-    let checkpoint =
+    let note = first_note.await.expect("initial signed checkpoint");
+    let first_checkpoint =
         verify_signed_checkpoint(note.as_bytes(), pin.verifier_key(), Some(pin.origin()), 0)
             .unwrap();
     assert_eq!(
-        checkpoint.root_hash,
+        first_checkpoint.root_hash,
         bundle.receipt.inclusion.checkpoint.root_hash
     );
     assert_eq!(
         bundle
             .expected_leaf(context, &issuer_public, &log_id.0)
             .unwrap(),
-        checkpoint.root_hash
+        first_checkpoint.root_hash
     );
 
     drop(service);
@@ -1002,15 +1035,196 @@ log_verifier_key = "{key}"
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate.json").exists());
 
+    let (new_keys, new_device_keys) = derive_keyset_from_seed([0xCD; 32]);
+    let new_device = hex::encode(new_keys.thumbprint().as_bytes());
+    let replacement = |old_device: &str, successor: &str, slot: u32, output: &str| {
+        Command::new(BIN)
+            .args(["offer", "--admin-socket"])
+            .arg(root.join("private/admin.sock"))
+            .args([
+                "--witnessed-device",
+                successor,
+                "--status-index",
+                &slot.to_string(),
+                "--replaces-device",
+                old_device,
+                "--replaces-status-index",
+                "3",
+            ])
+            .arg("--out")
+            .arg(root.join("private").join(output))
+            .output()
+            .expect("replacement operator command")
+    };
+    let still_active = replacement(&device_hex, &new_device, 4, "replacement.json");
+    assert!(!still_active.status.success());
+    assert!(String::from_utf8_lossy(&still_active.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/replacement.json").exists());
+
     publish_status(
         &status_path,
         &did,
         &issuer_keys.ed25519,
         2,
-        0b0010_0000,
+        0b0011_0000,
+        false,
+    );
+    let wrong_predecessor = replacement(&"e3".repeat(32), &new_device, 4, "replacement.json");
+    assert!(!wrong_predecessor.status.success());
+    assert!(String::from_utf8_lossy(&wrong_predecessor.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/replacement.json").exists());
+    let authorized = replacement(&device_hex, &new_device, 4, "replacement.json");
+    assert!(
+        authorized.status.success(),
+        "{}",
+        String::from_utf8_lossy(&authorized.stderr)
+    );
+    let offer = fs::read(root.join("private/replacement.json")).unwrap();
+    // The private predecessor link is not sent in the wallet offer.
+    assert!(serde_json::from_slice::<Value>(&offer)
+        .unwrap()
+        .get("replaces")
+        .is_none());
+    let offer: CredentialOffer = serde_json::from_slice(&offer).unwrap();
+    let replacement_token = wallet
+        .post("http://localhost/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={}",
+            offer.grants.pre_authorized_code.pre_authorized_code
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replacement_token.status(), StatusCode::OK);
+    let replacement_token: TokenResponse =
+        serde_json::from_slice(&replacement_token.bytes().await.unwrap()).unwrap();
+    let replacement_response = |device: &DeviceEnrollment<'_>| {
+        let proof = device
+            .credential_request_for_deployment(
+                &replacement_token.c_nonce,
+                url::Url::parse(&offer.credential_issuer).unwrap(),
+                &audience,
+            )
+            .unwrap();
+        wallet
+            .post("http://localhost/credential")
+            .bearer_auth(&replacement_token.access_token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&proof).unwrap())
+    };
+    let old_proof = replacement_response(&enrollment).send().await.unwrap();
+    assert_eq!(old_proof.status(), StatusCode::BAD_REQUEST);
+    let replacement_device = DeviceEnrollment::new(&did, &new_device_keys);
+    let new_proof = replacement_response(&replacement_device)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new_proof.status(), StatusCode::OK);
+    let replacement_credential: CredentialResponse =
+        serde_json::from_slice(&new_proof.bytes().await.unwrap()).unwrap();
+    let replacement_credential = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(replacement_credential.credential)
+        .unwrap();
+    let replacement_bundle = LoggedEnvelope44::decode(&replacement_credential).unwrap();
+    let replacement_claim = MemberVC::decode_from_envelope(&replacement_bundle.envelope).unwrap();
+    assert_eq!(
+        replacement_claim.subject_pubkey_thumbprint,
+        new_keys.thumbprint()
+    );
+    assert_eq!(replacement_claim.status_list_ref.bucket_index, 4);
+    assert_eq!(replacement_bundle.receipt.inclusion.checkpoint.tree_size, 2);
+    let note = log_task.await.expect("synthetic log completion");
+    let checkpoint =
+        verify_signed_checkpoint(note.as_bytes(), pin.verifier_key(), Some(pin.origin()), 0)
+            .unwrap();
+    assert_eq!(
+        checkpoint.root_hash,
+        replacement_bundle.receipt.inclusion.checkpoint.root_hash
+    );
+
+    // Exercise the relying admission verifier against both authentic
+    // receipts and the same signed revocation used by the issuer.
+    let checkpoint_path = root.join("admission-checkpoints.sqlite");
+    let decision = || prudent_core::clock::FixedClock::new(SystemClock.now_ms()).decision();
+    CheckpointHistory::initialize(
+        &checkpoint_path,
+        &pin,
+        &first_checkpoint.note_bytes,
+        SystemClock.now_ms() / 1_000,
+    )
+    .unwrap();
+    let checkpoints = CheckpointHistory::open_existing(&checkpoint_path, pin.clone()).unwrap();
+    let right_leaf = replacement_bundle
+        .expected_leaf(context, &issuer_public, &log_id.0)
+        .unwrap();
+    checkpoints
+        .observe(note.as_bytes(), &[right_leaf], decision())
+        .unwrap();
+    let status_history = StatusHistory::open_existing(
+        &database,
+        history_id,
+        [(did.clone(), issuer_keys.ed25519.verifying_key())]
+            .into_iter()
+            .collect(),
+    )
+    .unwrap();
+    let status = prudent_admission::verifier::admission_snapshot::build_file_status_provider(
+        &status_path,
+        status_history,
+    )
+    .unwrap();
+    let relying = prudent_admission::verifier::Verifier::new(
+        vec![prudent_admission::verifier::TrustedRoot {
+            site: did.clone(),
+            root_pubkeys: issuer_public,
+        }],
+        status,
+        Arc::new(checkpoints),
+        log_id,
+    )
+    .with_admission_audience(audience);
+    let verify = |bundle| {
+        relying.verify(prudent_admission::verifier::VerifierInput::new(
+            bundle,
+            prudent_core::capability::Scope::admission("mesh.peer").unwrap(),
+            decision(),
+        ))
+    };
+    assert!(verify(replacement_bundle).is_ok());
+    assert!(matches!(
+        verify(bundle),
+        Err(prudent_admission::verifier::VerifierError::Revoked {
+            bucket_index: 3,
+            ..
+        })
+    ));
+
+    drop(restarted);
+    fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
+    fs::remove_file(root.join("private/admin.sock")).unwrap();
+    let restarted = start(root).await;
+    let (third_keys, _) = derive_keyset_from_seed([0xCE; 32]);
+    let third_device = hex::encode(third_keys.thumbprint().as_bytes());
+    let duplicate_replacement =
+        replacement(&device_hex, &third_device, 5, "duplicate-replacement.json");
+    assert!(!duplicate_replacement.status.success());
+    assert!(String::from_utf8_lossy(&duplicate_replacement.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/duplicate-replacement.json").exists());
+    let retired_key = run_offer(root, &device_hex, 5, "retired-device.json");
+    assert!(!retired_key.status.success());
+    assert!(String::from_utf8_lossy(&retired_key.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/retired-device.json").exists());
+
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        3,
+        0b0011_0000,
         true,
     );
-    let frozen = run_offer(root, &device_hex, 4, "frozen.json");
+    let frozen = run_offer(root, &third_device, 6, "frozen.json");
     assert!(!frozen.status.success());
     assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
 
@@ -1050,9 +1264,18 @@ log_verifier_key = "{key}"
         .unwrap()
         .unwrap()
         .path();
-    let reservation = namespace.join("3");
-    let retained_reservation = root.join("private/slot-3");
-    assert!(reservation.is_file(), "the witnessed offer reserved slot 3");
+    let reservation = namespace.join("4");
+    let retained_reservation = root.join("private/slot-4");
+    assert!(
+        reservation.is_file(),
+        "the replacement offer reserved slot 4"
+    );
+    let original_reservation = fs::read(&reservation).unwrap();
+    let mut substituted = original_reservation.clone();
+    substituted[32] ^= 1;
+    fs::write(&reservation, substituted).unwrap();
+    assert!(!state_fingerprint(root, Some(approved)).status.success());
+    fs::write(&reservation, original_reservation).unwrap();
     fs::rename(&reservation, &retained_reservation).unwrap();
     let older = state_fingerprint(root, None);
     assert!(
@@ -1073,7 +1296,7 @@ log_verifier_key = "{key}"
     assert!(state_fingerprint(root, Some(approved)).status.success());
     fs::write(&status_path, initial_snapshot).expect("put older signed status back");
     let _restored = start_checked(root, Some(approved)).await;
-    let rollback = run_offer(root, &device_hex, 4, "roll-back.json");
+    let rollback = run_offer(root, &third_device, 6, "roll-back.json");
     assert!(!rollback.status.success());
     assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));
 }
