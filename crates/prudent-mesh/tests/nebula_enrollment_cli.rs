@@ -489,6 +489,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(
             String::from_utf8_lossy(&rejected.stderr).contains("private, absolute operator socket")
         );
+        // Prior point-clock checks recorded a durable observation floor.
+        // Let the next synthetic interval's lower bound reach that floor.
+        sleep(Duration::from_millis(SYNTHETIC_TIME_HALF_WIDTH_MS + 50));
         let operator = synthetic_time_endpoint(&socket, 0);
         checked(run_with_time());
         operator.join().unwrap();
@@ -1072,6 +1075,9 @@ impl Drop for HttpsAuthority {
 const SIGNER_TIME_MAX_WIDTH_MS: u64 = if cfg!(target_os = "linux") { 1_000 } else { 0 };
 
 #[cfg(target_os = "linux")]
+const SYNTHETIC_TIME_HALF_WIDTH_MS: u64 = 250;
+
+#[cfg(target_os = "linux")]
 fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::JoinHandle<()> {
     use std::{io::Read, num::NonZeroU64, os::unix::net::UnixListener};
 
@@ -1097,7 +1103,11 @@ fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::Join
             .checked_add_signed(utc_offset_ms)
             .unwrap();
         let anchor = LocalTimeObservation::from_anchor(RoughtimeAnchor {
-            received: TimeInterval::new(utc - 250, utc + 250).unwrap(),
+            received: TimeInterval::new(
+                utc - SYNTHETIC_TIME_HALF_WIDTH_MS,
+                utc + SYNTHETIC_TIME_HALF_WIDTH_MS,
+            )
+            .unwrap(),
             received_at_ms: at,
             oldest_at_ms: at,
             policy: HoldoverPolicy {
