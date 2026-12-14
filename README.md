@@ -2,7 +2,12 @@
 
 Federated, partition-tolerant, post-quantum-aware admission control for sovereign mesh networks. Composes with [Nebula](https://github.com/slackhq/nebula), [Yggdrasil](https://yggdrasil-network.github.io/), [MeshCore](https://meshcore.dev/), and [Tor v3](https://www.torproject.org/) rather than replacing them.
 
-**Status:** Pre-release. The workspace includes admission libraries, the native mesh and L2 daemons, experimental consumer adapters, and an independent Go conformance implementation for selected artifacts. See [readiness and evidence](docs/readiness.md) for tested behavior and remaining deployment gates.
+**Status:** Pre-release. The workspace includes admission libraries, the
+native mesh and L2 daemons, experimental consumer adapters, and an
+independent Go conformance peer for selected artifacts. The approved
+Nebula and SimpleX pilot has synthetic lab evidence. Physical deployment
+and independent review remain open. See [readiness and evidence](docs/readiness.md)
+for current results and reproduction commands.
 
 ## What this is
 

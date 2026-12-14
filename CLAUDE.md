@@ -85,6 +85,11 @@ must have valid notBefore dates; pure verification runs under madsim too. See
 `docs/tls-key-delegation.md`; independent review #65/#77, other consumer profiles
 #79 and time/session/application guarantees remain separate gates.
 
+Use the [readiness matrix](docs/readiness.md) to verify any implementation or
+deployment claim before updating contributor guidance. Library, daemon, upstream
+consumer, independent conformance and physical evidence have separate gates.
+The [field runbook](docs/pilot-operator-runbook.md) defines the selected trial.
+
 ## Document Map
 
 | File | Role | Read when… |

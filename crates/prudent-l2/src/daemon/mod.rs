@@ -7,8 +7,9 @@
 //! seal-open loops + the control-plane emit tick (`daemon::datapath`),
 //! verifying control frames against the [`peers`] directory. `export_pubkeys_block`
 //! backs the `export-pubkeys` subcommand that builds a `peers_file`. The
-//! batman-adv genl TT resolver (client-MAC→originator for client-behind-node
-//! unicast) is the still-deferred **Gate V4** work.
+//! batman-adv resolver reads the translation table through `batctl` and
+//! resolves client-behind-node unicast to the owning originator. A real
+//! roaming and convergence exercise remains **Gate V4** work.
 
 #![cfg(all(unix, not(madsim)))]
 
