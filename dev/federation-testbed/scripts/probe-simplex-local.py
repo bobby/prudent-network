@@ -14,9 +14,10 @@ from simplex_egress import verify_approved_egress
 from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
-    CHAT_API_PORT, check_disconnected, checked_assets, connect_contacts, exchange, open_chat, relay, require,
-    reject_other_contact_code, verify_contact, verify_direct_pq_ratchet, verify_group_removal, verify_group_separation,
-    verify_group_sender_attribution, verify_transfer,
+    CHAT_API_PORT, SEPARATE_PRIVATE_GROUP, check_disconnected, checked_assets, connect_contacts, exchange, has_message,
+    open_chat, private_group_pq_ratchet, relay, require, reject_other_contact_code, verify_contact,
+    verify_direct_pq_ratchet, verify_group_removal, verify_group_separation, verify_group_sender_attribution,
+    verify_transfer,
 )
 
 
@@ -32,13 +33,15 @@ def conduct(directory, assets, group_check, restart_check):
             nodes.append(carol_node)
         check_disconnected(nodes)
         relay_stack = stack.enter_context(ExitStack())
+        alice_stack = stack.enter_context(ExitStack())
         bob_stack = stack.enter_context(ExitStack())
         smp = relay(relay_stack, relay_node, smp_binary, directory, "smp", "192.0.2.1", 5223)
         xftp = relay(relay_stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
-        alice = open_chat(stack, alice_node, directory, chat, "Alice", smp, xftp)
+        alice = open_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
         bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
         if group_check:
-            carol = open_chat(stack, carol_node, directory, chat, "Carol", smp, xftp)
+            carol_stack = stack.enter_context(ExitStack())
+            carol = open_chat(carol_stack, carol_node, directory, chat, "Carol", smp, xftp)
             carol.ready()
         alice.ready()
         bob.ready()
@@ -85,7 +88,10 @@ def conduct(directory, assets, group_check, restart_check):
             report["group_sender_attribution"] = sender_attribution
         if restart_check:
             prior_code = alice.command("/code Bob")["connectionCode"]
+            alice_stack.close()
             bob_stack.close()
+            if group_check:
+                carol_stack.close()
             relay_stack.close()
             listeners = run(*namespace(relay_node, "ss", "-H", "-lnt"))
             require(not any(f":{port} " in listeners for port in (5223, 5443)),
@@ -96,6 +102,8 @@ def conduct(directory, assets, group_check, restart_check):
             resumed_xftp = relay(relay_stack, relay_node, xftp_binary, directory,
                                  "xftp", "192.0.2.1", 5443, restart=True)
             require((smp, xftp) == (resumed_smp, resumed_xftp), "relay identities changed on restart")
+            alice = open_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
+            alice.ready()
             restarted_bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
             restarted_bob.ready()
             require(alice.command("/code Bob")["connectionCode"] == prior_code
@@ -103,6 +111,7 @@ def conduct(directory, assets, group_check, restart_check):
                     "the existing contact changed on restart")
             exchange(alice, restarted_bob, "Bob", "synthetic-text-after-restart-alpha")
             exchange(restarted_bob, alice, "Alice", "synthetic-text-after-restart-beta")
+            resumed_ratchet = verify_direct_pq_ratchet(alice, restarted_bob, "Alice", "Bob")
             for name in ("synthetic-transfer.bin", "received-transfer.bin"):
                 (directory / name).unlink()
             resumed_bytes, _ = verify_transfer(directory, alice, restarted_bob, "Bob")
@@ -111,8 +120,20 @@ def conduct(directory, assets, group_check, restart_check):
                 "existing_contact_code_preserved": True,
                 "relay_identities_preserved": True,
                 "direct_messages_received": 2,
+                "direct_reported_pq_ratchet": resumed_ratchet,
                 "xftp_bytes_verified": resumed_bytes,
             }
+            if group_check:
+                carol = open_chat(carol_stack, carol_node, directory, chat, "Carol", smp, xftp)
+                carol.ready()
+                private = f"#{SEPARATE_PRIVATE_GROUP}"
+                for sender, receiver, tag in ((alice, carol, "alpha"), (carol, alice, "beta")):
+                    message = f"synthetic-private-after-restart-{tag}"
+                    sender.command(f"{private} {message}")
+                    receiver.event("newChatItems", lambda event: has_message(event, message))
+                report["restart_recovery"]["sampled_group_pair_reported_pq_ratchet"] = private_group_pq_ratchet(
+                    alice, carol, private, "Alice", "Carol",
+                )
         return report
 
 

@@ -57,6 +57,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
                 "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
             },
+            "simplex_profiles": {
+                site: {"direct": "require-pq", "private-group": "observe"} for site in ("a", "b")
+            },
             "artifacts": {
                 target: {component: {"release": "private-release-tag", "runtime_version": "private running version",
                                      "sha256": hashlib.sha256(component.encode()).hexdigest()}
@@ -328,9 +331,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(row, {"observed": None, "evidence": None})
                 row.update(observed=self.candidate["artifacts"][target][component].copy(), evidence="ev-9501")
         self.write_artifacts()
+        worksheet = self.invoke("simplex-worksheet", *approved)
+        self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
+        self.simplex = json.loads(worksheet.stdout)
+        self.simplex_file = self.directory / "simplex-observations.json"
+        self.assertEqual(self.simplex["approval_sha256"], approval)
+        for surfaces in self.simplex["sites"].values():
+            for surface, phases in surfaces.items():
+                for row in phases.values():
+                    self.assertEqual(row, {"endpoint_states": None, "evidence": None})
+                    row.update(endpoint_states={
+                        "first": {"send": "on", "receive": "on"},
+                        "second": {"send": "on", "receive": "on" if surface == "direct" else "unreported"},
+                    }, evidence="ev-9603")
+        self.write_simplex()
         options = (
             *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
-            "--artifact-results", self.artifact_file,
+            "--artifact-results", self.artifact_file, "--simplex-results", self.simplex_file,
             "--delivery-results", delivery.results_file, "--withdrawal-results", withdrawal.results_file,
             "--snapshot", withdrawal.snapshot,
             "--publisher", withdrawal.publisher, "--prudent-meshd", withdrawal.verifier,
@@ -347,6 +364,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def write_artifacts(self):
         self.artifact_file.write_text(json.dumps(self.artifacts))
 
+    def write_simplex(self):
+        self.simplex_file.write_text(json.dumps(self.simplex))
+
     def test_review_checks_all_evidence_and_preserves_redaction(self):
         options, delivery, withdrawal = self.prepare_review()
         result = self.invoke("review", *options)
@@ -361,6 +381,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
         self.assertEqual(summary["artifacts"]["pass"],
                          sum(len(components) for components in self.candidate["artifacts"].values()))
+        self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
+        self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 4)
+        self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
@@ -534,6 +557,40 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("artifact results do not refer to the jointly approved pilot run", result.stderr)
+
+    def test_review_rejects_one_direction_downgrade_after_restart(self):
+        options, _, _ = self.prepare_review()
+        phases = self.simplex["sites"]["a"]["direct"]
+        phases["after-restart"]["endpoint_states"]["second"]["receive"] = "off"
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        self.assertFalse(report["simplex"]["simplex_profile_checks_pass"])
+        self.assertEqual(report["simplex"]["surfaces"]["direct"]["mixed"], 1)
+        self.assertEqual(report["simplex"]["surfaces"]["direct"]["pq-gap"], 1)
+        self.assertNotIn("ev-9603", result.stdout + result.stderr)
+        self.assertNotIn("endpoint_states", result.stdout + result.stderr)
+
+    def test_review_requires_observation_even_for_observe_policy(self):
+        options, _, _ = self.prepare_review()
+        self.simplex["sites"]["b"]["private-group"]["before-restart"] = {"endpoint_states": None, "evidence": None}
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        counts = json.loads(result.stdout)["simplex"]["surfaces"]["private-group"]
+        self.assertEqual(counts["missing"], 1)
+        self.assertEqual(counts["pq-gap"], 0)
+
+    def test_review_rejects_mixed_run_simplex_results(self):
+        options, _, _ = self.prepare_review()
+        self.simplex["approval_sha256"] = "99" * 32
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("SimpleX results do not refer to the jointly approved pilot run", result.stderr)
 
     def test_review_rejects_route_observation_longer_than_measured_overlap(self):
         options, delivery, _ = self.prepare_review()

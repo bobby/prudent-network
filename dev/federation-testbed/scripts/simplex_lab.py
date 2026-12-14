@@ -365,9 +365,19 @@ def create_private_group(owner, name, members):
     return group, member_group_ids, joined_members
 
 
+SEPARATE_PRIVATE_GROUP = "SeparatePrivateGroup"
+
+
+def private_group_pq_ratchet(first, second, group, first_name, second_name):
+    return reported_pq_ratchet(
+        first.command(f"/info {group} @{second_name}")["member"]["activeConn"],
+        second.command(f"/info {group} @{first_name}")["member"]["activeConn"],
+    )
+
+
 def verify_group_separation(alice, bob, carol, *, relay_directory):
     control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
-    private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
+    private, private_ids, _ = create_private_group(alice, SEPARATE_PRIVATE_GROUP, ((carol, "Carol"),))
     outbound = "synthetic-private-group-only-outbound"
     reply = "synthetic-private-group-only-reply"
     alice.command(f"{private} {outbound}")
@@ -375,11 +385,7 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
     carol.command(f"/_send #{private_ids['Carol']} text {reply}")
     alice.event("newChatItems", lambda event: has_message(event, reply))
 
-    private_connections = (
-        alice.command(f"/info {private} @Carol")["member"]["activeConn"],
-        carol.command(f"/info {private} @Alice")["member"]["activeConn"],
-    )
-    private_ratchet = reported_pq_ratchet(*private_connections)
+    private_ratchet = private_group_pq_ratchet(alice, carol, private, "Alice", "Carol")
 
     # The direct connection and a different private group both remain live.
     bob.command(f"/j {private}", expect_rejection=True)
