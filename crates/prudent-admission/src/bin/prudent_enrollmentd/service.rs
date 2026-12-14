@@ -78,12 +78,12 @@ enum Command {
     Serve {
         #[arg(long)]
         config: PathBuf,
-        /// Require an independently retained status history after a supervised restore.
+        /// Require the independently retained issuer state after a supervised restore.
         #[arg(long, value_parser = parse_fingerprint)]
-        expected_status_fingerprint: Option<[u8; 32]>,
+        expected_state_fingerprint: Option<[u8; 32]>,
     },
-    /// Read or compare the authenticated status history without serving enrollment.
-    StatusHistoryFingerprint {
+    /// Read or compare status history and slot reservations without serving enrollment.
+    EnrollmentStateFingerprint {
         #[arg(long)]
         config: PathBuf,
         #[arg(long, value_parser = parse_fingerprint)]
@@ -316,20 +316,24 @@ fn slot_namespace(
     issuer: &DidUri,
     url: &str,
     bucket: u32,
-) -> Result<PathBuf, Failure> {
+    initialize: bool,
+) -> Result<(PathBuf, [u8; 32]), Failure> {
     require_directory(root, 0o077)?;
     let scope = serde_json::to_vec(&(issuer.as_str(), url, bucket))?;
-    let directory = root.join(hex::encode(Sha256::digest(scope)));
-    match fs::create_dir(&directory) {
-        Ok(()) => {
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-            File::open(root)?.sync_all()?;
+    let namespace: [u8; 32] = Sha256::digest(scope).into();
+    let directory = root.join(hex::encode(namespace));
+    if initialize {
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+                File::open(root)?.sync_all()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
     }
     require_directory(&directory, 0o077)?;
-    Ok(directory)
+    Ok((directory, namespace))
 }
 
 fn require_directory(path: &Path, forbidden: u32) -> io::Result<()> {
@@ -389,7 +393,7 @@ async fn serve_time(config: TimeConfig, path: PathBuf) -> Result<(), Failure> {
 fn parse_fingerprint(input: &str) -> Result<[u8; 32], &'static str> {
     let mut fingerprint = [0; 32];
     hex::decode_to_slice(input, &mut fingerprint)
-        .map_err(|_| "expected a 32-byte status history fingerprint")?;
+        .map_err(|_| "expected a 32-byte enrollment state fingerprint")?;
     Ok(fingerprint)
 }
 
@@ -408,20 +412,59 @@ fn open_status_history(
     )?)
 }
 
-fn checked_fingerprint(
+/// Compare the issuer's exact status history and reservations with a copy held
+/// independently. Operators quiesce other writers while recording or restoring it.
+fn checked_state_fingerprint(
     history: &StatusHistory,
+    directory: &Path,
+    namespace: [u8; 32],
+    issuer_key: PubkeyThumbprint,
+    capacity: u32,
     expected: Option<[u8; 32]>,
 ) -> Result<[u8; 32], Failure> {
-    let fingerprint = history.durable_fingerprint()?;
+    if !(1..=MAX_BUCKET_SIZE).contains(&capacity) {
+        return Err("invalid enrollment status capacity".into());
+    }
+    let mut reservations = vec![0u8; capacity.div_ceil(8) as usize];
+    for (count, entry) in fs::read_dir(directory)?.enumerate() {
+        if count >= capacity as usize {
+            return Err("too many enrollment slot reservation entries".into());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("invalid enrollment slot reservation")?;
+        let index: u32 = name
+            .parse()
+            .map_err(|_| "invalid enrollment slot reservation")?;
+        let metadata = entry.path().symlink_metadata()?;
+        if index >= capacity
+            || index.to_string() != name
+            || !metadata.is_file()
+            || metadata.len() != 0
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err("invalid enrollment slot reservation".into());
+        }
+        reservations[index as usize / 8] |= 1 << (index % 8);
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(b"prudent-enrollment-state-v1\0");
+    digest.update(namespace);
+    digest.update(issuer_key.0);
+    digest.update(capacity.to_be_bytes());
+    digest.update(history.durable_fingerprint()?);
+    digest.update(reservations);
+    let fingerprint = digest.finalize().into();
     if expected.is_some_and(|expected| fingerprint != expected) {
-        return Err("status history differs from the independently retained fingerprint".into());
+        return Err("enrollment state differs from the independently retained fingerprint".into());
     }
     Ok(fingerprint)
 }
 
 async fn serve(
     config: Config,
-    expected_status_fingerprint: Option<[u8; 32]>,
+    expected_state_fingerprint: Option<[u8; 32]>,
 ) -> Result<(), Failure> {
     let issuer = DidUri::new(&config.issuer_did)?;
     let scope = ScopeSet::from_strings([&config.member_scope])?;
@@ -432,17 +475,25 @@ async fn serve(
     }
     https_url(&config.status_url)?;
     let status_reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
-    let slot_directory = slot_namespace(
+    let (slot_directory, slot_namespace) = slot_namespace(
         &config.slot_directory,
         &issuer,
         &config.status_url,
         config.status_bucket,
+        expected_state_fingerprint.is_none(),
     )?;
     require_directory(&config.site_keys, 0o077)?;
     let site_keys = load_keyset(&config.site_keys)?;
     let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
-    if let Some(expected) = expected_status_fingerprint {
-        checked_fingerprint(&history, Some(expected))?;
+    if let Some(expected) = expected_state_fingerprint {
+        checked_state_fingerprint(
+            &history,
+            &slot_directory,
+            slot_namespace,
+            site_keys.public_keys().thumbprint(),
+            config.status_capacity,
+            Some(expected),
+        )?;
     }
     let time_poller = config
         .authenticated_time
@@ -665,15 +716,31 @@ pub async fn run() -> Result<(), Failure> {
     match Cli::parse().command {
         Command::Serve {
             config,
-            expected_status_fingerprint,
-        } => serve(read_config(&config)?, expected_status_fingerprint).await,
-        Command::StatusHistoryFingerprint { config, expected } => {
+            expected_state_fingerprint,
+        } => serve(read_config(&config)?, expected_state_fingerprint).await,
+        Command::EnrollmentStateFingerprint { config, expected } => {
             let config: Config = read_config(&config)?;
             let issuer = DidUri::new(&config.issuer_did)?;
+            https_url(&config.status_url)?;
+            let (directory, namespace) = slot_namespace(
+                &config.slot_directory,
+                &issuer,
+                &config.status_url,
+                config.status_bucket,
+                false,
+            )?;
             require_directory(&config.site_keys, 0o077)?;
-            let key = load_keyset(&config.site_keys)?.ed25519.verifying_key();
-            let history = open_status_history(&config, issuer, key)?;
-            println!("{}", hex::encode(checked_fingerprint(&history, expected)?));
+            let keys = load_keyset(&config.site_keys)?;
+            let history = open_status_history(&config, issuer, keys.ed25519.verifying_key())?;
+            let fingerprint = checked_state_fingerprint(
+                &history,
+                &directory,
+                namespace,
+                keys.public_keys().thumbprint(),
+                config.status_capacity,
+                expected,
+            )?;
+            println!("{}", hex::encode(fingerprint));
             Ok(())
         }
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,

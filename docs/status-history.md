@@ -303,22 +303,24 @@ prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
   --expected "$approved_status_history_fingerprint"
 ```
 
-For the stock Site enrollment service, use its own configuration and issuer
-pin to record and compare the fingerprint. During supervised recovery, pass
-the independently retained value when bringing the service back. The service
-checks the history before starting refresh or opening either enrollment socket.
+The Site enrollment service has its own recovery fingerprint. It combines
+the authenticated status history with the reservation set and binds both to
+the configured Site keys, status namespace and slot capacity. Stop the issuer
+and quiesce the writers before capturing or verifying a backup. Save the
+fingerprint outside the backup.
 
 ```bash
-prudent-enrollmentd status-history-fingerprint --config /etc/prudent/enrollment.toml
-prudent-enrollmentd status-history-fingerprint --config /etc/prudent/enrollment.toml \
-  --expected "$approved_status_history_fingerprint"
+prudent-enrollmentd enrollment-state-fingerprint --config /etc/prudent/enrollment.toml
+prudent-enrollmentd enrollment-state-fingerprint --config /etc/prudent/enrollment.toml \
+  --expected "$approved_enrollment_state_fingerprint"
 prudent-enrollmentd serve --config /etc/prudent/enrollment.toml \
-  --expected-status-fingerprint "$approved_status_history_fingerprint"
+  --expected-state-fingerprint "$approved_enrollment_state_fingerprint"
 ```
 
-Use the expected value for that restore. Ordinary refresh advances the history
-and changes its fingerprint. Retain a new value and backup from the same
-quiesced state before the next recovery drill.
+The service compares both restored stores before binding either socket.
+Record a new fingerprint and backup after the issuer accepts another
+publication or reserves another slot. Keep each backup with the independent
+fingerprint for that recovery point.
 
 For the first witnessed Nebula projection after a restore, supply both
 `--expected-status-fingerprint` and `--expected-checkpoint-fingerprint` to

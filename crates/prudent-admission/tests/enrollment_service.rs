@@ -68,7 +68,7 @@ fn launch(root: &Path, expected: Option<&str>) -> Server {
         .args(["serve", "--config"])
         .arg(root.join("config.toml"));
     if let Some(expected) = expected {
-        command.args(["--expected-status-fingerprint", expected]);
+        command.args(["--expected-state-fingerprint", expected]);
     }
     Server(command.stdin(Stdio::null()).spawn().expect("start service"))
 }
@@ -94,17 +94,31 @@ async fn start_checked(root: &Path, expected: Option<&str>) -> Server {
     server
 }
 
-fn status_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Output {
+fn state_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Output {
     let mut command = Command::new(BIN);
     command
-        .args(["status-history-fingerprint", "--config"])
+        .args(["enrollment-state-fingerprint", "--config"])
         .arg(root.join("config.toml"));
     if let Some(expected) = expected {
         command.args(["--expected", expected]);
     }
-    command
-        .output()
-        .expect("read enrollment status history fingerprint")
+    command.output().expect("read enrollment state fingerprint")
+}
+
+async fn require_restore_refusal(root: &Path, expected: &str) {
+    let mut rejected = launch(root, Some(expected));
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exit) = rejected.0.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the enrollment service must decline to start with older state");
+    assert!(!exit.success());
+    assert!(!root.join("wallet/wallet.sock").exists() && !root.join("private/admin.sock").exists());
 }
 
 fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process::Output {
@@ -514,7 +528,7 @@ log_verifier_key = "{key}"
     drop(restarted);
     fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
     fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
-    let approved = status_fingerprint(root, None);
+    let approved = state_fingerprint(root, None);
     assert!(approved.status.success());
     let approved = std::str::from_utf8(&approved.stdout).unwrap().trim();
     assert_eq!(hex::decode(approved).unwrap().len(), 32);
@@ -523,29 +537,45 @@ log_verifier_key = "{key}"
     let restored = config.replace(database.to_str().unwrap(), older_database.to_str().unwrap());
     assert_ne!(config, restored);
     fs::write(&config_path, restored).unwrap();
-    let old = status_fingerprint(root, None);
+    let old = state_fingerprint(root, None);
     assert!(old.status.success(), "the old database is valid on its own");
     assert_ne!(std::str::from_utf8(&old.stdout).unwrap().trim(), approved);
-    let rejected = status_fingerprint(root, Some(approved));
+    let rejected = state_fingerprint(root, Some(approved));
     assert!(!rejected.status.success() && rejected.stdout.is_empty());
     assert!(
         String::from_utf8_lossy(&rejected.stderr).contains("independently retained fingerprint")
     );
 
-    let mut rejected = launch(root, Some(approved));
-    let exit = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(exit) = rejected.0.try_wait().unwrap() {
-                break exit;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("the enrollment service must decline to start with the older history");
-    assert!(!exit.success());
-    assert!(!root.join("wallet/wallet.sock").exists() && !root.join("private/admin.sock").exists());
+    require_restore_refusal(root, approved).await;
     fs::write(&config_path, config).unwrap();
+
+    let namespace = fs::read_dir(root.join("slots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let reservation = namespace.join("3");
+    let retained_reservation = root.join("private/slot-3");
+    assert!(reservation.is_file(), "the witnessed offer reserved slot 3");
+    fs::rename(&reservation, &retained_reservation).unwrap();
+    let older = state_fingerprint(root, None);
+    assert!(
+        older.status.success(),
+        "the earlier reservation set is valid on its own"
+    );
+    assert_ne!(std::str::from_utf8(&older.stdout).unwrap().trim(), approved);
+    require_restore_refusal(root, approved).await;
+    fs::rename(&retained_reservation, &reservation).unwrap();
+    let alias = namespace.join("03");
+    fs::write(&alias, []).unwrap();
+    let malformed = state_fingerprint(root, None);
+    assert!(!malformed.status.success());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("invalid enrollment slot reservation")
+    );
+    fs::remove_file(alias).unwrap();
+    assert!(state_fingerprint(root, Some(approved)).status.success());
     fs::write(&status_path, initial_snapshot).expect("put older signed status back");
     let _restored = start_checked(root, Some(approved)).await;
     let rollback = run_offer(root, &device_hex, 4, "roll-back.json");

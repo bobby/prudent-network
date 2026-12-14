@@ -60,6 +60,12 @@ for retry within its existing deadlines. Preserve the slot directory and
 status history in the Site's protected backups. A reserved slot remains
 reserved after a failed offer or service restart.
 
+The status history and private slot directory form one issuer recovery set.
+Capture their [enrollment state fingerprint](status-history.md#check-status-history-during-supervised-recovery)
+with the service stopped and keep it outside the backup. During supervised
+restore, require the recorded value on startup before accepting another offer.
+The check covers the reserved slots even when their status bits are clear.
+
 To refresh this bucket directly from its configured HTTPS URL, replace
 `status_snapshot` with an absolute TLS root path:
 
