@@ -47,7 +47,9 @@ pub mod bundle {
 pub mod engine;
 pub mod error;
 pub mod fetcher;
+pub mod publication;
 
 pub use engine::{discover_chain, MAX_DISCOVERY_FETCHES};
 pub use error::DiscoveryError;
 pub use fetcher::{BundleFetcher, HttpsBundleFetcher, InMemoryBundleFetcher};
+pub use publication::PublicationCache;

@@ -34,7 +34,7 @@ use prudent_core::credentials::{
     DidUri, XSiteTrustBundle,
 };
 
-use crate::did_resolver::{fetch::did_web_to_url, DidResolver};
+use crate::did_resolver::{fetch::did_web_to_url, DidResolver, ResolverError};
 
 use super::error::DiscoveryError;
 
@@ -93,9 +93,14 @@ impl BundleFetcher for HttpsBundleFetcher {
         if !self.permitted_sites.contains(did) {
             return Err(DiscoveryError::BundleSiteUnconfigured { did: did.clone() });
         }
-        let resolver_error = |source| DiscoveryError::Resolver {
-            did: did.clone(),
-            source,
+        let resolver_error = |source| match source {
+            ResolverError::PublicationUnavailable => {
+                DiscoveryError::PublicationUnavailable { did: did.clone() }
+            }
+            source => DiscoveryError::Resolver {
+                did: did.clone(),
+                source,
+            },
         };
         let origin = did_web_to_url(did.as_str()).map_err(resolver_error)?;
         let document = self
@@ -112,9 +117,14 @@ impl BundleFetcher for HttpsBundleFetcher {
             .resolver
             .get_bounded(url, MAX_BUNDLE_PAYLOAD)
             .await
-            .map_err(|error| DiscoveryError::Http {
-                did: did.clone(),
-                message: error.to_string(),
+            .map_err(|error| match error {
+                ResolverError::PublicationUnavailable => {
+                    DiscoveryError::PublicationUnavailable { did: did.clone() }
+                }
+                error => DiscoveryError::Http {
+                    did: did.clone(),
+                    message: error.to_string(),
+                },
             })?;
         let bundle = XSiteTrustBundle::decode_payload(&wire).map_err(|source| {
             DiscoveryError::BundleDecode {

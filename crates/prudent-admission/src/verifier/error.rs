@@ -49,6 +49,12 @@ pub enum VerifierError {
         #[source]
         source: crate::discovery::DiscoveryError,
     },
+    /// The publication cache could not check the complete path.
+    #[error("federation path cache could not be checked: {0}")]
+    ChainPublicationCache(#[source] crate::discovery::DiscoveryError),
+    /// Every publication observation came from cache.
+    #[error("federation admission requires at least one live publication")]
+    NoLiveChainPublication,
     /// The expected Site did not publish the exact presented carrier.
     #[error("federation link {hop} is absent from its current Site publication")]
     ChainPublicationMismatch { hop: usize },

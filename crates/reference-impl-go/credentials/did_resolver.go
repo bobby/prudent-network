@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -26,11 +28,12 @@ const (
 )
 
 var (
-	ErrDIDOrigin           = errors.New("invalid DID service origin")
-	ErrDIDFetch            = errors.New("DID discovery fetch failed")
-	ErrDIDResponseTooLarge = errors.New("DID discovery response exceeds its size limit")
-	ErrDIDBundleService    = errors.New("missing XSiteTrustBundle service")
-	ErrDIDSiteUnconfigured = errors.New("Site is not configured for trust bundle discovery")
+	ErrDIDOrigin              = errors.New("invalid DID service origin")
+	ErrDIDFetch               = errors.New("DID discovery fetch failed")
+	ErrPublicationUnavailable = errors.New("publication is temporarily unavailable")
+	ErrDIDResponseTooLarge    = errors.New("DID discovery response exceeds its size limit")
+	ErrDIDBundleService       = errors.New("missing XSiteTrustBundle service")
+	ErrDIDSiteUnconfigured    = errors.New("Site is not configured for trust bundle discovery")
 )
 
 type ResolvedDIDDocument struct {
@@ -256,9 +259,12 @@ func (r *DIDResolver) get(ctx context.Context, target url.URL, limit int) ([]byt
 	request.Header.Set("Accept-Encoding", "identity")
 	response, err := r.client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrDIDFetch, err)
+		return nil, didTransferError(err)
 	}
 	defer response.Body.Close()
+	if response.StatusCode >= 502 && response.StatusCode <= 504 {
+		return nil, ErrPublicationUnavailable
+	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return nil, fmt.Errorf("%w: HTTP status %d", ErrDIDFetch, response.StatusCode)
 	}
@@ -267,10 +273,23 @@ func (r *DIDResolver) get(ctx context.Context, target url.URL, limit int) ([]byt
 	}
 	body, err := io.ReadAll(io.LimitReader(response.Body, int64(limit)+1))
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrDIDFetch, err)
+		return nil, didTransferError(err)
 	}
 	if len(body) > limit {
 		return nil, ErrDIDResponseTooLarge
 	}
 	return body, nil
+}
+
+func didTransferError(err error) error {
+	var network net.Error
+	if errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETUNREACH) || (errors.As(err, &network) && network.Timeout()) {
+		return ErrPublicationUnavailable
+	}
+	var target *url.Error
+	if errors.As(err, &target) {
+		err = target.Err
+	}
+	return fmt.Errorf("%w: %w", ErrDIDFetch, err)
 }

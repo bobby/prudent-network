@@ -18,8 +18,7 @@ use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
 use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{
-    x_site_trust_bundle::MAX_TCS_PER_BUNDLE, CapabilityDelta, DidUri, FederationGroup,
-    MemberCredentialDigest, MemberVC, XSiteTC,
+    CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
 };
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
@@ -31,7 +30,9 @@ use super::known_status::KnownStatusReferences;
 #[cfg(feature = "durable-status")]
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
-use crate::discovery::BundleFetcher;
+use crate::discovery::{
+    publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
+};
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
@@ -544,27 +545,75 @@ impl Verifier {
         input: VerifierInput,
         fetcher: &impl BundleFetcher,
     ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, fetcher, None).await
+    }
+
+    /// Confirm at least one link live and check the remaining publications
+    /// against fresh evidence from the same source. An observed removal or
+    /// invalid response prevents authorization.
+    pub async fn verify_with_cached_publication<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        cache: &PublicationCache<F>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, cache.source(), Some(cache))
+            .await
+    }
+
+    async fn verify_publications<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        fetcher: &F,
+        cache: Option<&PublicationCache<F>>,
+    ) -> Result<VerifiedClaim, VerifierError> {
         if input.evidence.chain.is_empty() {
             return self.verify_async(input).await;
         }
-
         input.evidence.validate_limits()?;
         self.verify_async(input.clone()).await?;
+        let mut live = false;
+        let mut carriers = Vec::with_capacity(input.evidence.chain.len());
         for (hop, link) in input.evidence.chain.iter().enumerate() {
             let issuer = XSiteTC::decode_from_envelope(&link.envelope.envelope)?.issuer;
             let carrier = link.envelope.encode()?;
-            let bundle = fetcher
-                .fetch(&issuer)
-                .await
-                .map_err(|source| VerifierError::ChainPublicationFetch { hop, source })?;
-            if bundle.issuer != issuer
-                || bundle.tcs.len() > MAX_TCS_PER_BUNDLE
-                || !bundle.tcs.iter().any(|published| *published == carrier)
+            let publication_error = |source| VerifierError::ChainPublicationFetch { hop, source };
+            if let Some(cache) = cache {
+                let start = input.time.interval()?;
+                let cached = cache
+                    .cached_match(&issuer, &carrier, start)
+                    .map_err(publication_error)?;
+                if !live || !cached {
+                    match cache.pull(&issuer, &carrier, start).await {
+                        Ok(true) => live = true,
+                        Ok(false) => return Err(VerifierError::ChainPublicationMismatch { hop }),
+                        Err(DiscoveryError::PublicationUnavailable { .. }) if cached => {}
+                        Err(source) => return Err(publication_error(source)),
+                    }
+                }
+                carriers.push((issuer, carrier));
+            } else {
+                let bundle = fetcher.fetch(&issuer).await.map_err(publication_error)?;
+                if !bundle_matches(&bundle, &issuer, &carrier) {
+                    return Err(VerifierError::ChainPublicationMismatch { hop });
+                }
+                live = true;
+            }
+        }
+        if !live {
+            return Err(VerifierError::NoLiveChainPublication);
+        }
+
+        let result = self.verify_async(input).await?;
+        if let Some(cache) = cache {
+            let now = result.check_interval()?;
+            if let Some(hop) = cache
+                .first_missing(&carriers, now)
+                .map_err(VerifierError::ChainPublicationCache)?
             {
                 return Err(VerifierError::ChainPublicationMismatch { hop });
             }
         }
-        self.verify_async(input).await
+        Ok(result)
     }
 
     /// Verify a credential presentation. Ordered 8-step pipeline;

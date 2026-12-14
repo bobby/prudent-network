@@ -486,8 +486,8 @@ func livePublicationRoundTrip(t *testing.T, verifier *MembershipVerifier, wire [
 	for i, host := range hosts {
 		siteLinks[host] = presentation.Chain[i]
 	}
-	var hideLast atomic.Bool
-	var pulls atomic.Int32
+	var hideLast, hideAnchor atomic.Bool
+	var unavailableThrough, pulls atomic.Int32
 	resolver := newLoopbackDIDResolver(t, hosts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		issuer := "did:web:" + r.Host
 		switch r.URL.Path {
@@ -496,8 +496,12 @@ func livePublicationRoundTrip(t *testing.T, verifier *MembershipVerifier, wire [
 				issuer, "https://"+r.Host+"/bundle")
 		case "/bundle":
 			pulls.Add(1)
+			if slices.Index(hosts, r.Host) < int(unavailableThrough.Load()) {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			bundle := XSiteTrustBundle{Issuer: issuer, PublishedMS: now}
-			if r.Host != "c.example" || !hideLast.Load() {
+			if (r.Host != "c.example" || !hideLast.Load()) && (r.Host != "a.example" || !hideAnchor.Load()) {
 				bundle.TCs = [][]byte{siteLinks[r.Host]}
 			}
 			body, err := bundle.Encode()
@@ -540,4 +544,37 @@ func livePublicationRoundTrip(t *testing.T, verifier *MembershipVerifier, wire [
 	if _, err := verifier.VerifyWithLivePublication(context.Background(), wire, deltas, invalidReceipt, resolver, clock); !errors.Is(err, ErrCredentialReceipt) || pulls.Load() != previousPulls {
 		t.Fatalf("missing transparency evidence reached discovery: %v", err)
 	}
+
+	cache, err := NewPublicationCache(resolver, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(clock func() (uint64, error), want error) {
+		t.Helper()
+		member, err := verifier.VerifyWithCachedPublication(t.Context(), wire, deltas, sources, cache, clock)
+		if !errors.Is(err, want) || (want == nil && !slices.Equal(member.Scopes, []string{"mesh.peer"})) {
+			t.Fatalf("mixed admission = %v, %v; expected %v", member.Scopes, err, want)
+		}
+	}
+
+	check(clock, nil)
+	previousPulls = pulls.Load()
+	unavailableThrough.Store(1)
+	check(clock, nil)
+	if got := pulls.Load() - previousPulls; got != 2 {
+		t.Fatalf("expected one unavailable and one live pull, received %d", got)
+	}
+	unavailableThrough.Store(3)
+	check(clock, ErrNoLivePublication)
+	unavailableThrough.Store(0)
+	hideAnchor.Store(true)
+	check(clock, ErrChainPublication)
+	unavailableThrough.Store(1)
+	check(clock, ErrPublicationUnavailable)
+
+	hideAnchor.Store(false)
+	unavailableThrough.Store(0)
+	check(clock, nil)
+	unavailableThrough.Store(1)
+	check(func() (uint64, error) { return now + 100, nil }, ErrPublicationUnavailable)
 }

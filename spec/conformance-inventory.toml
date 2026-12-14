@@ -95,7 +95,7 @@ evidence = [
   "crates/reference-impl-go/credentials/membership_unix_test.go",
 ]
 open = [
-  "Verify publication caching and the mixed live/cache federation path under the selected outage policy.",
+  "Compare mixed live/cache federation decisions over a shared locked corpus covering fresh publication, cache expiry, and removal.",
 ]
 
 [[contract]]

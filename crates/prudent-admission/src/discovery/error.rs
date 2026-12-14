@@ -90,6 +90,14 @@ pub enum DiscoveryError {
         source: ResolverError,
     },
 
+    /// A temporary publication failure that does not attest a new result.
+    #[error("Site {did} publication is temporarily unavailable")]
+    PublicationUnavailable { did: DidUri },
+
+    /// The observation cache has invalid bounds or cannot be used.
+    #[error("federation publication cache is unavailable")]
+    PublicationCacheUnavailable,
+
     /// The operator did not provision this Site for direct discovery.
     #[error("Site {did} is not configured for X-Site HTTPS discovery")]
     BundleSiteUnconfigured { did: DidUri },
