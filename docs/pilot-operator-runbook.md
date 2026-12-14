@@ -124,6 +124,11 @@ prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --host-key-authorization "$host_key_authorization" --out "$new_private_manifest"
 ```
 
+For federated enrollment, repeat `--federation-publication-site did:web:<host>`
+for each approved Site that issued a link in the presented path. Each Site must
+currently publish its link over HTTPS for projection to succeed. Direct
+enrollment needs no publication flags.
+
 Use the operator's private inventory and the resulting issuance manifest
 for each witnessed device. Issue with the approved lifetime and address
 assignment and install the certificate only after the issuing command succeeds.

@@ -348,6 +348,9 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
+    /// Host-only Site DID permitted to publish a presented federation link. Repeat for each issuer.
+    #[arg(long = "federation-publication-site", value_name = "DID")]
+    federation_publication_sites: Vec<String>,
     #[command(flatten)]
     recovery: RecoveryFingerprints,
 }
@@ -684,6 +687,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         host_key_authorization,
         out,
         authority_time_socket,
+        federation_publication_sites,
         recovery,
     } = request;
     use prudent_admission::agents::{
@@ -692,11 +696,20 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
     };
     use prudent_core::{
         clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
+        credentials::DidUri,
         identity::PubkeyThumbprint,
     };
     use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
     use std::sync::Arc;
 
+    let invalid_site = || DaemonError::NebulaEnrollment("invalid federation publication Site");
+    if federation_publication_sites.len() > prudent_admission::discovery::MAX_DISCOVERY_FETCHES {
+        return Err(invalid_site());
+    }
+    let sites = federation_publication_sites
+        .into_iter()
+        .map(|site| DidUri::new(site).map_err(|_| invalid_site()))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut device = [0u8; 32];
     hex::decode_to_slice(&witnessed_device, &mut device).map_err(|_| {
         DaemonError::NebulaEnrollment("expected a full hexadecimal device thumbprint")
@@ -726,6 +739,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         PubkeyThumbprint(device),
         clock,
         recovery.expected(),
+        &sites,
     ))?;
     let host_key = nebula_host_key::verify(
         &host_key_authorization,

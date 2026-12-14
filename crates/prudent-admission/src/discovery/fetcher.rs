@@ -73,6 +73,22 @@ impl HttpsBundleFetcher {
         }
     }
 
+    /// Build a live verifier from the operator's bounded list of distinct
+    /// host-only Site DIDs. This validates destinations without issuing requests.
+    pub fn for_configured_sites(sites: &[DidUri]) -> Result<Self, DiscoveryError> {
+        if sites.len() > super::MAX_DISCOVERY_FETCHES {
+            return Err(DiscoveryError::BundleSitesInvalid);
+        }
+        let mut permitted_sites = HashSet::with_capacity(sites.len());
+        for site in sites {
+            if did_web_to_url(site.as_str()).is_err() || !permitted_sites.insert(site.clone()) {
+                return Err(DiscoveryError::BundleSitesInvalid);
+            }
+        }
+        let resolver = DidResolver::new().map_err(DiscoveryError::BundleResolverSetup)?;
+        Ok(Self::new(resolver, permitted_sites))
+    }
+
     /// Confirm that the exact credential carrier is in the current bundle.
     /// Use the ordinary verifier to authorize the confirmed credential.
     pub async fn confirm_published(

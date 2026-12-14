@@ -11,6 +11,7 @@ use std::{collections::HashMap, io::Write, sync::Arc};
 
 use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
+    discovery::InMemoryBundleFetcher,
     issuer::federation_group::{build_federation_group, FederationGroupIssuanceInput},
     transparency::{LogId, MemorySTHCache, STHCache},
     verifier::{
@@ -22,7 +23,7 @@ use prudent_admission::{
 use prudent_core::{
     capability::{Scope, ScopeSet},
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC, StatusListRef, XSiteTC},
+    credentials::{DidUri, MemberVC, StatusListRef, XSiteTC, XSiteTrustBundle},
     identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
     status_list::{StatusListBucket, StatusListBucketError},
     transparency::LoggedEnvelope44,
@@ -506,7 +507,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
             axum::routing::get({
                 let reads = head_reads.clone();
                 move || async move {
-                    if reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                    if reads.fetch_add(1, Ordering::Relaxed) == 2 {
                         status_source.insert(LINK_URLS[1], revoked);
                     }
                     note
@@ -531,38 +532,59 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
         root,
     )
     .unwrap();
+    let publications = published_federation(&world, &input);
     let mut invalid = input.clone();
     invalid.evidence.federation_groups[0]
         .receipt
         .inclusion
         .merkle_path[0][0] ^= 1;
     assert!(verifier
-        .verify_with_refreshed_receipts(invalid, &source)
+        .verify_enrollment_with_sources(invalid, Some(&source), &publications)
         .await
         .is_err());
     assert_eq!(head_reads.load(Ordering::Relaxed), 0);
     assert_eq!(tile_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(publications.fetch_count(), 0);
 
     let subject = verifier
-        .verify_with_refreshed_receipts(input.clone(), &source)
+        .verify_enrollment_with_sources(input.clone(), Some(&source), &publications)
         .await
         .unwrap();
     assert_eq!(subject.issuer, world.sites[3].did);
     assert_eq!(head_reads.load(Ordering::Relaxed), 1);
     assert_eq!(tile_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(publications.fetch_count(), 3);
     assert_eq!(history.durable_fingerprint().unwrap(), original);
     assert!(verifier.verify(input.clone()).is_err());
 
-    // The second head response makes a signed link withdrawal available.
+    let unpublished = published_federation(&world, &input);
+    let final_issuer = world.sites[2].did.clone();
+    unpublished.insert(
+        final_issuer.clone(),
+        XSiteTrustBundle {
+            issuer: final_issuer,
+            published_at: NOW,
+            tcs: vec![],
+        },
+    );
+    assert!(matches!(
+        verifier
+            .verify_enrollment_with_sources(input.clone(), Some(&source), &unpublished)
+            .await,
+        Err(VerifierError::ChainPublicationMismatch { hop: 2 })
+    ));
+
+    // The third head response makes a signed link withdrawal available.
     // The post-fetch verification must observe it before granting authority.
     assert!(matches!(
         verifier
-            .verify_with_refreshed_receipts(input, &source)
+            .verify_enrollment_with_sources(input, Some(&source), &publications)
             .await,
         Err(VerifierError::ChainRevoked { hop: 1, .. })
     ));
-    assert_eq!(head_reads.load(Ordering::Relaxed), 2);
-    assert_eq!(tile_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(head_reads.load(Ordering::Relaxed), 3);
+    assert_eq!(tile_reads.load(Ordering::Relaxed), 3);
+    assert_eq!(publications.fetch_count(), 3);
     server.abort();
 }
 
@@ -1024,13 +1046,7 @@ fn same_issuer_and_number_cannot_substitute_another_status_list_namespace() {
     }
 }
 
-#[tokio::test]
-async fn live_publication_is_required_alongside_status_and_transparency() {
-    use prudent_admission::discovery::{BundleFetcher, DiscoveryError, InMemoryBundleFetcher};
-    use prudent_core::credentials::XSiteTrustBundle;
-
-    let world = World::new();
-    let input = world.input();
+fn published_federation(world: &World, input: &VerifierInput) -> InMemoryBundleFetcher {
     let fetcher = InMemoryBundleFetcher::new();
     for (site, link) in world.sites.iter().zip(&input.evidence.chain) {
         fetcher.insert(
@@ -1042,6 +1058,16 @@ async fn live_publication_is_required_alongside_status_and_transparency() {
             },
         );
     }
+    fetcher
+}
+
+#[tokio::test]
+async fn live_publication_is_required_alongside_status_and_transparency() {
+    use prudent_admission::discovery::{BundleFetcher, DiscoveryError};
+
+    let world = World::new();
+    let input = world.input();
+    let fetcher = published_federation(&world, &input);
     let accepted = world
         .verifier
         .verify_with_live_publication(input.clone(), &fetcher)

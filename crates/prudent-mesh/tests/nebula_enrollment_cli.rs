@@ -342,6 +342,32 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         String::from_utf8_lossy(&mismatch.stderr).contains("does not match the witnessed device")
     );
 
+    let requests_before = https.as_ref().map(HttpsAuthority::request_log);
+    for sites in [
+        &["did:web:example.test:alternate"][..],
+        &["did:web:example.test", "did:web:example.test"][..],
+    ] {
+        let mut command = projection_command(
+            member_keys.thumbprint().0,
+            &deployment,
+            &record,
+            &host_authorization,
+            &output,
+        );
+        for site in sites {
+            command.args(["--federation-publication-site", site]);
+        }
+        let rejected = command.output().unwrap();
+        assert!(!rejected.status.success() && !output.exists() && !record.exists());
+        let failure = String::from_utf8_lossy(&rejected.stderr);
+        assert!(failure.contains("invalid federation publication configuration"));
+        assert!(!failure.contains("example.test"));
+    }
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before
+    );
+
     if let Some(source) = &https {
         for (flag, expected_request) in [
             ("checkpoint-offline", "/log/checkpoint 503"),

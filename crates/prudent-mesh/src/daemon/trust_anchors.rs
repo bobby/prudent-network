@@ -885,8 +885,10 @@ pub async fn verify_nebula_enrollment(
     witnessed: prudent_core::identity::PubkeyThumbprint,
     clock: DecisionTimeSource,
     expected: Option<ExpectedHistoryFingerprints>,
+    federation_publication_sites: &[prudent_core::credentials::DidUri],
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
     use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
+    use prudent_admission::{discovery::HttpsBundleFetcher, verifier::VerifierError};
     use prudent_core::credentials::MemberVC;
 
     if config.admission_snapshot_path.is_none() {
@@ -915,6 +917,15 @@ pub async fn verify_nebula_enrollment(
             "presentation does not match the witnessed device",
         ));
     }
+    if !presentation.chain_cbor.is_empty() && federation_publication_sites.is_empty() {
+        return Err(DaemonError::NebulaEnrollment(
+            "configure the federation publication Sites for this enrollment",
+        ));
+    }
+    let publications = HttpsBundleFetcher::for_configured_sites(federation_publication_sites)
+        .map_err(|_| {
+            DaemonError::NebulaEnrollment("invalid federation publication configuration")
+        })?;
     let startup = build_trust_mode_async(
         authority,
         config.admission_snapshot_path,
@@ -940,20 +951,28 @@ pub async fn verify_nebula_enrollment(
     };
     let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
         .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
-    let claim = match startup.checkpoint_refresh {
-        Some((source, _)) => {
-            verifier
-                .verify_with_refreshed_receipts(input, &source)
-                .await
-        }
-        None => verifier.verify_async(input).await,
-    }
-    .map_err(|error| match error {
-        prudent_admission::verifier::VerifierError::ReceiptCheckpointRefresh(_) => {
-            DaemonError::NebulaEnrollment("could not authenticate enrollment receipt checkpoints")
-        }
-        _ => DaemonError::NebulaEnrollment("membership was not authorized"),
-    })?;
+    let claim = verifier
+        .verify_enrollment_with_sources(
+            input,
+            startup
+                .checkpoint_refresh
+                .as_ref()
+                .map(|(source, _)| source),
+            &publications,
+        )
+        .await
+        .map_err(|error| match error {
+            VerifierError::ReceiptCheckpointRefresh(_) => DaemonError::NebulaEnrollment(
+                "could not authenticate enrollment receipt checkpoints",
+            ),
+            VerifierError::ChainPublicationFetch { .. } => {
+                DaemonError::NebulaEnrollment("could not verify a federation publication")
+            }
+            VerifierError::ChainPublicationMismatch { .. } => DaemonError::NebulaEnrollment(
+                "a trust link is absent from its current Site publication",
+            ),
+            _ => DaemonError::NebulaEnrollment("membership was not authorized"),
+        })?;
     if observations.is_some_and(|buckets| !buckets.covers(claim.status_references())) {
         return Err(DaemonError::NebulaEnrollment(
             "live status refresh did not cover enrollment authority",

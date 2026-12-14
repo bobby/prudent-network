@@ -429,13 +429,31 @@ impl Verifier {
     /// Verify enrollment against one authenticated head, including receipts
     /// whose checkpoints have aged out of the local history. Authenticate the
     /// complete presented path and check its receipt math before requesting
-    /// tiles. The preliminary result never leaves this verification call.
+    /// tiles. Require live publication of each presented trust link and then
+    /// recheck the full decision. Direct enrollment requires no Site pull.
     #[cfg(all(feature = "durable-status", not(madsim)))]
-    pub async fn verify_with_refreshed_receipts(
+    pub async fn verify_enrollment_with_sources(
+        &self,
+        input: VerifierInput,
+        checkpoints: Option<&crate::transparency::CheckpointTileSource>,
+        publications: &impl BundleFetcher,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        if let Some(source) = checkpoints {
+            let (verifier, input) = self.prepare_refreshed_receipts(input, source).await?;
+            verifier
+                .verify_with_live_publication(input, publications)
+                .await
+        } else {
+            self.verify_with_live_publication(input, publications).await
+        }
+    }
+
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    async fn prepare_refreshed_receipts(
         &self,
         input: VerifierInput,
         source: &crate::transparency::CheckpointTileSource,
-    ) -> Result<VerifiedClaim, VerifierError> {
+    ) -> Result<(Self, VerifierInput), VerifierError> {
         input.evidence.validate_limits()?;
         let verifier = self.clone();
         let (input, refs) = tokio::task::spawn_blocking(move || {
@@ -470,7 +488,7 @@ impl Verifier {
         let mut verifier = self.clone();
         verifier.sth_cache = cache;
         verifier.policy_context = Arc::new(());
-        verifier.verify_async(input).await
+        Ok((verifier, input))
     }
 
     /// Construct a verifier.

@@ -269,5 +269,13 @@ tile requests and sees their timing. It receives no credential, leaf index,
 or subject identifier. The recovered proofs stay in the current verification,
 and every receipt must succeed before projection produces an output.
 
+For federated enrollment, pass `--federation-publication-site did:web:<host>`
+for each approved trust-link issuer. Projection confirms each presented
+link against its issuer's current publication over same-origin HTTPS.
+An unavailable publication or missing link prevents issuance. The issuing
+Sites receive requests for their DID documents and bundles and can observe
+their timing. The requests contain no member credential or device
+identifier. Direct enrollment needs no publication flags.
+
 Record device replacement and actual network acceptance using the
 [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
