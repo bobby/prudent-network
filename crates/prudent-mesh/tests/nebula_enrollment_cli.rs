@@ -74,7 +74,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         command
     };
     let now = SystemClock.now_ms() - 1_000;
-    let status_deadline = now + 180_000;
+    // Keep the live certificates valid through observer setup and withdrawal
+    // on a loaded host, so certificate expiry cannot explain traffic denial.
+    let status_deadline = now + if online { 600_000 } else { 180_000 };
     fs::write(
         root.join("root.cbor"),
         SiteRootPubkey::new(issuer.clone(), (&issuer_keys).into()).encode(),
