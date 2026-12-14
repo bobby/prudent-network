@@ -294,6 +294,9 @@ def summarize(args):
     return {
         "version": 1,
         "measurement": "observed-pilot-withdrawal",
+        **({"verified_rollout_reference": {"generation": generation,
+                                          "inventory_sha256": expected_receipt["inventory_sha256"]}}
+           if args.include_rollout_reference else {}),
         "publication": publication,
         "cases": cases,
         "withdrawal_checks_pass": (
@@ -333,9 +336,13 @@ def main():
     parser.add_argument("--publisher", type=Path)
     parser.add_argument("--prudent-meshd", type=Path)
     parser.add_argument("--receipt-directory", type=Path)
+    parser.add_argument("--include-rollout-reference", action="store_true",
+                        help="include the private verified publication reference for joint review")
     args = parser.parse_args()
     verification = (args.snapshot, args.publisher, args.prudent_meshd, args.receipt_directory)
     approvals = (args.approved_plan_sha256, args.approval_sha256)
+    if args.include_rollout_reference and args.results is None:
+        parser.error("--include-rollout-reference requires --results")
     if args.validate_plan:
         if any(option is not None for option in (*verification, *approvals)):
             parser.error("--validate-plan uses the plan and issuance roster")

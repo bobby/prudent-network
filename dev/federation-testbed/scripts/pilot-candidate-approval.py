@@ -29,7 +29,7 @@ def candidate_from(path):
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
                               "site_time_sources", "site_privacy", "simplex_profiles",
                               "simplex_correspondents", "simplex_groups", "simplex_impairment",
-                              "artifacts", "mobile_enrollment",
+                              "artifacts", "mobile_enrollment", "receiver_rollout",
                               "authority_exercise", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
@@ -90,6 +90,7 @@ def candidate_binding(args):
     for receiver in withdrawal["receivers"]:
         label = receiver["id"]
         receivers[label[0]][label] = receiver["paths"]
+    pilot_artifacts.validate_receiver_rollout(candidate["receiver_rollout"], candidate["artifacts"], receivers)
     return binding, limits, candidate, receivers
 
 
@@ -138,9 +139,6 @@ def review_evidence(args, binding, limits, candidate, receivers):
         args.outage_results, approval, limits, candidate["site_time_sources"], receivers, candidate["authority_exercise"],
     )
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
-    artifacts = pilot_artifacts.summarize(
-        args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,
-    )
     simplex = pilot_simplex.summarize(
         args.simplex_results, approval, candidate["simplex_profiles"], candidate["simplex_correspondents"],
         candidate["simplex_groups"], candidate["simplex_impairment"],
@@ -158,11 +156,18 @@ def review_evidence(args, binding, limits, candidate, receivers):
         "--results", args.withdrawal_results, *common,
         "--issuance-roster", args.issuance_roster, "--snapshot", args.snapshot,
         "--publisher", args.publisher, "--prudent-meshd", args.prudent_meshd,
-        "--receipt-directory", args.receipt_directory,
+        "--receipt-directory", args.receipt_directory, "--include-rollout-reference",
+    )
+    publication = withdrawal.pop("verified_rollout_reference", None)
+    object_fields(publication, {"generation", "inventory_sha256"}, "verified rollout publication")
+    artifacts = pilot_artifacts.summarize(
+        args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,
+        candidate["receiver_rollout"], publication,
     )
     passed = (delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
               and privacy["privacy_checks_pass"] and artifacts["artifact_checks_pass"]
               and artifacts["mobile_enrollment"]["mobile_checks_pass"]
+              and artifacts["receiver_rollout"]["receiver_rollout_checks_pass"]
               and simplex["simplex_profile_checks_pass"]
               and simplex["correspondents"]["correspondent_checks_pass"]
               and simplex["private_groups"]["group_access_checks_pass"]
@@ -224,6 +229,7 @@ def main(argv=None):
             elif args.command == "artifact-worksheet":
                 status, report = 0, pilot_artifacts.worksheet(
                     binding["approval_sha256"], candidate["artifacts"], candidate["mobile_enrollment"], receivers,
+                    candidate["receiver_rollout"],
                 )
             elif args.command == "simplex-worksheet":
                 status, report = 0, pilot_simplex.worksheet(

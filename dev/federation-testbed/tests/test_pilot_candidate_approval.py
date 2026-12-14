@@ -81,6 +81,13 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 "endpoints": {"a": "a-ios-01", "b": "b-ios-01"},
                 "deadlines_ms": {"text": 3_000, "file": 8_000},
             },
+            "receiver_rollout": {
+                site: {"receiver": f"{site}-r01", "runbook_sha256": "60" * 32,
+                       "fallback": {component: {"release": "private-fallback", "runtime_version": "private prior version",
+                                                "sha256": hashlib.sha256(f"fallback-{component}".encode()).hexdigest()}
+                                    for component in ("nebula", "time-guard")}}
+                for site in ("a", "b")
+            },
             "mobile_enrollment": {
                 "ios": {"original": "a-ios-01", "replacement": "a-ios-05", "receivers": ["a-r01", "b-r01"]},
                 "android": {"original": "b-android-01", "replacement": "b-android-05", "receivers": ["b-r01"]},
@@ -399,6 +406,20 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                     for check in checks:
                         self.assertIsNone(checks[check])
                         checks[check] = True
+        for site, trial in self.artifacts["receiver_rollout"].items():
+            rollout = self.candidate["receiver_rollout"][site]
+            self.assertEqual(trial["receiver"], rollout["receiver"])
+            self.assertIsNone(trial["runbook_sha256"])
+            trial.update(runbook_sha256=rollout["runbook_sha256"], independent_operator_confirmed=True)
+            receipt = withdrawal.receipt("ordinary", rollout["receiver"])
+            for phase, row in trial["phases"].items():
+                self.assertIsNone(row["observed"])
+                builds = rollout["fallback"] if phase == "fallback-installed" else self.candidate["artifacts"][rollout["receiver"]]
+                row.update(observed={component: release.copy() for component, release in builds.items()},
+                           generation=receipt["target_generation"], inventory_sha256=receipt["inventory_sha256"],
+                           retired_certificate_otherwise_valid=True, evidence="ev-9503")
+                for checks in row["traffic"].values():
+                    checks.update(dict.fromkeys(checks, True))
         self.write_artifacts()
         worksheet = self.invoke("simplex-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
@@ -479,6 +500,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
         self.assertEqual(summary["artifacts"]["mobile_enrollment"]["pass"], 2)
+        self.assertEqual(summary["artifacts"]["receiver_rollout"]["pass"], 6)
+        self.assertTrue(summary["artifacts"]["receiver_rollout"]["receiver_rollout_checks_pass"])
+        self.assertNotIn("verified_rollout_reference", summary["withdrawal"])
         self.assertEqual(summary["artifacts"]["pass"],
                          sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
@@ -795,6 +819,57 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertIn("mobile withdrawal receivers", result.stderr)
         self.assertNotIn("b-r01", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_rollout_plan_requires_an_approved_local_receiver_and_distinct_fallback(self):
+        plan = self.candidate["receiver_rollout"]["a"]
+        receiver = plan["receiver"]
+        for change, message in (
+            ({"receiver": "b-r01"}, "approved receiver at each Site"),
+            ({"fallback": self.candidate["artifacts"][receiver]}, "distinct approved fallback"),
+        ):
+            with self.subTest(change=list(change)):
+                self.candidate["receiver_rollout"]["a"] = plan | change
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("b-r01", result.stderr)
+
+    def test_receiver_rollout_checks_fallback_artifacts_and_retains_the_exact_withdrawal(self):
+        options, _, _ = self.prepare_review()
+        trial = self.artifacts["receiver_rollout"]["a"]
+        fallback = trial["phases"]["fallback-installed"]
+        for changes, reason in (
+            ({"observed": self.candidate["artifacts"]["a-r01"]}, "artifact-mismatch"),
+            ({"generation": fallback["generation"] - 1}, "withdrawal-mismatch"),
+            ({"inventory_sha256": "99" * 32}, "withdrawal-mismatch"),
+            ({"traffic": {"ipv4-tcp": {"retired_denied": False, "control_delivered": True}}}, "traffic-failed"),
+            ({"retired_certificate_otherwise_valid": False}, "traffic-failed"),
+        ):
+            with self.subTest(changes=list(changes)):
+                trial["phases"]["fallback-installed"] = fallback | changes
+                self.write_artifacts()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                self.assertEqual(report["artifacts"]["receiver_rollout"][reason], 1)
+                for private in ("a-r01", "ev-9503", fallback["inventory_sha256"], "private-fallback"):
+                    self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_receiver_rollout_requires_the_second_operator_on_the_approved_runbook(self):
+        options, _, _ = self.prepare_review()
+        trial = self.artifacts["receiver_rollout"]["b"]
+        for changes in ({"independent_operator_confirmed": False}, {"runbook_sha256": "77" * 32}):
+            self.artifacts["receiver_rollout"]["b"] = trial | changes
+            self.write_artifacts()
+            result = self.invoke("review", *options)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads(result.stdout)
+            self.assertFalse(report["review_checks_pass"])
+            self.assertEqual(report["artifacts"]["receiver_rollout"]["pass"], 6)
+            self.assertEqual(report["artifacts"]["receiver_rollout"]["operator_pass"], 1)
 
     def test_simplex_correspondent_plan_requires_a_routed_device_and_a_distinct_replacement(self):
         pair = self.candidate["simplex_correspondents"]["a"]

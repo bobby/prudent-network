@@ -2,11 +2,14 @@
 
 import re
 
-from pilot_evidence import EVIDENCE, SHA256, InputError, object_fields, read_json, text_pattern, version_one
+from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one
 
 VERSION = re.compile(r"[!-~](?:[ -~]{0,94}[!-~])?")
 STATES = ("pass", "missing", "mismatch")
 MOBILE_PLATFORMS = ("ios", "android")
+SITES = ("a", "b")
+ROLLOUT_PHASES = ("candidate-installed", "fallback-installed", "candidate-restored")
+ROLLOUT_PATH_CHECKS = ("retired_denied", "control_delivered")
 MOBILE_CHECKS = (
     "same_device_host_key_verified", "different_host_key_rejected", "different_deployment_rejected",
     "certificate_imported", "renewal_delivered", "retired_certificate_otherwise_valid",
@@ -57,6 +60,25 @@ def validate_mobile_roster(mobile, delivery, withdrawal):
             raise InputError("mobile trial requires a distinct list of approved receivers")
 
 
+def validate_receiver_rollout(rollout, artifacts, receivers):
+    object_fields(rollout, set(SITES), "approved receiver rollout Sites")
+    for site, plan in rollout.items():
+        object_fields(plan, {"receiver", "runbook_sha256", "fallback"}, "approved receiver rollout")
+        label = plan["receiver"]
+        if not isinstance(label, str) or label not in receivers[site]:
+            raise InputError("rollout requires an approved receiver at each Site")
+        digest = plan["runbook_sha256"]
+        if not text_pattern(digest, SHA256) or digest == "0" * 64:
+            raise InputError("invalid approved receiver rollout runbook digest")
+        candidate = artifacts[label]
+        fallback = plan["fallback"]
+        object_fields(fallback, set(candidate), "approved recovery component roster")
+        for release in fallback.values():
+            validate_release(release)
+        if all(fallback[name]["sha256"] == release["sha256"] for name, release in candidate.items()):
+            raise InputError("receiver rollout requires a distinct approved fallback artifact")
+
+
 def mobile_traffic(trial, receivers):
     paths = receivers["a"] | receivers["b"]
     return {
@@ -68,7 +90,30 @@ def mobile_traffic(trial, receivers):
     }
 
 
-def worksheet(approval, artifacts, mobile, receivers):
+def rollout_worksheet(rollout, receivers):
+    return {
+        site: {
+            "receiver": plan["receiver"],
+            "runbook_sha256": None,
+            "independent_operator_confirmed": None,
+            "phases": {
+                phase: {
+                    "observed": None,
+                    "generation": None,
+                    "inventory_sha256": None,
+                    "retired_certificate_otherwise_valid": None,
+                    "traffic": {path: dict.fromkeys(ROLLOUT_PATH_CHECKS)
+                                for path in receivers[site][plan["receiver"]]},
+                    "evidence": None,
+                }
+                for phase in ROLLOUT_PHASES
+            },
+        }
+        for site, plan in rollout.items()
+    }
+
+
+def worksheet(approval, artifacts, mobile, receivers, rollout):
     return {
         "version": 1,
         "approval_sha256": approval,
@@ -76,6 +121,7 @@ def worksheet(approval, artifacts, mobile, receivers):
             target: {component: {"observed": None, "evidence": None} for component in components}
             for target, components in artifacts.items()
         },
+        "receiver_rollout": rollout_worksheet(rollout, receivers),
         "mobile_enrollment": {
             platform: {
                 "trial": trial, "observed": dict.fromkeys(MOBILE_CHECKS), "evidence": None,
@@ -115,9 +161,63 @@ def check_mobile(observations, mobile, receivers):
             "mobile_checks_pass": totals["pass"] == len(MOBILE_PLATFORMS)}
 
 
-def summarize(path, approval, artifacts, mobile, receivers):
+def rollout_phase(row, releases, paths, publication):
+    object_fields(row, {"observed", "generation", "inventory_sha256",
+                        "retired_certificate_otherwise_valid", "traffic", "evidence"}, "receiver rollout phase")
+    object_fields(row["traffic"], set(paths), "receiver rollout paths")
+    traffic = []
+    for checks in row["traffic"].values():
+        object_fields(checks, set(ROLLOUT_PATH_CHECKS), "receiver rollout traffic checks")
+        traffic.extend(checks.values())
+    scalars = [value for key, value in row.items() if key != "traffic"]
+    if all(value is None for value in scalars + traffic):
+        return "missing"
+    if (not text_pattern(row["evidence"], EVIDENCE) or not duration(row["generation"], minimum=1)
+            or not text_pattern(row["inventory_sha256"], SHA256)
+            or type(row["retired_certificate_otherwise_valid"]) is not bool
+            or any(type(value) is not bool for value in traffic)):
+        raise InputError("invalid receiver rollout observation")
+    object_fields(row["observed"], set(releases), "observed rollout component roster")
+    for release in row["observed"].values():
+        validate_release(release)
+    if row["observed"] != releases:
+        return "artifact-mismatch"
+    if (row["generation"], row["inventory_sha256"]) != (publication["generation"], publication["inventory_sha256"]):
+        return "withdrawal-mismatch"
+    if not row["retired_certificate_otherwise_valid"] or not all(traffic):
+        return "traffic-failed"
+    return "pass"
+
+
+def check_receiver_rollout(observed, rollout, artifacts, receivers, publication):
+    object_fields(observed, set(SITES), "observed receiver rollout Sites")
+    counts = dict.fromkeys(("pass", "missing", "artifact-mismatch", "withdrawal-mismatch", "traffic-failed"), 0)
+    operator_pass = 0
+    for site, plan in rollout.items():
+        trial = observed[site]
+        label = plan["receiver"]
+        object_fields(trial, {"receiver", "runbook_sha256", "independent_operator_confirmed", "phases"},
+                      "observed receiver rollout")
+        if trial["receiver"] != label:
+            raise InputError("observed rollout receiver differs from the approved roster")
+        digest, operator = trial["runbook_sha256"], trial["independent_operator_confirmed"]
+        if ((digest is not None and not text_pattern(digest, SHA256))
+                or (operator is not None and type(operator) is not bool)):
+            raise InputError("invalid receiver rollout operator evidence")
+        operator_pass += digest == plan["runbook_sha256"] and operator is True
+        phases = trial["phases"]
+        object_fields(phases, set(ROLLOUT_PHASES), "receiver rollout phases")
+        for phase, row in phases.items():
+            releases = plan["fallback"] if phase == "fallback-installed" else artifacts[label]
+            counts[rollout_phase(row, releases, receivers[site][label], publication)] += 1
+    expected = len(SITES) * len(ROLLOUT_PHASES)
+    return counts | {"expected": expected, "operator_pass": operator_pass,
+                     "receiver_rollout_checks_pass": operator_pass == len(SITES) and counts["pass"] == expected}
+
+
+def summarize(path, approval, artifacts, mobile, receivers, rollout, publication):
     _, results = read_json(path)
-    object_fields(results, {"version", "approval_sha256", "targets", "mobile_enrollment"}, "artifact results")
+    object_fields(results, {"version", "approval_sha256", "targets", "mobile_enrollment", "receiver_rollout"}, "artifact results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval:
         raise InputError("artifact results do not refer to the jointly approved pilot run")
     targets = results["targets"]
@@ -137,4 +237,6 @@ def summarize(path, approval, artifacts, mobile, receivers):
                 raise InputError("invalid artifact observation evidence reference")
             totals["pass" if row["observed"] == approved else "mismatch"] += 1
     return {"expected": sum(totals.values()), **totals, "artifact_checks_pass": not (totals["missing"] or totals["mismatch"]),
-            "mobile_enrollment": check_mobile(results["mobile_enrollment"], mobile, receivers)}
+            "mobile_enrollment": check_mobile(results["mobile_enrollment"], mobile, receivers),
+            "receiver_rollout": check_receiver_rollout(
+                results["receiver_rollout"], rollout, artifacts, receivers, publication)}

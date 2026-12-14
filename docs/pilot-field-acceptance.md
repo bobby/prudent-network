@@ -35,6 +35,7 @@ All durations are in integer milliseconds.
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
+| `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both sampled endpoints, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
@@ -721,6 +722,32 @@ both null when the observation is missing. Sample the running software when
 qualifying the deployment, including the software used after restart. Keep
 the worksheet and version details private. The shared summary shows only the
 number of matches, mismatches and missing observations.
+
+### Witness the second operator’s deployment and rollback
+
+Use `receiver_rollout` in the artifact worksheet. At each Site have the
+second operator use the approved runbook and local console to install the
+candidate, switch to the approved fallback, and restore the candidate. Use
+the same verified withdrawal snapshot throughout this controlled trial.
+Confirm that both versions enforce the same authority bounds, including the
+authenticated time guard. Follow the
+[receiver runbook](pilot-operator-runbook.md#exercise-a-receiver-deployment-and-rollback).
+
+In each phase, record both installed artifact versions and digests in
+`observed`. From the receiver’s verified acknowledgement, record the applied
+`generation` and `inventory_sha256`. The reviewer compares both with the
+signed publication used in the joint withdrawal review. Use the same
+still-valid withdrawn credential and the retained control on every listed
+path. Record `retired_denied` and `control_delivered`, and record
+`retired_certificate_otherwise_valid` only after independently confirming the
+credential's validity. Attach the restricted `evidence` reference to each
+phase.
+
+Record the observed `runbook_sha256` and affirm
+`independent_operator_confirmed` only after the second operator performs
+the trial from those instructions. Keep operator identities, versions,
+hashes and references in restricted storage. The shared report contains
+counts of qualified phases and operator confirmations.
 
 ### Witness stock Mobile Nebula enrollment and withdrawal
 

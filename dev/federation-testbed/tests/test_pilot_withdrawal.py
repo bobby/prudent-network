@@ -117,7 +117,7 @@ print(Path(__file__).with_name("verified.json").read_text())
         }
 
     def invoke(self, *, plan_digest=None, publication=True, result_fields=None,
-               receipts=True, receipt_changes=None, approved_run=APPROVAL_DIGEST):
+               receipts=True, receipt_changes=None, approved_run=APPROVAL_DIGEST, include_rollout_reference=False):
         if receipts:
             for row in self.plan["receivers"]:
                 for case in row["cases"]:
@@ -151,6 +151,8 @@ print(Path(__file__).with_name("verified.json").read_text())
         if publication:
             command.extend(("--snapshot", str(self.snapshot), "--publisher", str(self.publisher),
                             "--prudent-meshd", str(self.verifier)))
+        if include_rollout_reference:
+            command.append("--include-rollout-reference")
         process = subprocess.run(command, text=True, capture_output=True, timeout=20)
         return process, json.loads(process.stdout) if process.stdout else None
 
@@ -487,9 +489,16 @@ print(Path(__file__).with_name("verified.json").read_text())
             self.assertEqual(result.returncode, 0, result.stderr)
 
         sign()
-        process, report = self.invoke()
+        process, report = self.invoke(include_rollout_reference=True)
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertTrue(report["withdrawal_checks_pass"])
+        self.assertEqual(report["verified_rollout_reference"], {
+            "generation": self.snapshot_generation,
+            "inventory_sha256": self.receipt("ordinary", "a-r01")["inventory_sha256"],
+        })
+        process, report = self.invoke()
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertNotIn("verified_rollout_reference", report)
 
         self.blocklist.pop()
         sign()

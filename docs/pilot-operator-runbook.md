@@ -56,6 +56,29 @@ record and compares observations before either Site signs off.
   on the enrolled devices.
   [SimpleX app settings](https://simplex.chat/docs/guide/app-settings.html) · [Notification settings](https://simplex.chat/docs/guide/notifications.html)
 
+## Exercise a receiver deployment and rollback
+
+At each Site use a synthetic trial receiver from the approved roster. Have
+the second operator follow the pinned deployment and rollback procedure with
+local console access. Verify the digests of the candidate, its approved
+fallback and the procedure before changing installed software. Preserve the
+configured pins, receiver state and startup guards throughout the exercise.
+Stop if the fallback cannot preserve the authenticated time check or apply
+the current signed withdrawal.
+
+Once the candidate has installed the selected withdrawal, observe both the
+authorized control and a withdrawn, otherwise-valid credential on each
+approved ingress path. Save the signed publication and the receiver's
+acknowledgement in restricted storage. Confirm the running versions of
+Nebula and the time guard.
+
+Switch to the approved fallback and restart the receiver. Verify both
+running versions, then repeat the traffic checks and confirm the same
+withdrawal generation and inventory. Reinstall the candidate and run the
+same checks again. Use the same publication and credentials in all three
+phases. Restore the running candidate before continuing the field trial.
+[Field worksheet](pilot-field-acceptance.md#witness-the-second-operators-deployment-and-rollback)
+
 ## Qualify the phone enrollment path
 
 Mobile Nebula v0.12.0 can generate a Nebula host key in the manual Site
