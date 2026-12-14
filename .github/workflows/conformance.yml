@@ -124,6 +124,7 @@ jobs:
         run: |
           cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
           cargo test --locked -p prudent-admission --test did_document_signature_vectors --test did_discovery_vectors
+          cargo test --locked -p prudent-admission --lib did_resolver::
           cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
           cargo test --locked -p prudent-admission --test admission_snapshot_vectors
           cargo test --locked -p prudent-mesh --test site_root_pin_vectors

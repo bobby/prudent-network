@@ -37,13 +37,8 @@
 //! Cycle detection via a per-call `HashSet<DidUri>` of visited Site
 //! DIDs.
 //!
-//! # HTTPS implementation
-//!
-//! Phase 1D.3 ships the trait + `fetcher::InMemoryBundleFetcher`
-//! only. A reqwest-based `HttpBundleFetcher` lands in the next
-//! sub-batch, mirroring the
-//! `crate::did_resolver::DidResolver` pattern (HTTPS-only,
-//! 64 KiB body cap, LRU cache 24h nominal / 30d Disaster Mode).
+//! [`HttpsBundleFetcher`] uses the DID resolver's bounded cache and fetches
+//! the current bundle over HTTPS from the Site origin.
 
 pub mod bundle {
     //! Bundle wire-type re-export.
@@ -55,4 +50,4 @@ pub mod fetcher;
 
 pub use engine::{discover_chain, MAX_DISCOVERY_FETCHES};
 pub use error::DiscoveryError;
-pub use fetcher::{BundleFetcher, InMemoryBundleFetcher};
+pub use fetcher::{BundleFetcher, HttpsBundleFetcher, InMemoryBundleFetcher};

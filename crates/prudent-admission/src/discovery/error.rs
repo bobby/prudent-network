@@ -90,6 +90,18 @@ pub enum DiscoveryError {
         source: ResolverError,
     },
 
+    /// The operator did not provision this Site for direct discovery.
+    #[error("Site {did} is not configured for X-Site HTTPS discovery")]
+    BundleSiteUnconfigured { did: DidUri },
+
+    /// The endpoint escaped the Site's HTTPS origin or exceeded its URL bounds.
+    #[error("invalid XSiteTrustBundle service endpoint for {did}")]
+    BundleEndpoint { did: DidUri },
+
+    /// The declared issuer differed from the requested Site.
+    #[error("bundle issuer does not match requested Site {did}")]
+    BundleIssuerMismatch { did: DidUri },
+
     /// The target Site's DID Document lacked an `XSiteTrustBundle`
     /// service entry. Defends operators from silently misconfigured
     /// federation: a Site that doesn't publish a bundle URL can't

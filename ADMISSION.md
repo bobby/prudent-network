@@ -446,6 +446,14 @@ procedure is not evidence that those gates have already been met.
 
 1. **Push path (faster):** the member presents an `XSiteTCBundle` inline with their VC during a peer authentication attempt. The bundle is a CBOR sequence of X-Site TCs in chain order: `[A→B, B→C]`.
 2. **Pull path (canonical):** the verifier validates each TC in the bundle by fetching the issuer's DID Document and confirming the TC is currently published in the `XSiteTrustBundle` service entry (§9). The verifier MUST validate at least one chain link via the pull path; the rest MAY be cache-validated.
+   For a host-only `did:web` Site, the bundle endpoint uses HTTPS on the same
+   host and default HTTPS port as the DID Document. The operator supplies the
+   Sites eligible for network traversal. A discovered link cannot expand this
+   set. Redirects are refused. A
+   pulled bundle is limited to 1 MiB and its declared issuer must equal the
+   requested Site. The live pull compares the exact published credential
+   bytes. Apply the normal signature, status and transparency checks before
+   using a discovered credential.
 3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
