@@ -142,8 +142,16 @@ func TestOfflineOfferStoreSerializesIndependentWorkers(t *testing.T) {
 	if one != nil {
 		one, two = two, one
 	}
-	if one != nil || !errors.Is(two, ErrOfflineOfferReplayed) {
-		t.Fatalf("expected one durable redemption and one replay: %v, %v", one, two)
+	if one != nil {
+		t.Fatalf("expected exactly one durable redemption: %v, %v", one, two)
+	}
+	if errors.Is(two, ErrOfflineOfferUnavailable) && errors.Is(two, os.ErrDeadlineExceeded) {
+		// A contending worker may hit the bounded lock wait before the
+		// winner finishes syncing. Its retry still sees the spent claim.
+		_, two = second.Redeem(wire, tokenIssuer, keys.Ed25519, federationFixtureTime)
+	}
+	if !errors.Is(two, ErrOfflineOfferReplayed) {
+		t.Fatalf("expected the spent claim to reject the losing redemption: %v", two)
 	}
 }
 
