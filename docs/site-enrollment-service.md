@@ -225,8 +225,10 @@ Create the socket directory with mode `0700` for the local account that will
 read the observation. The socket is mode `0600` and serves `GET /authority-time`.
 The endpoint is unavailable until the host obtains a usable observation. A
 consumer in the same Linux time namespace can project the original observation
-until its holdover or uncertainty limit is reached. Stock Nebula still needs
-a receiver-side gate to stop traffic when time becomes unusable.
+until its holdover or uncertainty limit is reached. Install the
+[receiver time units](../dev/federation-testbed/README.md#require-authenticated-time-on-receivers)
+to gate Nebula startup and keep the receiver running only while its host clock
+agrees with current authenticated time and the shutdown margin is available.
 
 
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,

@@ -111,9 +111,26 @@ signed interval before release. The roster keeps certificates that might
 still be active at the earliest possible time. Withdrawal recording has
 no clock requirement.
 
+## Nebula receivers
+
+Run a time-only poller on each Linux receiver with its own approved source
+configuration. It shares time through the same private observation format
+without access to issuer keys. The systemd guard reports readiness and feeds
+its watchdog only while the host clock lies within the authenticated interval
+and the original observation projects far enough to cover a 2.5-second stop
+margin. Time refreshes and receiver checks run independently. A missed
+publication can leave the previous observation usable within its original
+bounds. A disjoint replacement interval or unusable clock stops the guard.
+
+The receiver unit binds its lifetime to the guard and limits its stop timeout
+to one second. Once the guard stops, an operator restores approved time and
+starts the receiver through its retained withdrawal startup checks. Stock
+Nebula still uses the host clock for individual certificate validation. The
+gate bounds operation of the entire receiver while its clock is usable.
+
 Site operators still select and approve the independent sources and operating
-bounds. Native Mesh and Nebula receivers still require authenticated-time
-integration and field evidence. See [Site enrollment service
-configuration](../docs/site-enrollment-service.md).
+bounds and measure shutdown and restart on the deployed receivers. Native Mesh
+authenticated time and field evidence remain open. See the [Site enrollment
+service configuration](../docs/site-enrollment-service.md).
 
 Lessons L1, L7, L9, L12, L18 and L26.

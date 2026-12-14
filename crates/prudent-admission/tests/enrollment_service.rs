@@ -576,6 +576,86 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
     );
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_guard_notifies_only_while_time_has_shutdown_margin() {
+    use prudent_admission::local_time::load_operator_time;
+    use tokio::net::UnixDatagram;
+
+    let sources = roughtime::TimeServers::start().await;
+    let directory = tempfile::tempdir().expect("private receiver directory");
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.path().join("time.toml");
+    let socket = directory.path().join("time.sock");
+    fs::write(&config, sources.config().replace("3500", "5500")).unwrap();
+    let _time = Server(
+        Command::new(BIN)
+            .args(["serve-time", "--config"])
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .unwrap(),
+    );
+    let spawn_guard = |notify: &Path| {
+        Server(
+            Command::new(BIN)
+                .arg("guard-receiver-time")
+                .arg("--socket")
+                .arg(&socket)
+                .env("NOTIFY_SOCKET", notify)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let notify = directory.path().join("notify-first.sock");
+    let reader = UnixDatagram::bind(&notify).unwrap();
+    let mut guard = spawn_guard(&notify);
+    let mut message = [0; 32];
+    let size = tokio::time::timeout(Duration::from_secs(6), reader.recv(&mut message))
+        .await
+        .expect("guard confirms startup")
+        .unwrap();
+    assert_eq!(&message[..size], b"READY=1");
+    let original = load_operator_time(&socket).await.unwrap();
+    sources.set_available(false);
+    let size = tokio::time::timeout(Duration::from_secs(1), reader.recv(&mut message))
+        .await
+        .expect("usable holdover keeps the guard running")
+        .unwrap();
+    assert_eq!(&message[..size], b"WATCHDOG=1");
+    let status = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(status) = guard.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("guard stops before the original time authority ends");
+    assert!(!status.success());
+    assert!(
+        original.sample().is_ok(),
+        "the stop margin preserves time to shut down"
+    );
+
+    let notify = directory.path().join("notify-restart.sock");
+    let reader = UnixDatagram::bind(&notify).unwrap();
+    let _guard = spawn_guard(&notify);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), reader.recv(&mut message))
+            .await
+            .is_err()
+    );
+    sources.set_available(true);
+    let size = tokio::time::timeout(Duration::from_secs(6), reader.recv(&mut message))
+        .await
+        .expect("restart waits for a fresh observation")
+        .unwrap();
+    assert_eq!(&message[..size], b"READY=1");
+}
+
 async fn exercise_online_status(use_authenticated_time: bool) {
     #[cfg(target_os = "linux")]
     let time_servers = if use_authenticated_time {

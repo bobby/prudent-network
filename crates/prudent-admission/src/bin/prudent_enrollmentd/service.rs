@@ -52,6 +52,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "time.rs"]
 mod authenticated_time;
+#[cfg(target_os = "linux")]
+#[path = "receiver_time.rs"]
+mod receiver_time;
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MAX_OPERATOR_BODY_BYTES: usize = 1024;
@@ -80,6 +83,12 @@ enum Command {
     ServeTime {
         #[arg(long)]
         config: PathBuf,
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Report receiver readiness to systemd while its authority clock is usable.
+    #[cfg(target_os = "linux")]
+    GuardReceiverTime {
         #[arg(long)]
         socket: PathBuf,
     },
@@ -617,6 +626,8 @@ pub async fn run() -> Result<(), Failure> {
             let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
             serve_time(config, socket).await
         }
+        #[cfg(target_os = "linux")]
+        Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,
         Command::Offer {
             admin_socket,
             witnessed_device,

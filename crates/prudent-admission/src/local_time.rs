@@ -83,6 +83,13 @@ pub enum LocalTimeError {
 /// selects the Site socket on the same host. The original holdover budget
 /// follows the anchor, including elapsed time spent transferring it.
 pub async fn load_operator_time(socket: &Path) -> Result<DecisionTimeSource, LocalTimeError> {
+    Ok(DecisionTimeSource::Interval(Arc::new(
+        load_holdover(socket).await?,
+    )))
+}
+
+/// Read an observation for a service that needs to reserve time to stop.
+pub async fn load_holdover(socket: &Path) -> Result<RoughtimeHoldover, LocalTimeError> {
     let elapsed = boot_elapsed_clock()?;
     let is_private = |path: &Path, is_socket: bool| {
         std::fs::symlink_metadata(path).is_ok_and(|meta| {
@@ -129,8 +136,10 @@ pub async fn load_operator_time(socket: &Path) -> Result<DecisionTimeSource, Loc
     }
     let observation: LocalTimeObservation =
         serde_json::from_slice(&body).map_err(|_| LocalTimeError::Observation)?;
-    let source = RoughtimeHoldover::from_trusted_anchor(observation.into_anchor()?, elapsed)?;
-    Ok(DecisionTimeSource::Interval(Arc::new(source)))
+    Ok(RoughtimeHoldover::from_trusted_anchor(
+        observation.into_anchor()?,
+        elapsed,
+    )?)
 }
 
 #[cfg(target_os = "linux")]

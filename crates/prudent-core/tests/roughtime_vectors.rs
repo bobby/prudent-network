@@ -140,7 +140,8 @@ fn holdover_uses_bounded_elapsed_drift_and_rejects_point_consumers() {
         },
     )
     .unwrap();
-    let decision = DecisionTime::from_interval_clock(Arc::new(source));
+    let source = Arc::new(source);
+    let decision = DecisionTime::from_interval_clock(source.clone());
     assert_eq!(
         decision.now_ms(),
         Err(DecisionTimeError::IntervalUnsupported)
@@ -150,6 +151,12 @@ fn holdover_uses_bounded_elapsed_drift_and_rejects_point_consumers() {
     let projected = decision.interval().unwrap();
     assert_eq!(projected.earliest_ms(), 1_700_499_998_998);
     assert_eq!(projected.latest_ms(), 1_700_500_003_752);
+    assert_eq!(source.checked_interval_with_margin(500).unwrap(), projected);
+    assert_eq!(
+        source.checked_interval_with_margin(4000),
+        Err(DecisionTimeError::HoldoverUnavailable),
+    );
+    assert_eq!(decision.interval().unwrap(), projected);
     assert_eq!(
         decision.check_interval_until(projected.latest_ms()),
         Err(DecisionTimeError::Expired {

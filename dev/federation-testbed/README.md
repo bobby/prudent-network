@@ -470,6 +470,34 @@ and publication after checking each receiver's floor. A signer and inventory
 recovered from backup still need the deployment's independent continuity
 check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
 
+### Require authenticated time on receivers
+
+For each Linux ingress in the approved pilot, install the release's
+`prudent-enrollmentd` with the `enrollment-service` feature. Provision a
+dedicated `prudent-nebula-time` service account and give it read access to
+`/etc/prudent/receiver-time.toml`. Use the Site's approved public time policy
+from the [receiver time configuration](../../docs/site-enrollment-service.md#publish-authenticated-time-on-a-receiver-host).
+
+Install the [time source unit](systemd/prudent-nebula-time-source.service),
+the [time guard unit](systemd/prudent-nebula-time-guard.service), and the
+[Nebula time drop-in](systemd/nebula.service.d/30-prudent-receiver-time.conf)
+alongside the withdrawal startup drop-in. Reload systemd and restart the
+receiver. The guard reports ready when the authenticated interval contains the
+receiver's wall-clock reading and the observation can cover another 2.5 seconds
+of boot-clock time. When this check fails, systemd stops the dependent Nebula
+service, including its established flows. Keep the supplied one-second bounds
+for the guard watchdog and the Nebula stop. The margin also reserves time for
+scheduling and stop propagation. Choose a refresh period that leaves the
+margin available during normal operation.
+
+Time-source loss alone leaves the receiver running while usable holdover
+remains. When the guard stops the receiver, restore its approved time sources
+and start Nebula again so the withdrawal startup checks run before it listens.
+Inventory withdrawal recording remains usable while the receiver is down.
+The gate checks the host clock used by stock Nebula. Measure the actual stop
+times, including resume from suspend where applicable, and record traffic
+outcomes in the [field worksheet](../../docs/pilot-field-acceptance.md#record-the-measured-two-site-outage).
+
 ## Recover a restored Nebula receiver offline
 
 If the receiver configuration and its separate continuity directory both

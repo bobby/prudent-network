@@ -170,10 +170,13 @@ impl RoughtimeHoldover {
         holdover.checked_interval()?;
         Ok(holdover)
     }
-}
 
-impl IntervalClock for RoughtimeHoldover {
-    fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+    /// Require the observation to remain usable through a later boot-clock
+    /// reading, and return the interval for the current reading.
+    pub fn checked_interval_with_margin(
+        &self,
+        margin_ms: u64,
+    ) -> Result<TimeInterval, DecisionTimeError> {
         let unavailable = DecisionTimeError::HoldoverUnavailable;
         let floor = self.last_elapsed_ms.load(Ordering::SeqCst);
         let now = self.elapsed.elapsed_ms().ok_or(unavailable)?;
@@ -185,6 +188,14 @@ impl IntervalClock for RoughtimeHoldover {
             .last_elapsed_ms
             .fetch_max(now, Ordering::SeqCst)
             .max(now);
+        if margin_ms != 0 {
+            self.project(now.checked_add(margin_ms).ok_or(unavailable)?)?;
+        }
+        self.project(now)
+    }
+
+    fn project(&self, now: u64) -> Result<TimeInterval, DecisionTimeError> {
+        let unavailable = DecisionTimeError::HoldoverUnavailable;
         let (_, oldest_age) = elapsed_bounds(now - self.oldest_at_ms, self.policy.max_drift_ppm)
             .ok_or(unavailable)?;
         if oldest_age > self.policy.max_elapsed_ms.get() {
@@ -196,6 +207,12 @@ impl IntervalClock for RoughtimeHoldover {
             return Err(unavailable);
         }
         Ok(interval)
+    }
+}
+
+impl IntervalClock for RoughtimeHoldover {
+    fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+        self.checked_interval_with_margin(0)
     }
 }
 
