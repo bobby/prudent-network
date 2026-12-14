@@ -34,6 +34,7 @@ on:
       - "spec/cddl/credentials/**"
       - "spec/vectors/credentials/**"
       - "spec/vectors/status-list/**"
+      - "spec/vectors/status-index/**"
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
@@ -90,6 +91,7 @@ on:
       - "spec/cddl/credentials/**"
       - "spec/vectors/credentials/**"
       - "spec/vectors/status-list/**"
+      - "spec/vectors/status-index/**"
       - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
@@ -168,13 +170,14 @@ jobs:
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
-      - name: Verify and regenerate the signed DID document and discovery bundle fixtures
+      - name: Verify and regenerate the Site discovery and status index fixtures
         run: |
           cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
           cargo test --locked -p prudent-admission --test did_document_signature_vectors
+          cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
           go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
-            -run '^Test(XSiteTrustBundle|DIDDocumentSignature)Vectors$' \
-            -args -regenerate-trust-bundle -regenerate-did-companion
+            -run '^Test(XSiteTrustBundle|DIDDocumentSignature|StatusSnapshot)Vectors$' \
+            -args -regenerate-trust-bundle -regenerate-did-companion -regenerate-status-index
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:

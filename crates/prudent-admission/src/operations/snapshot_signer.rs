@@ -60,6 +60,8 @@ pub const MAX_SIGNER_ROUGHTIME_PROOF: usize = MAX_ROUGHTIME_PROOF_LEN;
 pub enum SnapshotSignerError {
     #[error("COSE signing rejected: {0}")]
     Cose(String),
+    #[error("snapshot payload rejected: {0}")]
+    Snapshot(String),
     /// `buckets.len()` exceeds [`MAX_SIGNER_BUCKETS`]. Caller passed
     /// an over-cap inventory; the signer refuses pre-sign so the
     /// caller learns the discrimination rather than producing an
@@ -214,7 +216,9 @@ impl SnapshotSigner {
             roughtime_proof,
         };
         Ed25519Envelope::sign(
-            snapshot.encode_payload(),
+            snapshot
+                .encode_payload()
+                .map_err(|e| SnapshotSignerError::Snapshot(e.to_string()))?,
             prudent_core::codec::CosePurpose::StatusSnapshot,
             &self.ed25519_signing_key,
         )
@@ -514,5 +518,53 @@ mod tests {
         }
         assert_eq!(signed, 1, "exactly one task must produce an envelope");
         assert_eq!(signer.last_signed_at_ms(), Some(T0));
+    }
+
+    #[test]
+    fn reciprocal_status_index_vectors() {
+        let issuer = DidUri::new("did:web:site-a.example").unwrap();
+        let key = SigningKey::from_bytes(&[0x63; 32]);
+        let pinned = key.verifying_key();
+        assert_eq!(
+            pinned.as_bytes(),
+            include_bytes!("../../../../spec/vectors/status-index/root-ed25519.bin")
+        );
+        let signer = SnapshotSigner::new(issuer.clone(), key);
+        for wire in [
+            include_bytes!("../../../../spec/vectors/status-index/empty.cose").as_slice(),
+            include_bytes!("../../../../spec/vectors/status-index/indexed.cose").as_slice(),
+        ] {
+            let verified = StatusSnapshot::verify(wire, &issuer, &pinned).expect("verify Go index");
+            let reproduced = signer
+                .force_sign(
+                    verified.buckets,
+                    verified.roughtime_proof,
+                    verified.snapshot_at,
+                )
+                .expect("reproduce Go index")
+                .encode()
+                .expect("encode COSE");
+            assert_eq!(reproduced, wire);
+        }
+
+        for invalid in [
+            include_bytes!("../../../../spec/vectors/status-index/negative/duplicate-bucket.cose")
+                .as_slice(),
+            include_bytes!("../../../../spec/vectors/status-index/negative/unknown-field.cose")
+                .as_slice(),
+            include_bytes!("../../../../spec/vectors/status-index/negative/integer-bool.cose")
+                .as_slice(),
+            include_bytes!("../../../../spec/vectors/status-index/negative/wrong-purpose.cose")
+                .as_slice(),
+        ] {
+            assert!(StatusSnapshot::verify(invalid, &issuer, &pinned).is_err());
+        }
+        let before = signer.last_signed_at_ms();
+        let buckets = sample_buckets();
+        assert!(matches!(
+            signer.force_sign(vec![buckets[0].clone(); 2], vec![], T0 + ONE_DAY_MS),
+            Err(SnapshotSignerError::Snapshot(_))
+        ));
+        assert_eq!(signer.last_signed_at_ms(), before);
     }
 }
