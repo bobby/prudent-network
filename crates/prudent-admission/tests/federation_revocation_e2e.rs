@@ -22,8 +22,11 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::{Scope, ScopeSet},
-    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC, StatusListRef, XSiteTC, XSiteTrustBundle},
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CoseContext, CosePurpose},
+    credentials::{
+        AdmissionAudience, CapabilityDelta, DidUri, MemberVC, StatusListRef, XSiteTC,
+        XSiteTrustBundle,
+    },
     identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
     status_list::{StatusListBucket, StatusListBucketError},
     transparency::LoggedEnvelope44,
@@ -60,11 +63,17 @@ impl Party {
         self.logged_to(payload, purpose, LOG)
     }
 
-    fn logged_to(&self, payload: Vec<u8>, purpose: CosePurpose, log: LogId) -> LoggedEnvelope44 {
+    fn logged_to<'a>(
+        &self,
+        payload: Vec<u8>,
+        context: impl Into<CoseContext<'a>>,
+        log: LogId,
+    ) -> LoggedEnvelope44 {
+        let context = context.into();
         let envelope =
-            HybridEnvelope44::sign(payload, purpose, &self.secret.ed25519, &self.secret.mldsa)
+            HybridEnvelope44::sign(payload, context, &self.secret.ed25519, &self.secret.mldsa)
                 .unwrap();
-        content_log::logged(envelope, purpose, &self.keys, log)
+        content_log::logged(envelope, context, &self.keys, log)
     }
 }
 
@@ -271,6 +280,107 @@ impl World {
             self.log,
         )
     }
+}
+
+#[test]
+fn shared_issuer_keys_do_not_allow_admission_authority_to_cross_audiences() {
+    let world = World::new();
+    let a = AdmissionAudience::new([0x31; 32]).unwrap();
+    let mut other = [0x31; 32];
+    other[31] ^= 1;
+    let b = AdmissionAudience::new(other).unwrap();
+    assert!(AdmissionAudience::new([0; 32]).is_err());
+
+    let check = |mut input: VerifierInput, audience| {
+        let cache = Arc::new(MemorySTHCache::new());
+        content_log::refresh(&mut input, &cache, NOW / 1_000);
+        Verifier::new(
+            world.verifier.trusted_roots().to_vec(),
+            world.provider.clone(),
+            cache,
+            world.log,
+        )
+        .with_admission_audience(audience)
+        .verify(input)
+    };
+    let bind = |wire: &LoggedEnvelope44, purpose, signer: usize, audience: &AdmissionAudience| {
+        world.sites[signer].logged_to(
+            wire.envelope.payload.clone(),
+            audience.context(purpose),
+            world.log,
+        )
+    };
+
+    let unscoped = world.input();
+    assert!(matches!(
+        check(unscoped.clone(), a),
+        Err(VerifierError::ChainSignature { hop: 0 })
+    ));
+    let mut scoped = unscoped.clone();
+    scoped.evidence.envelope = bind(&world.member, CosePurpose::MemberVc, 3, &a);
+    for (hop, link) in scoped.evidence.chain.iter_mut().enumerate() {
+        *link = ChainLink::new(bind(&link.envelope, CosePurpose::XSiteTrust, hop, &a));
+    }
+    scoped.evidence.federation_groups[0] =
+        bind(&world.groups[0], CosePurpose::FederationGroup, 0, &a);
+    let claim = MemberVC::decode_from_envelope(&world.member.envelope).unwrap();
+    let delta = CapabilityDelta {
+        delta_id: [0x17; 16],
+        vc_id_ref: claim.vc_id,
+        issuer: claim.issuer,
+        added_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        removed_capabilities: ScopeSet::from_strings(["audit.read"]).unwrap(),
+        valid_from: NOW - 1_000,
+        valid_until: NOW + 86_400_000,
+        status_list_ref: StatusListRef::new(MEMBER_URL, 0, 6).unwrap(),
+    };
+    scoped.evidence.active_deltas = vec![world.sites[3].logged_to(
+        delta.encode_payload(),
+        a.context(CosePurpose::CapabilityDelta),
+        world.log,
+    )];
+    assert!(check(scoped.clone(), a).is_ok());
+    assert!(matches!(
+        check(scoped.clone(), b),
+        Err(VerifierError::ChainSignature { hop: 0 })
+    ));
+
+    let mut wrong_member = scoped.clone();
+    wrong_member.evidence.envelope = bind(&world.member, CosePurpose::MemberVc, 3, &b);
+    assert!(matches!(
+        check(wrong_member, a),
+        Err(VerifierError::HybridVerify(_))
+    ));
+    let mut wrong_group = scoped.clone();
+    wrong_group.evidence.federation_groups[0] =
+        bind(&world.groups[0], CosePurpose::FederationGroup, 0, &b);
+    assert!(matches!(
+        check(wrong_group, a),
+        Err(VerifierError::FederationGroupSignature { .. })
+    ));
+    let mut wrong_delta = scoped.clone();
+    wrong_delta.evidence.active_deltas[0] = bind(
+        &scoped.evidence.active_deltas[0],
+        CosePurpose::CapabilityDelta,
+        3,
+        &b,
+    );
+    assert!(matches!(
+        check(wrong_delta, a),
+        Err(VerifierError::DeltaSignature { .. })
+    ));
+
+    let member = &mut scoped.evidence.envelope;
+    *member = content_log::logged(
+        member.envelope.clone(),
+        b.context(CosePurpose::MemberVc),
+        &world.sites[3].keys,
+        world.log,
+    );
+    assert!(
+        check(scoped, a).is_err(),
+        "the receipt must bind the signature's audience"
+    );
 }
 
 fn signed_negative(name: &str, purpose: CosePurpose, signer: &Party) -> LoggedEnvelope44 {

@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,7 +39,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 	}
 	aEd, aML, aKeys := fixtureKeys(t, 0x91)
 	bEd, bML, bKeys := fixtureKeys(t, 0x92)
-	cEd, _, cKeys := fixtureKeys(t, 0x93)
+	cEd, cML, cKeys := fixtureKeys(t, 0x93)
 	dEd, dML, dKeys := fixtureKeys(t, 0x96)
 	newArtifact := func(c *cose.Envelope) []byte {
 		t.Helper()
@@ -151,9 +152,11 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 		revokedIndex                                        int
 		replaceLink, disconnect, omitStatus, wrongStatusKey bool
 		direct, directWithChain, reorderDeltas              bool
+		scoped                                              bool
 		want                                                error
 	}{
 		{name: "complete multihop", groups: []loggedTestArtifact{narrow}},
+		{name: "same issuer keys across different audiences", groups: []loggedTestArtifact{narrow}, scoped: true},
 		{name: "signed delta order and both scope ceilings", groups: []loggedTestArtifact{narrow}, reorderDeltas: true},
 		{name: "direct trust", direct: true},
 		{name: "direct trust rejects an unused chain", direct: true, directWithChain: true, want: ErrMembershipChain},
@@ -189,7 +192,34 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			}
 			groupStart := len(entries)
 			entries = append(entries, c.groups...)
-			logged, log, receipt := signedLoggedTestArtifacts(t, now, entries)
+			audience := repeatedBytes32(0x31)
+			var binding []byte
+			if c.scoped {
+				binding = audience[:]
+				type fixtureSigner struct {
+					ed ed25519.PrivateKey
+					ml *mldsa.PrivateKey
+				}
+				signers := map[[32]byte]fixtureSigner{
+					aKeys.Ed25519: {aEd, aML},
+					bKeys.Ed25519: {bEd, bML},
+					cKeys.Ed25519: {cEd, cML},
+					dKeys.Ed25519: {dEd, dML},
+				}
+				for i, entry := range entries {
+					logged, err := decodeLoggedHybrid44(entry.wire, maxCarrierCredential)
+					if err != nil {
+						t.Fatal(err)
+					}
+					signer := signers[entry.issuer.Ed25519]
+					signed, err := cose.Sign(cose.Hybrid44, logged.envelope.Payload, entry.purpose, binding, signer.ed, signer.ml)
+					if err != nil {
+						t.Fatal(err)
+					}
+					entries[i].wire = newArtifact(signed)
+				}
+			}
+			logged, log, receipt, _, _ := signedLoggedTestCorpusBinding(t, now, entries, binding)
 			presentation := Presentation{Member: loggedFixtureBytes(logged[0])}
 			if !c.direct || c.directWithChain {
 				for _, link := range logged[1:4] {
@@ -268,6 +298,24 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			if c.direct {
 				deltas = nil
 				wantScopes = []string{"mesh.bootstrap", "mesh.peer"}
+			}
+			if c.scoped {
+				if _, err := verifier.Verify(wire, deltas, sources, now); err == nil {
+					t.Fatal("accepted scoped authority with an empty expected binding")
+				}
+				other := audience
+				other[31] ^= 1
+				wrong, err := verifier.WithAdmissionAudience(other)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := wrong.Verify(wire, deltas, sources, now); err == nil {
+					t.Fatal("accepted authority from another deployment with the same roots")
+				}
+				verifier, err = verifier.WithAdmissionAudience(audience)
+				if err != nil {
+					t.Fatal(err)
+				}
 			}
 			result, err := verifier.Verify(wire, deltas, sources, now)
 			if c.name == "complete multihop" {

@@ -76,6 +76,30 @@ pub use site_root_transition_proofs::{
 pub use x_site_tc::XSiteTC;
 pub use x_site_trust_bundle::XSiteTrustBundle;
 
+/// A relying service's independently configured Admission audience.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct AdmissionAudience([u8; 32]);
+
+impl AdmissionAudience {
+    pub fn new(bytes: [u8; 32]) -> Result<Self, CredentialError> {
+        if bytes == [0; 32] {
+            return Err(CredentialError::WrongField {
+                field: "admission_audience",
+                reason: "must be nonzero",
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Use the same context for the signature and transparency commitment.
+    pub const fn context(
+        &self,
+        purpose: crate::codec::CosePurpose,
+    ) -> crate::codec::CoseContext<'_> {
+        crate::codec::CoseContext::for_admission_audience(purpose, &self.0)
+    }
+}
+
 // --- size caps (L7) ----------------------------------------------------
 
 /// Maximum Federation Group bundles in one admission presentation (ADR-0097).

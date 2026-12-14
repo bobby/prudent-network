@@ -15,10 +15,11 @@ use std::{num::NonZeroU64, sync::Arc};
 
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
-use prudent_core::codec::CosePurpose;
+use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{
-    CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
+    AdmissionAudience, CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC,
+    XSiteTC,
 };
 use prudent_core::identity::KeySetBytes;
 #[cfg(all(feature = "durable-status", not(madsim)))]
@@ -367,6 +368,7 @@ impl VerifiedClaim {
 #[derive(Clone)]
 pub struct Verifier {
     policy_context: Arc<()>,
+    audience: Option<AdmissionAudience>,
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
     status_max_age_ms: u64,
@@ -384,8 +386,19 @@ enum ReceiptPolicy<'a> {
 
 struct ReceiptChecks<'a> {
     policy: ReceiptPolicy<'a>,
+    audience: Option<&'a AdmissionAudience>,
     log: LogId,
     time: &'a DecisionTime,
+}
+
+fn admission_context(
+    purpose: CosePurpose,
+    audience: Option<&AdmissionAudience>,
+) -> CoseContext<'_> {
+    match audience {
+        Some(audience) => audience.context(purpose),
+        None => purpose.into(),
+    }
 }
 
 impl ReceiptChecks<'_> {
@@ -395,7 +408,11 @@ impl ReceiptChecks<'_> {
         purpose: CosePurpose,
         issuer: &KeySetBytes,
     ) -> Result<u64, VerifierError> {
-        let leaf = logged.expected_leaf(purpose, issuer, &self.log.0)?;
+        let leaf = logged.expected_leaf(
+            admission_context(purpose, self.audience),
+            issuer,
+            &self.log.0,
+        )?;
         let proof = &logged.receipt.inclusion;
         match &mut self.policy {
             ReceiptPolicy::Cached(cache) => verify_receipt_at(
@@ -605,6 +622,7 @@ impl Verifier {
         );
         Self {
             policy_context: Arc::new(()),
+            audience: None,
             trusted_roots,
             status_provider,
             status_max_age_ms: u64::MAX,
@@ -613,6 +631,15 @@ impl Verifier {
             #[cfg(feature = "durable-status")]
             root_lineage: None,
         }
+    }
+
+    /// Require one independently configured audience for all logged membership
+    /// authority. Cached authentication under an earlier policy cannot be reused.
+    pub fn with_admission_audience(&self, audience: AdmissionAudience) -> Self {
+        let mut verifier = self.clone();
+        verifier.audience = Some(audience);
+        verifier.policy_context = Arc::new(());
+        verifier
     }
 
     /// Apply a stricter age limit measured from each status bucket's signed
@@ -961,8 +988,12 @@ impl Verifier {
                 claim.issuer.as_str()
             )));
         } else {
-            let outcome: ChainOutcome =
-                walk_chain_interval(&evidence.chain, &self.trusted_roots, now)?;
+            let outcome: ChainOutcome = walk_chain_interval(
+                &evidence.chain,
+                &self.trusted_roots,
+                now,
+                admission_context(CosePurpose::XSiteTrust, self.audience.as_ref()),
+            )?;
             if outcome.issuer != claim.issuer {
                 return Err(VerifierError::ChainBreak(format!(
                     "chain tail subject {} != credential issuer {}",
@@ -995,7 +1026,7 @@ impl Verifier {
 
         (envelope)
             .verify_bytes(
-                prudent_core::codec::CosePurpose::MemberVc,
+                admission_context(CosePurpose::MemberVc, self.audience.as_ref()),
                 &issuer_pubkeys.ed25519,
                 &issuer_pubkeys.mldsa,
             )
@@ -1027,6 +1058,7 @@ impl Verifier {
         let now = time.interval()?;
         let mut receipts = ReceiptChecks {
             policy,
+            audience: self.audience.as_ref(),
             log: self.rekor_log_id,
             time: &time,
         };
@@ -1383,7 +1415,7 @@ impl Verifier {
 
             (env)
                 .verify_bytes(
-                    prudent_core::codec::CosePurpose::FederationGroup,
+                    admission_context(CosePurpose::FederationGroup, self.audience.as_ref()),
                     &admin.root_pubkeys.ed25519,
                     &admin.root_pubkeys.mldsa,
                 )
@@ -1454,7 +1486,7 @@ impl Verifier {
 
             (env)
                 .verify_bytes(
-                    prudent_core::codec::CosePurpose::CapabilityDelta,
+                    admission_context(CosePurpose::CapabilityDelta, self.audience.as_ref()),
                     &issuer_pubkeys.ed25519,
                     &issuer_pubkeys.mldsa,
                 )

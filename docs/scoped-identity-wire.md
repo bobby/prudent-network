@@ -207,7 +207,9 @@ COSE context. The purpose labels and CBOR payload schemas stay as registered.
 The exact external AAD is the literal `prudent-cose-v1\0`, the 8-byte
 big-endian purpose length and purpose bytes, then the 8-byte big-endian
 binding length and all 32 audience bytes. The same context enters the private
-transparency commitment for each artifact. Status signatures and public
+transparency commitment for each artifact. Rust and Go check the
+[shared context vectors](../spec/vectors/cose/admission-audience.tsv).
+Status signatures and public
 checkpoint signatures stay tied to their own publishers. The verifier matches
 status and receipt evidence to the already authenticated claims.
 

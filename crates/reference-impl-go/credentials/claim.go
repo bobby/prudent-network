@@ -152,10 +152,14 @@ func (r *claimReader) finish() error {
 }
 
 func verifyClaim(env *cose.Envelope, purpose, expectedIssuer, signedIssuer string, edPublic, mlPublic []byte, from, until, now uint64) error {
+	return verifyClaimContext(env, purpose, nil, expectedIssuer, signedIssuer, edPublic, mlPublic, from, until, now)
+}
+
+func verifyClaimContext(env *cose.Envelope, purpose string, binding []byte, expectedIssuer, signedIssuer string, edPublic, mlPublic []byte, from, until, now uint64) error {
 	if expectedIssuer != signedIssuer {
 		return ErrIssuer
 	}
-	if err := env.Verify(purpose, nil, edPublic, mlPublic); err != nil {
+	if err := env.Verify(purpose, binding, edPublic, mlPublic); err != nil {
 		return err
 	}
 	if now < from || now >= until {

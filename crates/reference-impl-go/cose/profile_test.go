@@ -170,3 +170,32 @@ func TestNoncanonicalEmbeddedAndCriticalProtectedHeaders(t *testing.T) {
 		}
 	}
 }
+
+func TestAdmissionAudienceExternalAAD(t *testing.T) {
+	wire, err := os.ReadFile("../../../spec/vectors/cose/admission-audience.tsv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, line := range strings.Split(strings.TrimSpace(string(wire)), "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Split(line, "\t")
+		if len(fields) != 3 {
+			t.Fatal("invalid audience fixture")
+		}
+		audience := unhex(t, fields[1])
+		if len(audience) != 32 {
+			t.Fatal("invalid audience length")
+		}
+		aad, err := ExternalAAD(fields[0], audience)
+		if err != nil || !bytes.Equal(aad, unhex(t, fields[2])) {
+			t.Fatalf("audience context differs for %s: %v", fields[0], err)
+		}
+		checked++
+	}
+	if checked != 8 {
+		t.Fatalf("checked %d audience cases, want 8", checked)
+	}
+}

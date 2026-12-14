@@ -127,13 +127,19 @@ pub fn walk_chain(
     trusted_roots: &[TrustedRoot],
     now_ms: u64,
 ) -> Result<ChainOutcome, VerifierError> {
-    walk_chain_interval(chain, trusted_roots, TimeInterval::at(now_ms))
+    walk_chain_interval(
+        chain,
+        trusted_roots,
+        TimeInterval::at(now_ms),
+        prudent_core::codec::CosePurpose::XSiteTrust.into(),
+    )
 }
 
 pub(crate) fn walk_chain_interval(
     chain: &[ChainLink],
     trusted_roots: &[TrustedRoot],
     now: TimeInterval,
+    context: prudent_core::codec::CoseContext<'_>,
 ) -> Result<ChainOutcome, VerifierError> {
     if chain.is_empty() {
         return Err(VerifierError::ChainBreak(
@@ -189,7 +195,7 @@ pub(crate) fn walk_chain_interval(
 
         (link.envelope.envelope)
             .verify_bytes(
-                prudent_core::codec::CosePurpose::XSiteTrust,
+                context,
                 &prior_subject_pubkeys.ed25519,
                 &prior_subject_pubkeys.mldsa,
             )

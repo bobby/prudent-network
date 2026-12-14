@@ -95,6 +95,16 @@ impl<'a> CoseContext<'a> {
             binding: &[],
         }
     }
+    pub(crate) const fn for_admission_audience(
+        purpose: CosePurpose,
+        audience: &'a [u8; 32],
+    ) -> Self {
+        Self {
+            purpose,
+            binding: audience,
+        }
+    }
+
     #[cfg(feature = "crypto")]
     pub(crate) const fn for_network(
         purpose: CosePurpose,

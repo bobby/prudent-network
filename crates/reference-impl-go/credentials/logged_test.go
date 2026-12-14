@@ -90,6 +90,11 @@ func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArt
 
 func signedLoggedTestCorpus(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedEnvelope, CredentialLogPin, transparency.CheckpointReceipt, string, []byte) {
 	t.Helper()
+	return signedLoggedTestCorpusBinding(t, now, entries, nil)
+}
+
+func signedLoggedTestCorpusBinding(t *testing.T, now uint64, entries []loggedTestArtifact, binding []byte) ([]loggedEnvelope, CredentialLogPin, transparency.CheckpointReceipt, string, []byte) {
+	t.Helper()
 	const origin = "conformance.example/credential-log"
 	const name = "conformance.example/credential-log-key"
 	seed := bytes.Repeat([]byte{0x71}, ed25519.SeedSize)
@@ -128,7 +133,7 @@ func signedLoggedTestCorpus(t *testing.T, now uint64, entries []loggedTestArtifa
 			t.Fatal(err)
 		}
 		item.index, item.size, item.log = uint64(i), uint64(len(entries)), policy.ID
-		context, err := cose.ExternalAAD(e.purpose, nil)
+		context, err := cose.ExternalAAD(e.purpose, binding)
 		if err != nil {
 			t.Fatal(err)
 		}
