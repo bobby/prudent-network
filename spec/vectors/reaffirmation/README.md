@@ -12,6 +12,12 @@ pinned Site key, and regenerates byte-identical proof and signature bytes.
 The reusable Go credential implementation reproduces the locked request,
 signed challenge and proof, and rejects the malformed flow messages.
 
+The four `positive/deployment-*.cbor` artifacts use the audience `31`
+repeated 32 times with the same public fixture keys. They cover the
+audience-bound member, signed challenge, raw member proof, and signed RAC.
+The Rust and Go suites reproduce the scoped proof bytes and reject a
+different expected audience.
+
 The ten negative files contain old/extra-field maps or invalid RAC lifetimes.
 Every signed negative has a valid Site signature under the correct COSE purpose;
 rejection is not a substitute signature failure. `rac-overlong` and

@@ -16,10 +16,10 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
-    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CoseContext, CosePurpose},
     credentials::{
-        CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, StatusListRef,
-        XSiteTC,
+        AdmissionAudience, CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest,
+        MemberVC, StatusListRef, XSiteTC,
     },
     identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
     reaffirmation::{ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
@@ -211,18 +211,19 @@ impl World {
         world.publish(now);
         world
     }
-    fn anchor(
+    fn anchor<'a>(
         log: &MemoryContentLog,
         site: &Party,
         payload: Vec<u8>,
-        purpose: CosePurpose,
+        context: impl Into<CoseContext<'a>>,
     ) -> LoggedEnvelope44 {
+        let context = context.into();
         let envelope =
-            HybridEnvelope44::sign(payload, purpose, &site.secret.ed25519, &site.secret.mldsa)
+            HybridEnvelope44::sign(payload, context, &site.secret.ed25519, &site.secret.mldsa)
                 .unwrap();
         let opening = CommitmentOpening::new([0x71; 32]);
         let encoded = envelope.encode().unwrap();
-        let binding = LogBinding::new(&encoded, purpose, &site.keys, &LOG.0, &opening).unwrap();
+        let binding = LogBinding::new(&encoded, context, &site.keys, &LOG.0, &opening).unwrap();
         let req = AnchorRequest::prepare(&binding, AnchorEntropy::new([0x72; 32])).unwrap();
         let receipt = log.submit(&req, 0).now_or_never().unwrap().unwrap();
         LoggedEnvelope44 {
@@ -232,12 +233,18 @@ impl World {
         }
     }
     pub fn publish(&mut self, now: u64) {
+        self.publish_for_audience(now, None);
+    }
+
+    pub fn publish_for_audience(&mut self, now: u64, audience: Option<&AdmissionAudience>) {
+        let context =
+            |purpose| audience.map_or(CoseContext::new(purpose), |value| value.context(purpose));
         let home = self.sites.len() - 1;
         self.evidence = MembershipEvidence::new(Self::anchor(
             &self.log,
             &self.sites[home],
             self.vc.encode_payload(),
-            CosePurpose::MemberVc,
+            context(CosePurpose::MemberVc),
         ));
         self.evidence.chain = self
             .tcs
@@ -248,7 +255,7 @@ impl World {
                     &self.log,
                     &self.sites[i],
                     tc.encode_payload(),
-                    CosePurpose::XSiteTrust,
+                    context(CosePurpose::XSiteTrust),
                 ))
             })
             .collect();
@@ -260,7 +267,7 @@ impl World {
                     &self.log,
                     &self.sites[0],
                     g.encode_payload(),
-                    CosePurpose::FederationGroup,
+                    context(CosePurpose::FederationGroup),
                 )
             })
             .collect();
@@ -272,7 +279,7 @@ impl World {
                     &self.log,
                     &self.sites[home],
                     d.encode_payload(),
-                    CosePurpose::CapabilityDelta,
+                    context(CosePurpose::CapabilityDelta),
                 )
             })
             .collect();

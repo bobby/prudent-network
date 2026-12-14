@@ -345,8 +345,15 @@ isolation.
 | `l2-pairwise-response` | Retain configured group context under ADR-0138. Check the matching initiation and participants before accepting keys. |
 | `tls-key-delegation` | Retain explicit checks of the configured GID, expected certificate role/key, full four-key binding, derived address and validity. A valid delegation still requires live proof of possession and applicable admission. |
 
-Additional retained signatures need their own checks. Bind the raw RAC proof
-to the verified challenge, expected Site key and selected scope. Bind each raw
+Reaffirmation in a provisioned deployment uses the full Admission audience
+in the challenge and RAC COSE external bindings. The member signs the
+authenticated challenge fields and pinned Site key, followed by the
+length-prefixed audience, under the literal `prudent-rac-proof-v3\0` tag.
+The Site keeps each challenge with its issuing Site, signing key, and
+audience and checks them before redemption. The verifier checks the RAC under the
+currently authenticated membership's policy and original authority ceiling.
+
+Additional retained signatures need their own checks. Bind each raw
 officer authorization to the full deployment, round and intended subject.
 The current AEM control frames use the direct network-bound QUIC peer.
 ADR-0145 retires the unused PinSketch failure signing input. #79 tracks the inventory and conformance of raw signing inputs,

@@ -29,6 +29,8 @@ pub enum RacError {
     MemberSignatureFailed,
     #[error("challenge not found or already redeemed")]
     ChallengeNotFound,
+    #[error("retained challenge belongs to a different Site, key, or deployment")]
+    ChallengeScopeMismatch,
     #[error("challenge changed during validation")]
     ChallengeChanged,
     #[error("clock precedes challenge issuance: now={now} < issued_at={issued_at}")]

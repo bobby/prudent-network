@@ -88,6 +88,18 @@ func (claim *ReaffirmationClaim) Encode() ([]byte, error) {
 // VerifyReaffirmation authenticates the token's signed claim. Using it as
 // liveness evidence also requires a prior authenticated membership decision.
 func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
+	return verifyReaffirmation(wire, issuer, edPublic, now, nil)
+}
+
+// VerifyReaffirmationForAudience authenticates a RAC for the selected deployment.
+func VerifyReaffirmationForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*ReaffirmationClaim, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
+	return verifyReaffirmation(wire, issuer, edPublic, now, audience[:])
+}
+
+func verifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64, binding []byte) (*ReaffirmationClaim, error) {
 	env, err := cose.Decode(wire, cose.Sign1, maxReaffirmationMessage)
 	if err != nil {
 		return nil, err
@@ -96,7 +108,7 @@ func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyClaim(env, "reaffirmation", issuer, claim.Issuer, edPublic, nil, claim.IssuedAt, claim.ValidUntil, now); err != nil {
+	if err := verifyClaimContext(env, "reaffirmation", binding, issuer, claim.Issuer, edPublic, nil, claim.IssuedAt, claim.ValidUntil, now); err != nil {
 		return nil, err
 	}
 	return claim, nil

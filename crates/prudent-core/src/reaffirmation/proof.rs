@@ -1,14 +1,14 @@
 //! Compact Message 3. The signature binds all fields of the authenticated
 //! signed challenge; redundant nonce/time/VC echoes are removed (ADR-0100).
 use super::{
-    open_message_with_limit, proof_signing_input, ReAffirmChallenge, ReAffirmError,
+    open_message_with_limit, proof_signing_input_with_audience, ReAffirmChallenge, ReAffirmError,
     DEFAULT_CHALLENGE_VALIDITY_MS, DEFAULT_TIMESTAMP_TOLERANCE_MS,
 };
 use crate::{
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{
         extract_bytes, extract_bytes16, extract_protocol_version, extract_string_capped,
-        insert_bytes, CredentialError, DidUri, MemberCredentialDigest, MemberVC,
+        insert_bytes, AdmissionAudience, CredentialError, DidUri, MemberCredentialDigest, MemberVC,
         MAX_TYPE_DISCRIMINATOR_LEN,
     },
 };
@@ -37,8 +37,51 @@ impl ReAffirmProof {
         member_key: &SigningKey,
         now_ms: u64,
     ) -> Result<Self, ReAffirmError> {
+        Self::from_expected_challenge(
+            envelope,
+            expected_site,
+            site_key,
+            member_envelope,
+            member_key,
+            now_ms,
+            None,
+        )
+    }
+
+    /// Verify a challenge against the local deployment and pinned Site before using the member key.
+    pub fn from_challenge_for_audience(
+        envelope: &Ed25519Envelope,
+        expected_site: &DidUri,
+        site_key: &VerifyingKey,
+        member_envelope: &HybridEnvelope44,
+        member_key: &SigningKey,
+        now_ms: u64,
+        audience: &AdmissionAudience,
+    ) -> Result<Self, ReAffirmError> {
+        Self::from_expected_challenge(
+            envelope,
+            expected_site,
+            site_key,
+            member_envelope,
+            member_key,
+            now_ms,
+            Some(audience),
+        )
+    }
+
+    fn from_expected_challenge(
+        envelope: &Ed25519Envelope,
+        expected_site: &DidUri,
+        site_key: &VerifyingKey,
+        member_envelope: &HybridEnvelope44,
+        member_key: &SigningKey,
+        now_ms: u64,
+        audience: Option<&AdmissionAudience>,
+    ) -> Result<Self, ReAffirmError> {
         let challenge = ReAffirmChallenge::decode_from_envelope(envelope)?;
-        envelope.verify(CosePurpose::ReaffirmationChallenge, site_key)?;
+        let purpose = CosePurpose::ReaffirmationChallenge;
+        let context = audience.map_or(purpose.into(), |value| value.context(purpose));
+        envelope.verify(context, site_key)?;
         let member = MemberVC::decode_from_envelope(member_envelope)?;
         if &challenge.site_did != expected_site {
             return Err(ReAffirmError::ChallengeMismatch("Site DID"));
@@ -65,7 +108,11 @@ impl ReAffirmProof {
         {
             return Err(ReAffirmError::ChallengeTime);
         }
-        let input = zeroize::Zeroizing::new(proof_signing_input(&challenge, site_key.as_bytes()));
+        let input = zeroize::Zeroizing::new(proof_signing_input_with_audience(
+            &challenge,
+            site_key.as_bytes(),
+            audience,
+        ));
         Ok(Self {
             challenge_id: challenge.challenge_id,
             member_sig: member_key.sign(input.as_ref()).to_bytes(),

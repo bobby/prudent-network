@@ -348,7 +348,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				env, err := cose.Sign(cose.Sign1, payload, "reaffirmation-challenge", nil, aEd, nil)
+				env, err := cose.Sign(cose.Sign1, payload, "reaffirmation-challenge", binding, aEd, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -359,7 +359,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				return signed
 			}
 			signed := signChallenge(challenge)
-			proof, err := SignReaffirmationProof(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now)
+			proof, err := signReaffirmationProof(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, verifier.audience)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -372,8 +372,48 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				t.Fatalf("proof transferred to a different signed challenge: %v", err)
 			}
 			forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
-			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrTime) {
+			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrMembershipPolicy) {
 				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+			}
+			if c.scoped {
+				reaffirmationIssuer, err := NewReaffirmationIssuerForAudience(anchor, aKeys.Ed25519, 8,
+					func() (uint64, error) { return now, nil }, audience)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request, err := BuildReaffirmationRequest(logged[0].wire, anchor, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				verify := func(at uint64) (VerifiedMembership, error) { return verifier.Verify(wire, deltas, sources, at) }
+				signed, err := reaffirmationIssuer.IssueChallenge(request,
+					ReaffirmationNonce{ID: [16]byte{3}, Nonce: [16]byte{4}}, aEd, verify)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := audience
+				other[31] ^= 1
+				if _, err := SignReaffirmationProofForAudience(
+					signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, other,
+				); err == nil {
+					t.Fatal("signed a challenge scoped to another deployment")
+				}
+				reply, err := SignReaffirmationProofForAudience(
+					signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, audience,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				issued, err := reaffirmationIssuer.RedeemProof(reply, [16]byte{5}, aEd, verify)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := VerifyReaffirmationForAudience(issued, anchor, aKeys.Ed25519[:], now, other); err == nil {
+					t.Fatal("reaffirmation verified in another deployment")
+				}
+				if _, err := verifier.VerifyReaffirmationLiveness(issued, result, anchor, status, floor, now); err != nil {
+					t.Fatal(err)
+				}
 			}
 			bootstrap := SignedBootstrap{Signer: presentation.Member, Chain: presentation.Chain, Groups: presentation.Groups}
 			network := [5]byte{0x12, 0x34, 0x56, 0x78, 0x90}
@@ -425,7 +465,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			}
 			rac := ReaffirmationClaim{MemberID: result.Member.ID, CredentialDigest: challenge.Digest,
 				Issuer: anchor, IssuedAt: now, ValidUntil: now + 20_000}
-			token := signMembershipRAC(t, rac, aEd)
+			token := signMembershipRAC(t, rac, aEd, binding)
 			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); err != nil || live.ValidUntilMS != now+10_000 {
 				t.Fatalf("cached liveness inherited the wrong authority deadline: %v", err)
 			}
@@ -442,7 +482,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				t.Fatalf("cached membership accepted another store namespace: %v", err)
 			}
 			rac.CredentialDigest[0] ^= 1
-			if _, err := verifier.VerifyReaffirmationLiveness(signMembershipRAC(t, rac, aEd), result, anchor, status, floor, now); !errors.Is(err, ErrCredentialReference) {
+			if _, err := verifier.VerifyReaffirmationLiveness(signMembershipRAC(t, rac, aEd, binding), result, anchor, status, floor, now); !errors.Is(err, ErrCredentialReference) {
 				t.Fatalf("cached membership accepted a different signed RAC digest: %v", err)
 			}
 			refresh := StatusBucketClaim{Issuer: siteB, URL: "https://b.example/status/0.cbor", Size: 8,
@@ -509,13 +549,13 @@ func publishMembershipStatus(t *testing.T, store *StatusHistory, floor StatusHis
 	return next
 }
 
-func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.PrivateKey) []byte {
+func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.PrivateKey, binding []byte) []byte {
 	t.Helper()
 	payload, err := claim.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := cose.Sign(cose.Sign1, payload, "reaffirmation", nil, key, nil)
+	env, err := cose.Sign(cose.Sign1, payload, "reaffirmation", binding, key, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

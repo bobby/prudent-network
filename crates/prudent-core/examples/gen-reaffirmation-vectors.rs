@@ -4,7 +4,7 @@ use prudent_core::{
     codec::{
         cbor::decode_with_limit, cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose,
     },
-    credentials::{DidUri, MemberCredentialDigest, MemberVC, Rac},
+    credentials::{AdmissionAudience, DidUri, MemberCredentialDigest, MemberVC, Rac},
     identity::{derive_keyset_from_seed, KeySetBytes},
     reaffirmation::{proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
 };
@@ -100,6 +100,49 @@ fn main() {
         ("proof", proof.encode()),
         ("rac", signed_rac.encode().unwrap()),
         ("member", member.encode().unwrap()),
+    ] {
+        fs::write(root.join(format!("positive/{name}.cbor")), wire).unwrap();
+    }
+    let audience = AdmissionAudience::new([0x31; 32]).unwrap();
+    let scoped_member = HybridEnvelope44::sign(
+        claim.encode_payload(),
+        audience.context(CosePurpose::MemberVc),
+        &site.ed25519,
+        &site.mldsa,
+    )
+    .unwrap();
+    let scoped_digest = MemberCredentialDigest::from_envelope(&scoped_member).unwrap();
+    let mut scoped_challenge_claim = challenge.clone();
+    scoped_challenge_claim.credential_digest = scoped_digest;
+    let scoped_challenge = Ed25519Envelope::sign(
+        scoped_challenge_claim.encode_payload(),
+        audience.context(CosePurpose::ReaffirmationChallenge),
+        &site.ed25519,
+    )
+    .unwrap();
+    let scoped_proof = ReAffirmProof::from_challenge_for_audience(
+        &scoped_challenge,
+        &challenge.site_did,
+        &site.ed25519.verifying_key(),
+        &scoped_member,
+        &subject.ed25519,
+        now + 1000,
+        &audience,
+    )
+    .unwrap();
+    let mut scoped_rac_claim = rac.clone();
+    scoped_rac_claim.credential_digest = scoped_digest;
+    let scoped_rac = Ed25519Envelope::sign(
+        scoped_rac_claim.encode_payload(),
+        audience.context(CosePurpose::Reaffirmation),
+        &site.ed25519,
+    )
+    .unwrap();
+    for (name, wire) in [
+        ("deployment-member", scoped_member.encode().unwrap()),
+        ("deployment-challenge", scoped_challenge.encode().unwrap()),
+        ("deployment-proof", scoped_proof.encode()),
+        ("deployment-rac", scoped_rac.encode().unwrap()),
     ] {
         fs::write(root.join(format!("positive/{name}.cbor")), wire).unwrap();
     }

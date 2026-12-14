@@ -42,7 +42,7 @@ func (v *MembershipVerifier) VerifyReaffirmationLiveness(wire []byte, member Ver
 	if !ok {
 		return ReaffirmationLiveness{}, ErrReaffirmationSite
 	}
-	claim, err := VerifyReaffirmation(wire, expectedSite, root.Ed25519[:], nowMS)
+	claim, err := verifyReaffirmation(wire, expectedSite, root.Ed25519[:], nowMS, v.audienceBinding())
 	if err != nil {
 		return ReaffirmationLiveness{}, err
 	}

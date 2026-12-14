@@ -7,7 +7,7 @@ use prudent_admission::issuer::rac::{
 };
 use prudent_core::{
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::MemberCredentialDigest,
+    credentials::{DidUri, MemberCredentialDigest},
     reaffirmation::{
         ReAffirmChallenge, ReAffirmProof, ReAffirmRequest, DEFAULT_CHALLENGE_VALIDITY_MS,
         DEFAULT_RAC_VALIDITY_MS,
@@ -95,6 +95,12 @@ fn cached() -> CachedChallenge {
     CachedChallenge {
         challenge_id: ID,
         nonce: NONCE,
+        site_did: DidUri::new("did:web:site0.example").unwrap(),
+        site_key: prudent_core::identity::derive_keyset_from_seed([0x11; 32])
+            .0
+            .ed25519
+            .to_bytes(),
+        audience: None,
         site_timestamp_ms: NOW,
         valid_until_ms: NOW + DEFAULT_CHALLENGE_VALIDITY_MS,
         vc_id: VC_ID,

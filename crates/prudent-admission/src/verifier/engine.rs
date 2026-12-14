@@ -642,6 +642,14 @@ impl Verifier {
         verifier
     }
 
+    pub(crate) fn admission_audience(&self) -> Option<&AdmissionAudience> {
+        self.audience.as_ref()
+    }
+
+    pub(crate) fn admission_context(&self, purpose: CosePurpose) -> CoseContext<'_> {
+        admission_context(purpose, self.admission_audience())
+    }
+
     /// Apply a stricter age limit measured from each status bucket's signed
     /// issue time. Previously authenticated membership belongs to the
     /// original policy and cannot be reused under this limit.
@@ -1323,10 +1331,7 @@ impl Verifier {
             .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
         let pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
-        // Verify over the L25 domain-separated signing input (ADR-0038).
-
-        (env)
-            .verify(prudent_core::codec::CosePurpose::Reaffirmation, &pk)
+        env.verify(self.admission_context(CosePurpose::Reaffirmation), &pk)
             .map_err(VerifierError::CoseSign1)?;
         let valid_until = self.check_known_authority(
             &member.known_status,

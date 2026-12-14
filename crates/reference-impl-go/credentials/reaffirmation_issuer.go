@@ -1,6 +1,7 @@
 package credentials
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/subtle"
 	"errors"
@@ -36,6 +37,7 @@ type ReaffirmationNonce struct {
 type ReaffirmationIssuer struct {
 	site                string
 	key                 [32]byte
+	audience            *[32]byte
 	capacity            int
 	clock               func() (uint64, error)
 	mu                  sync.Mutex
@@ -62,18 +64,36 @@ func NewReaffirmationIssuer(site string, key [32]byte, capacity int,
 	return &ReaffirmationIssuer{site: site, key: key, capacity: capacity, clock: clock}, nil
 }
 
+// NewReaffirmationIssuerForAudience selects the deployment before issuing any
+// challenges. Outstanding challenges belong to this issuer instance.
+func NewReaffirmationIssuerForAudience(site string, key [32]byte, capacity int,
+	clock func() (uint64, error), audience [32]byte) (*ReaffirmationIssuer, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
+	issuer, err := NewReaffirmationIssuer(site, key, capacity, clock)
+	if err != nil {
+		return nil, err
+	}
+	issuer.audience = &audience
+	return issuer, nil
+}
+
 // ReaffirmationMembershipVerifier verifies fresh membership evidence at
 // nowMS. Calling MembershipVerifier.Verify with the exact retained floors is the
 // expected implementation. An older decision is rejected.
 type ReaffirmationMembershipVerifier func(nowMS uint64) (VerifiedMembership, error)
 
-func verifyFreshReaffirmationMember(verify ReaffirmationMembershipVerifier, nowMS uint64) (memberProofBinding, error) {
+func (s *ReaffirmationIssuer) verifyFreshMember(verify ReaffirmationMembershipVerifier, nowMS uint64) (memberProofBinding, error) {
 	if verify == nil {
 		return memberProofBinding{}, ErrMembershipPolicy
 	}
 	member, err := verify(nowMS)
 	if err != nil {
 		return memberProofBinding{}, err
+	}
+	if member.verifier == nil || !bytes.Equal(member.verifier.audienceBinding(), reaffirmationAudienceBinding(s.audience)) {
+		return memberProofBinding{}, ErrMembershipPolicy
 	}
 	binding := member.reaffirmation
 	if binding.from != nowMS || nowMS >= binding.until {
@@ -103,7 +123,7 @@ func (s *ReaffirmationIssuer) IssueChallenge(wire []byte, nonce ReaffirmationNon
 	if !withinReaffirmationSkew(request.MemberTimestamp, now) {
 		return nil, ErrTime
 	}
-	member, err := verifyFreshReaffirmationMember(verify, now)
+	member, err := s.verifyFreshMember(verify, now)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +188,7 @@ func (s *ReaffirmationIssuer) RedeemProof(wire []byte, racID [16]byte,
 	if now < challenge.SiteTimestamp || now >= challenge.ValidUntil {
 		return nil, ErrTime
 	}
-	member, err := verifyFreshReaffirmationMember(verify, now)
+	member, err := s.verifyFreshMember(verify, now)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +196,7 @@ func (s *ReaffirmationIssuer) RedeemProof(wire []byte, racID [16]byte,
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyReaffirmationProof(proof, challenge, s.key, member, now); err != nil {
+	if err := verifyReaffirmationProof(proof, challenge, s.key, member, now, s.audience); err != nil {
 		return nil, err
 	}
 	if now > math.MaxUint64-defaultReaffirmationLifetimeMS {
@@ -211,11 +231,12 @@ func (s *ReaffirmationIssuer) RedeemProof(wire []byte, racID [16]byte,
 }
 
 func (s *ReaffirmationIssuer) sign(payload []byte, purpose string, signingKey ed25519.PrivateKey) ([]byte, error) {
-	env, err := cose.Sign(cose.Sign1, payload, purpose, nil, signingKey, nil)
+	binding := reaffirmationAudienceBinding(s.audience)
+	env, err := cose.Sign(cose.Sign1, payload, purpose, binding, signingKey, nil)
 	if err != nil {
 		return nil, err
 	}
-	if err := env.Verify(purpose, nil, s.key[:], nil); err != nil {
+	if err := env.Verify(purpose, binding, s.key[:], nil); err != nil {
 		return nil, err
 	}
 	return env.Encode()

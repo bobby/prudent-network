@@ -12,12 +12,12 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::{
-    credentials::{DidUri, MemberCredentialDigest},
+    credentials::{AdmissionAudience, DidUri, MemberCredentialDigest},
     reaffirmation::ReAffirmChallenge,
 };
 
 /// Absolute count cap, including redeemed records retained for nonce/ID
-/// uniqueness. All records have fixed-size fields; no caller-sized allocation.
+/// uniqueness. Variable-length metadata uses bounded Site identifiers.
 pub const MAX_RETAINED_CHALLENGES: usize = 4096;
 
 /// One challenge issued by the server. Secret nonce/ID material is
@@ -28,6 +28,12 @@ pub struct CachedChallenge {
     pub challenge_id: [u8; 16],
     /// The 16-byte nonce the server generated.
     pub nonce: [u8; 16],
+    /// Public scope selected by the issuer before signing the challenge.
+    #[zeroize(skip)]
+    pub site_did: DidUri,
+    pub site_key: [u8; 32],
+    #[zeroize(skip)]
+    pub audience: Option<AdmissionAudience>,
     /// Server's wall-clock at issuance (epoch ms).
     pub site_timestamp_ms: u64,
     /// `site_timestamp + DEFAULT_CHALLENGE_VALIDITY_MS`.
@@ -50,11 +56,11 @@ impl fmt::Debug for CachedChallenge {
 }
 
 impl CachedChallenge {
-    pub(crate) fn challenge(&self, site_did: &DidUri) -> ReAffirmChallenge {
+    pub(crate) fn challenge(&self) -> ReAffirmChallenge {
         ReAffirmChallenge {
             nonce: self.nonce,
             site_timestamp: self.site_timestamp_ms,
-            site_did: site_did.clone(),
+            site_did: self.site_did.clone(),
             valid_until: self.valid_until_ms,
             challenge_id: self.challenge_id,
             vc_id: self.vc_id,
@@ -69,6 +75,9 @@ impl CachedChallenge {
             & self.vc_id.ct_eq(&other.vc_id)
             & self.credential_digest.0.ct_eq(&other.credential_digest.0);
         bool::from(secrets)
+            && self.site_did == other.site_did
+            && self.site_key == other.site_key
+            && self.audience == other.audience
             && self.site_timestamp_ms == other.site_timestamp_ms
             && self.valid_until_ms == other.valid_until_ms
             && self.authority_valid_until == other.authority_valid_until
@@ -319,6 +328,9 @@ mod tests {
         CachedChallenge {
             challenge_id: [n; 16],
             nonce: [n + 1; 16],
+            site_did: DidUri::new("did:web:site.example").unwrap(),
+            site_key: [3; 32],
+            audience: None,
             site_timestamp_ms: 10,
             valid_until_ms: 20,
             vc_id: [0; 16],

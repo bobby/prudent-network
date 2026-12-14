@@ -7,7 +7,7 @@ use dcbor::{CBORCase, Map};
 use thiserror::Error;
 
 use crate::codec::cbor::{decode_with_limit, CodecError};
-use crate::credentials::CredentialError;
+use crate::credentials::{AdmissionAudience, CredentialError};
 
 pub mod challenge;
 pub mod proof;
@@ -85,12 +85,23 @@ pub(crate) fn open_message_with_limit(
 /// Literal member proof signing prefix (L25). All fields are individually
 /// u32-length-prefixed, including each eight-byte big-endian timestamp.
 pub const RAC_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v2\0";
+pub const RAC_DEPLOYMENT_PROOF_DOMAIN_TAG: &[u8] = b"prudent-rac-proof-v3\0";
 
 /// Ed25519 signing bytes containing the tag and length-prefixed challenge ID,
 /// nonce, Site timestamp, challenge expiry, authority expiry, VC ID,
 /// credential digest, Site DID and pinned Site Ed25519 public key.
 /// Both the production member builder and issuer use this exact helper.
 pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32]) -> Vec<u8> {
+    proof_signing_input_with_audience(challenge, site_ed25519, None)
+}
+
+/// The scoped proof appends the full deployment audience under its own raw
+/// domain tag. Every field, including the audience, has a u32 length prefix.
+pub fn proof_signing_input_with_audience(
+    challenge: &ReAffirmChallenge,
+    site_ed25519: &[u8; 32],
+    audience: Option<&AdmissionAudience>,
+) -> Vec<u8> {
     let issued = challenge.site_timestamp.to_be_bytes();
     let expires = challenge.valid_until.to_be_bytes();
     let authority = challenge.authority_valid_until.to_be_bytes();
@@ -105,8 +116,15 @@ pub fn proof_signing_input(challenge: &ReAffirmChallenge, site_ed25519: &[u8; 32
         challenge.site_did.as_str().as_bytes(),
         site_ed25519,
     ];
-    let mut input = RAC_PROOF_DOMAIN_TAG.to_vec();
-    for field in fields {
+    let mut input = if audience.is_some() {
+        RAC_DEPLOYMENT_PROOF_DOMAIN_TAG.to_vec()
+    } else {
+        RAC_PROOF_DOMAIN_TAG.to_vec()
+    };
+    for field in fields
+        .into_iter()
+        .chain(audience.map(|value| value.as_bytes().as_slice()))
+    {
         input.extend_from_slice(&(field.len() as u32).to_be_bytes());
         input.extend_from_slice(field);
     }

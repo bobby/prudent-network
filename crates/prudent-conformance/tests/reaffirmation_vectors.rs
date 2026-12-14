@@ -2,12 +2,60 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::{
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{MemberCredentialDigest, Rac},
+    credentials::{AdmissionAudience, MemberCredentialDigest, Rac},
     reaffirmation::{proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
 };
 use std::{collections::HashMap, fs, path::PathBuf};
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../spec/vectors/reaffirmation")
+}
+
+#[test]
+fn deployment_scoped_reaffirmation_matches_locked_bytes() {
+    let k = keys();
+    let audience = AdmissionAudience::new([0x31; 32]).unwrap();
+    let mut foreign = *audience.as_bytes();
+    foreign[31] ^= 1;
+    let foreign = AdmissionAudience::new(foreign).unwrap();
+    let site = VerifyingKey::from_bytes(k["site_ed25519"].as_slice().try_into().unwrap()).unwrap();
+    let member_key =
+        SigningKey::from_bytes(k["synthetic_member_ed_seed"].as_slice().try_into().unwrap());
+    let member = HybridEnvelope44::decode(&read("positive/deployment-member.cbor")).unwrap();
+    member
+        .verify_bytes(
+            audience.context(CosePurpose::MemberVc),
+            site.as_bytes(),
+            &k["site_mldsa44"],
+        )
+        .unwrap();
+    let envelope = Ed25519Envelope::decode(&read("positive/deployment-challenge.cbor")).unwrap();
+    let challenge = ReAffirmChallenge::decode_from_envelope(&envelope).unwrap();
+    let proof = |scope| {
+        ReAffirmProof::from_challenge_for_audience(
+            &envelope,
+            &challenge.site_did,
+            &site,
+            &member,
+            &member_key,
+            challenge.site_timestamp + 1000,
+            scope,
+        )
+    };
+    assert_eq!(
+        proof(&audience).unwrap().encode(),
+        read("positive/deployment-proof.cbor")
+    );
+    assert!(proof(&foreign).is_err());
+    let rac = Ed25519Envelope::decode(&read("positive/deployment-rac.cbor")).unwrap();
+    rac.verify(audience.context(CosePurpose::Reaffirmation), &site)
+        .unwrap();
+    assert!(rac
+        .verify(foreign.context(CosePurpose::Reaffirmation), &site)
+        .is_err());
+    assert_eq!(
+        Rac::decode_from_envelope(&rac).unwrap().credential_digest,
+        MemberCredentialDigest::from_envelope(&member).unwrap()
+    );
 }
 fn read(name: &str) -> Vec<u8> {
     fs::read(root().join(name)).unwrap()

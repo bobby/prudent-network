@@ -8,8 +8,8 @@ use prudent_admission::{
 use prudent_core::{
     capability::{Scope, ScopeSet},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::CapabilityDelta,
-    reaffirmation::ReAffirmProof,
+    credentials::{AdmissionAudience, CapabilityDelta},
+    reaffirmation::{proof_signing_input_with_audience, ReAffirmError, ReAffirmProof},
 };
 use std::sync::{atomic::Ordering, Arc};
 use support::*;
@@ -63,6 +63,86 @@ fn flow(world: &World) {
 #[test]
 fn within_site_full_signed_round_trip() {
     flow(&World::new(0));
+}
+
+#[test]
+fn reaffirmation_authenticates_the_configured_deployment_at_every_step() {
+    use ed25519_dalek::Signer;
+    use prudent_core::clock::FixedClock;
+
+    let a = AdmissionAudience::new([0x91; 32]).unwrap();
+    let mut other = *a.as_bytes();
+    other[31] ^= 1;
+    let b = AdmissionAudience::new(other).unwrap();
+    let mut world = World::new(1);
+    world.publish_for_audience(NOW, Some(&a));
+    world.verifier = world.verifier.with_admission_audience(a);
+    let store = Arc::new(InMemoryChallengeStore::new());
+    let server = world.server(store.clone());
+    let challenge = world.challenge(&server, NOW);
+    let fields = World::decode_challenge(&challenge);
+    let site = &world.sites[0].did;
+    let site_key = server.site_verifying_key();
+    let proof_for = |audience| {
+        ReAffirmProof::from_challenge_for_audience(
+            &challenge,
+            site,
+            &site_key,
+            &world.evidence.envelope.envelope,
+            &world.member.secret.ed25519,
+            NOW,
+            audience,
+        )
+    };
+    assert!(matches!(
+        proof_for(&b),
+        Err(ReAffirmError::ChallengeSignature(_))
+    ));
+    let proof = proof_for(&a).unwrap();
+    let other_server = RacServer::new(
+        world.verifier.with_admission_audience(b),
+        world.sites[0].secret.ed25519.clone(),
+        store.clone(),
+    )
+    .unwrap();
+    let time = || FixedClock::new(NOW + 1).decision();
+    assert!(matches!(
+        other_server.handle_proof(&proof.encode(), &world.evidence, time(), [0; 16]),
+        Err(RacError::ChallengeScopeMismatch)
+    ));
+    let other_input = proof_signing_input_with_audience(&fields, site_key.as_bytes(), Some(&b));
+    let foreign_proof = ReAffirmProof {
+        challenge_id: fields.challenge_id,
+        member_sig: world.member.secret.ed25519.sign(&other_input).to_bytes(),
+    };
+    assert!(matches!(
+        server.handle_proof(&foreign_proof.encode(), &world.evidence, time(), [0; 16]),
+        Err(RacError::MemberSignatureFailed)
+    ));
+    assert!(store.get(&ID).unwrap().is_some());
+    let issued = server
+        .handle_proof(&proof.encode(), &world.evidence, time(), [0; 16])
+        .unwrap();
+    assert!(store.get(&ID).unwrap().is_none());
+
+    let member = world
+        .verifier
+        .authenticate_member(&world.evidence, time())
+        .unwrap();
+    world
+        .verifier
+        .verify_rac(&issued.envelope, &member, site, time())
+        .unwrap();
+    let wrong = Ed25519Envelope::sign(
+        issued.rac.encode_payload(),
+        b.context(CosePurpose::Reaffirmation),
+        &world.sites[0].secret.ed25519,
+    )
+    .unwrap();
+    assert!(matches!(
+        world.verifier.verify_rac(&wrong, &member, site, time()),
+        Err(VerifierError::CoseSign1(_))
+    ));
 }
 #[test]
 fn foreign_home_requires_and_accepts_full_one_hop_path() {
@@ -880,7 +960,7 @@ fn in_flight_proof_cannot_transfer_to_another_site_signing_key() {
             prudent_core::clock::FixedClock::new(NOW + 1).decision(),
             [0; 16]
         ),
-        Err(RacError::MemberSignatureFailed)
+        Err(RacError::ChallengeScopeMismatch)
     ));
     assert!(store.get(&ID).unwrap().is_some());
     old_server
