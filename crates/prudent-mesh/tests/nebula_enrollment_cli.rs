@@ -1039,21 +1039,26 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     assert_eq!(after["withdrawn_subjects_without_records"], 0);
 
     let receiver_probe = inventory_script.with_file_name("probe-nebula-receiver.py");
-    let live = checked(
-        Command::new(&python)
-            .arg("-B")
-            .arg(receiver_probe)
-            .arg("--bin-dir")
-            .arg(bin_dir)
-            .arg("--production-issuance-fixture")
-            .arg(root)
-            .arg(env!("CARGO_BIN_EXE_prudent-meshd"))
-            .output()
-            .unwrap(),
-    );
+    let guard = std::env::var_os("PRUDENT_NEBULA_LAB_TIME_GUARD");
+    let mut command = Command::new(&python);
+    command
+        .arg("-B")
+        .arg(receiver_probe)
+        .arg("--bin-dir")
+        .arg(bin_dir)
+        .arg("--production-issuance-fixture")
+        .arg(root)
+        .arg(env!("CARGO_BIN_EXE_prudent-meshd"));
+    if let Some(guard) = &guard {
+        command.arg("--receiver-time-guard").arg(guard);
+    }
+    let live = checked(command.output().unwrap());
     let result: serde_json::Value = serde_json::from_slice(&live).unwrap();
     assert_eq!(result["receivers_confirmed"], 2);
     assert_eq!(result["certificates_withdrawn_per_receiver"], 2);
+    if guard.is_some() {
+        assert_eq!(result["receiver_time_guard_confirmed"], true);
+    }
     assert!(
         SystemClock.now_ms() < expiry,
         "certificate expired during the traffic test"

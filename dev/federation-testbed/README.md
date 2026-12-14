@@ -63,6 +63,15 @@ tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
 and outdated acknowledgements keep the fleet result incomplete.
 [Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
+The signed enrollment drill also runs the production receiver time guard
+with a private synthetic time publisher. After observing guard readiness, the
+lab starts stock Nebula and checks its retained withdrawals. It tests
+established and fresh IPv4 and IPv6 TCP traffic and IPv6 UDP during holdover
+and after it shuts down the receiver on guard exit. The sibling stays
+reachable. Restart requires usable time and the same withdrawal checks.
+The lab launcher handles process stop. The deployed units use systemd for
+that coupling.
+
 ## Operate the local Nebula issuance inventory
 
 Use a private directory owned by the inventory operator, with mode `0700`.

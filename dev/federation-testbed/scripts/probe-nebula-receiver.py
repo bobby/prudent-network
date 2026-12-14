@@ -6,6 +6,7 @@ from base64 import b64encode
 from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from hashlib import sha256, shake_256
+from http.server import BaseHTTPRequestHandler
 import json
 from itertools import count
 import os
@@ -14,10 +15,13 @@ from typing import NamedTuple
 from secrets import token_hex
 import selectors
 import shutil
+import socket
+import socketserver
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from lab_network import eventually, isolated_node, namespace, network_node, run, start, stop
@@ -1907,7 +1911,117 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         print(json.dumps(report))
 
 
-def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_meshd):
+@contextmanager
+def time_observations(directory):
+    """Provide synthetic authenticated observations over the private local interface."""
+    available = threading.Event()
+
+    class Observation(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def do_GET(self):
+            if self.path != "/authority-time" or not available.is_set():
+                self.send_error(503)
+                return
+            boot = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+            wall = time.time_ns() // 1_000_000
+            body = json.dumps({
+                "time_namespace": Path("/proc/self/ns/time").stat().st_ino,
+                "earliest_ms": wall - 250, "latest_ms": wall + 250,
+                "received_at_ms": boot, "oldest_at_ms": boot, "max_elapsed_ms": 6500,
+                "max_width_ms": 1000, "max_drift_ppm": 50,
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    address = directory / "time.sock"
+    with socketserver.UnixStreamServer(str(address), Observation) as server:
+        address.chmod(0o600)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield address, available
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+@contextmanager
+def guard_notifications(path):
+    ready = threading.Event()
+    done = threading.Event()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+        listener.bind(str(path))
+        listener.settimeout(0.1)
+
+        def receive():
+            while not done.is_set():
+                try:
+                    notification = listener.recv(64)
+                except TimeoutError:
+                    continue
+                if notification == b"READY=1":
+                    ready.set()
+
+        thread = threading.Thread(target=receive, daemon=True)
+        thread.start()
+        try:
+            yield ready
+        finally:
+            done.set()
+            thread.join()
+
+
+def probe_receiver_time(directory, guard_binary, nodes, receiver, sibling, control,
+                        withdrawn, old_daemon, launch_receiver):
+    stop(old_daemon)
+
+    def control_reachable():
+        return (echo_once(nodes[control], receiver) and echo_once(nodes[control], receiver, ipv6=True)
+                and udp6_echo(nodes[control], receiver))
+
+    with ExitStack() as stack:
+        clock, available = stack.enter_context(time_observations(directory))
+
+        def startup(round_name):
+            notify = directory / f"notify-{round_name}.sock"
+            ready = stack.enter_context(guard_notifications(notify))
+            process = start(stack, *namespace(nodes[receiver], guard_binary, "guard-receiver-time",
+                                               "--socket", clock), env=os.environ | {"NOTIFY_SOCKET": str(notify)})
+            require(not ready.wait(0.35) and process.poll() is None,
+                    "receiver guard did not wait for usable time")
+            require(not echo_once(nodes[control], receiver), "receiver accepted traffic before time readiness")
+            available.set()
+            require(ready.wait(6), "receiver guard did not report usable time")
+            daemon = launch_receiver(stack, receiver, f"node-{receiver}-time-{round_name}.log")
+            eventually(control_reachable, "receiver did not resume healthy IPv4 and IPv6 traffic")
+            require(all(not echo_once(nodes[index], receiver) for index in withdrawn),
+                    "receiver startup restored a withdrawn certificate")
+            return process, daemon
+
+        guard, daemon = startup("initial")
+        sessions = [open_client(stack, nodes[control], receiver, ipv6=ipv6) for ipv6 in (False, True)]
+        require(all(read_line(session) == "connected" and ping(session) == "echo" for session in sessions),
+                "retained control did not establish IPv4 and IPv6 traffic")
+        available.clear()
+        require(all(ping(session) == "echo" for session in sessions) and control_reachable(),
+                "time-source loss interrupted IPv4 or IPv6 traffic during usable holdover")
+        # The lab observes the real guard process and applies the service stop.
+        # The deployment drop-in delegates that coupling to systemd.
+        require(guard.wait(timeout=6) != 0, "guard accepted time beyond the shutdown margin")
+        stop(daemon)
+        require(all(ping(session) == "denied" for session in sessions)
+                and not any(echo_once(nodes[control], receiver, ipv6=ipv6) for ipv6 in (False, True))
+                and not udp6_echo(nodes[control], receiver),
+                "IPv4 or IPv6 traffic stayed reachable after the stopped receiver lost time")
+        require(echo_once(nodes[control], sibling), "time outage affected the other receiver")
+        startup("recovery")
+
+
+def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_meshd, guard_binary):
     receivers = (1, 5)
     control = 4
     enrolled = (9, 10)
@@ -1921,11 +2035,11 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
     for index in (*receivers, control):
         run(nebula_cert, "sign", "-ca-crt", ca, "-ca-key", fixture / "nebula-ca.key",
             "-name", f"synthetic-node-{index}", "-duration", "30m",
-            "-networks", f"10.252.0.{index}/24", "-groups", "peers",
+            "-networks", ",".join(lab_networks(index)), "-groups", "peers",
             "-out-crt", directory / f"node-{index}.crt",
             "-out-key", directory / f"node-{index}.key")
     for index in indices:
-        write_config(directory, index, indices, False)
+        write_config(directory, index, indices, False, dual_stack=True)
 
     initial = fixture / "publications/initial.cose"
     rotation = fixture / "publications/rotation.cose"
@@ -1942,21 +2056,26 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
         appliers[receiver] = applier
         run(*applier, "init-continuity")
         run(*applier, "stage-signed", "--snapshot", initial, "--expected-sha256", digest, *authority)
-        run(*applier, "prepare-start")
 
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
     with ExitStack() as stack:
         nodes = {index: network_node(stack, index) for index in indices}
         simplex_lab.check_disconnected(nodes.values())
-        for index in indices:
-            log = stack.enter_context((directory / f"node-{index}.log").open("w"))
-            process = start(stack, *namespace(nodes[index], nebula, "-config",
+
+        def launch_receiver(process_stack, index, log_name):
+            if index in appliers:
+                run(*appliers[index], "prepare-start")
+            log = process_stack.enter_context((directory / log_name).open("w"))
+            process = start(process_stack, *namespace(nodes[index], nebula, "-config",
                                              config_path(directory, index)),
                             stdout=log, stderr=subprocess.STDOUT)
             eventually(lambda: process.poll() is None and "nebula0" in
                        run(*namespace(nodes[index], "ip", "-brief", "addr", "show")),
                        f"Nebula TUN did not start for node {index}")
+            return process
+
+        daemons = {index: launch_receiver(stack, index, f"node-{index}.log") for index in indices}
 
         def apply(receiver, snapshot, generation):
             receipt = json.loads(run(*namespace(nodes[receiver], *appliers[receiver],
@@ -1974,6 +2093,9 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
             apply(receiver, initial, 2)
             start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
                                     f"10.252.0.{receiver}", str(SERVICE_PORT)))
+            for program in (SERVICE, UDP6_SERVICE):
+                start(stack, *namespace(nodes[receiver], sys.executable, "-c", program,
+                                        overlay_ipv6(receiver), str(SERVICE_PORT)))
             eventually(lambda: echo_once(nodes[control], receiver),
                        f"control could not reach receiver {receiver}")
             for index in enrolled:
@@ -2010,8 +2132,14 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
                         f"receiver {receiver} restored a previously retired key")
             require(echo_once(nodes[control], receiver),
                     f"receiver {receiver} lost access for the unaffected control")
-    print(json.dumps({"receivers_confirmed": len(receivers),
-                      "certificates_withdrawn_per_receiver": len(enrolled)}))
+        if guard_binary is not None:
+            first, second = receivers
+            probe_receiver_time(directory, guard_binary, nodes, second, first, control,
+                                enrolled, daemons[second], launch_receiver)
+    result = {"receivers_confirmed": len(receivers), "certificates_withdrawn_per_receiver": len(enrolled)}
+    if guard_binary is not None:
+        result["receiver_time_guard_confirmed"] = True
+    print(json.dumps(result))
 
 
 def main():
@@ -2022,6 +2150,7 @@ def main():
     parser.add_argument("--production-issuance-fixture", nargs=2, type=Path,
                         metavar=("ARTIFACTS_DIR", "PRUDENT_MESHD"))
     parser.add_argument("--authority-fixture", type=Path)
+    parser.add_argument("--receiver-time-guard", type=Path)
     parser.add_argument("--simplex-bin-dir", type=Path)
     parser.add_argument("--caddy", type=Path)
     parser.add_argument("--parent-netns-fd", type=int, help=argparse.SUPPRESS)
@@ -2030,6 +2159,8 @@ def main():
         parser.error("--simplex-bin-dir requires both signed lab fixtures")
     if args.caddy is not None and (args.signing_fixture is None or args.production_issuance_fixture is not None):
         parser.error("--caddy requires the signed withdrawal drill")
+    if args.receiver_time_guard is not None and args.production_issuance_fixture is None:
+        parser.error("--receiver-time-guard requires the production issuance fixture")
     nebula, certificate = (args.bin_dir.resolve() / binary for binary in ("nebula", "nebula-cert"))
     if args.parent_netns_fd is None:
         expected = f"Version: {VERSION}"
@@ -2058,6 +2189,8 @@ def main():
         if args.production_issuance_fixture is not None:
             command += ("--production-issuance-fixture",
                         *(str(path.resolve(strict=True)) for path in args.production_issuance_fixture))
+        if args.receiver_time_guard is not None:
+            command += ("--receiver-time-guard", str(args.receiver_time_guard.resolve(strict=True)))
         os.execvp("unshare", command)
     parent_path = f"/proc/self/fd/{args.parent_netns_fd}"
     require(os.readlink(parent_path).startswith("net:[")
@@ -2069,7 +2202,8 @@ def main():
         directory = Path(temporary)
         try:
             if args.production_issuance_fixture is not None:
-                probe_production_issuance(nebula, certificate, directory, *args.production_issuance_fixture)
+                probe_production_issuance(nebula, certificate, directory, *args.production_issuance_fixture,
+                                          args.receiver_time_guard)
             else:
                 probe(nebula, certificate, directory, args.signing_fixture, args.authority_fixture,
                       simplex_assets, args.caddy)
