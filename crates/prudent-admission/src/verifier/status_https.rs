@@ -36,6 +36,23 @@ pub struct StatusRefreshSummary {
     pub unavailable: usize,
 }
 
+/// Authenticated bucket publications accepted during one catalogue sweep.
+pub struct ObservedStatusBuckets(BTreeMap<String, (DidUri, u32)>);
+
+impl ObservedStatusBuckets {
+    /// Each authority dependency must have an accepted observation for its
+    /// exact issuer, URL, and bucket. The verifier checks each slot separately.
+    pub fn covers(&self, references: &KnownStatusReferences) -> bool {
+        references.as_slice().iter().all(|item| {
+            self.0
+                .get(&item.reference.bucket_url)
+                .is_some_and(|(issuer, bucket)| {
+                    issuer == &item.issuer && *bucket == item.reference.bucket
+                })
+        })
+    }
+}
+
 /// The configured catalogue is the only input to HTTPS refresh. Admission and
 /// polling read locally authenticated observations through the provider trait.
 pub struct HttpsStatusProvider {
@@ -181,6 +198,24 @@ impl HttpsStatusProvider {
     /// Sweep the complete configured catalogue with a fixed concurrency bound.
     /// A rejected response leaves that bucket's previous signed state intact.
     pub async fn refresh(&self) -> StatusRefreshSummary {
+        self.sweep(|_| {}).await
+    }
+
+    /// Admit from a live sweep only when the decision's own dependencies
+    /// were observed. Keep observations private to that local decision.
+    pub async fn refresh_observed_buckets(&self) -> ObservedStatusBuckets {
+        let mut observed = BTreeMap::new();
+        self.sweep(|item| {
+            observed.insert(
+                item.reference.bucket_url,
+                (item.issuer, item.reference.bucket),
+            );
+        })
+        .await;
+        ObservedStatusBuckets(observed)
+    }
+
+    async fn sweep(&self, mut observe: impl FnMut(KnownStatusRef)) -> StatusRefreshSummary {
         let _sweep = self.refresh_lock.lock().await;
         let entries: Vec<_> = self.catalogue.values().cloned().collect();
         let mut attempts = stream::iter(entries)
@@ -199,6 +234,7 @@ impl HttpsStatusProvider {
             };
             if result.is_ok() {
                 summary.observed += 1;
+                observe(entry.expected);
             } else {
                 // Detailed errors can contain bucket URLs and issuer identities.
                 // Report failure through the aggregate summary.
@@ -688,13 +724,29 @@ mod tests {
             provider.fetch(&issuer, &reference, NOW).unwrap().generation,
             0
         );
-        assert_eq!(
-            provider.refresh().await,
-            StatusRefreshSummary {
-                observed: 1,
-                unavailable: 1
-            }
-        );
+        let observed = provider.refresh_observed_buckets().await;
+        let required = KnownStatusRef {
+            issuer: issuer.clone(),
+            reference: reference.clone(),
+        };
+        let unavailable = KnownStatusRef {
+            issuer: issuer.clone(),
+            reference: healthy_ref.clone(),
+        };
+        let other_issuer = KnownStatusRef {
+            issuer: DidUri::new("did:web:other.example").unwrap(),
+            reference: reference.clone(),
+        };
+        let other_bucket = KnownStatusRef {
+            issuer: issuer.clone(),
+            reference: StatusListRef::new(&reference.bucket_url, 1, 0).unwrap(),
+        };
+        for missing in [unavailable, other_issuer, other_bucket] {
+            let both = KnownStatusReferences::new(vec![required.clone(), missing]).unwrap();
+            assert!(!observed.covers(&both));
+        }
+        let only_required = KnownStatusReferences::new(vec![required]).unwrap();
+        assert!(observed.covers(&only_required));
         let retained_healthy = provider.fetch(&issuer, &healthy_ref, NOW).unwrap();
         assert_eq!(retained_healthy.generation, 0);
         assert_eq!(retained_healthy.valid_until, NOW + 100);

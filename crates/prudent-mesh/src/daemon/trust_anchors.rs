@@ -931,14 +931,10 @@ pub async fn verify_nebula_enrollment(
         expected,
     )
     .await?;
-    if let Some(source) = startup.status_refresh {
-        let result = source.refresh().await;
-        if result.observed == 0 || result.unavailable != 0 {
-            return Err(DaemonError::NebulaEnrollment(
-                "configured status refresh did not complete",
-            ));
-        }
-    }
+    let observations = match startup.status_refresh {
+        Some(source) => Some(source.refresh_observed_buckets().await),
+        None => None,
+    };
     let TrustMode::AdmissionGated {
         verifier,
         required_scope,
@@ -974,6 +970,11 @@ pub async fn verify_nebula_enrollment(
     if claim.claim.subject_pubkey_thumbprint != witnessed {
         return Err(DaemonError::NebulaEnrollment(
             "presentation does not match the witnessed device",
+        ));
+    }
+    if observations.is_some_and(|buckets| !buckets.covers(claim.status_references())) {
+        return Err(DaemonError::NebulaEnrollment(
+            "live status refresh did not cover enrollment authority",
         ));
     }
     Ok(claim)

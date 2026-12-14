@@ -251,6 +251,14 @@ publisher restart with the authorities unavailable and then restored.
 
 
 
+With HTTPS status configured, witnessed Nebula projection refreshes the
+complete configured catalogue without sending the credential's status slot.
+The verifier checks the signed, current publication for each member and
+federation status reference. Projection also requires a successful observation
+for every bucket the decision consumed in that sweep. Retained data cannot
+replace a missing live observation for a required bucket. An unrelated
+unavailable bucket does not prevent projection.
+
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
 the operator can prove an older issuance receipt against the current signed
 log head using public tiles from its configured mirror. The existing

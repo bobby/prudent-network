@@ -612,7 +612,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     }
 
     let confirm = || {
-        let original_catalogue = if online {
+        let original_catalogue = if let Some(source) = &https {
             let bytes = fs::read(&catalogue).unwrap();
             write_partial_catalogue(&catalogue, &bytes);
             let offered = root.join("blocked-manifest.yaml");
@@ -630,9 +630,59 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 url: sibling.bucket_url.clone(),
                 envelope_bytes: encode_status(&sibling),
             };
+            seed.buckets.push(sibling.clone());
+            fs::write(&catalogue, seed.encode()).unwrap();
+            let unrelated_out = root.join("isolated-bucket-manifest.yaml");
+            let unrelated_record = root.join("isolated-bucket-withdrawal.json");
+            let before = source.request_log().len();
+            checked(project(
+                device,
+                &deployment,
+                &unrelated_record,
+                &host_authorization,
+                &unrelated_out,
+            ));
+            assert!(unrelated_record.exists() && unrelated_out.exists());
+            let requests = source.request_log();
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/0.cbor 200"));
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/1.cbor 503"));
+
+            let served = source.directory.join("sibling-status.cose");
+            let primary = source.directory.join("status.cose");
+            let offline = source.directory.join("held-status.cose");
+            fs::write(&served, &sibling.envelope_bytes).unwrap();
+            fs::rename(&primary, &offline).unwrap();
+            let required_out = root.join("required-bucket-offline.yaml");
+            let required_record = root.join("required-bucket-offline.json");
+            let before = source.request_log().len();
+            let refused = project(
+                device,
+                &deployment,
+                &required_record,
+                &host_authorization,
+                &required_out,
+            );
+            assert!(
+                !refused.status.success() && !required_out.exists() && !required_record.exists()
+            );
+            assert!(String::from_utf8_lossy(&refused.stderr)
+                .contains("live status refresh did not cover enrollment authority"));
+            let requests = source.request_log();
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/0.cbor 503"));
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/1.cbor 200"));
+            fs::rename(offline, primary).unwrap();
+            fs::remove_file(served).unwrap();
+
             partial.buckets.push(sibling.clone());
             fs::write(&catalogue, partial.encode()).unwrap();
-            seed.buckets.push(sibling.clone());
             Some((bytes, seed, sibling))
         } else {
             None
