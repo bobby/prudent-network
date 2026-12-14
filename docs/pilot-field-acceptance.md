@@ -32,6 +32,7 @@ All durations are in integer milliseconds.
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
 | `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
+| `site_authority_sources` | Objects `a` and `b`, each with `initial` and `restored` maps from the authority file labels below to approved SHA-256 digests. Both phases can use the same files when the approval calls for no configuration change. |
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
@@ -52,6 +53,20 @@ Record which devices enforce the time bounds and how affected traffic is
 stopped. Both operators review the policy files before approving the
 candidate. Keep source addresses, keys, device identifiers, and policy files
 in restricted storage.
+
+For each Site and phase, approve these authority source files:
+
+| Label | File |
+| --- | --- |
+| `issuer-config` and `issuer-log-tls-root` | The Site enrollment service's actual configuration and pinned TLS root for log submission. |
+| `issuer-status-tls-root` or `issuer-status-snapshot` | The actual HTTPS status root or approved file-backed status input, matching the issuer configuration. Supply exactly one. |
+| `projection-config` and `projection-catalogue` | The actual witnessed projection configuration and its signed admission catalogue. The configuration includes the log mirror and verifier key. |
+| `projection-site-root` | The Site root public key file loaded by projection. |
+| `federation-policy` | The private record of the actual federation publication Site arguments and the approved source policy. When no federation arguments are approved, record that decision. |
+| `status-pin-01` through `status-pin-64` | The additional public status issuer pin files configured for projection, one label for each configured file. |
+
+Record only the digests in `site_authority_sources`. The private file labels
+identify their role without revealing hostnames, local paths, or key material.
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
 and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
@@ -112,6 +127,37 @@ At each Site, verify the allowed destinations on the actual clients and relays
 during ordinary use, loss of the configured relays, and recovery. Check DNS,
 OS notification services and alternate interfaces on mobile devices. Keep
 destination evidence restricted and retain aggregate counts for reporting.
+
+## Check the approved authority source files
+
+At each Site, run `verify-authority-sources` against the files the issuer and
+projection will actually use before enabling enrollment. Run it again with
+`--phase restored` on the candidate restoration before allowing either
+command to refresh sources. Keep the approved files and digests in custody
+independent of the backup. Compare the actual service and CLI settings with
+the files supplied to this check, including the federation Site arguments.
+
+For example, run this check for Site A's initial HTTPS configuration:
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-authority-sources \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+  --issuance-roster "$private_credential_roster" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --site a --phase initial --source "issuer-config=$issuer_config" \
+  --source "issuer-log-tls-root=$issuer_log_root" --source "issuer-status-tls-root=$issuer_status_root" \
+  --source "projection-config=$projection_config" --source "projection-catalogue=$projection_catalogue" \
+  --source "projection-site-root=$projection_site_root" --source "federation-policy=$federation_policy"
+```
+
+Repeat `--source LABEL=FILE` for each approved additional status issuer pin.
+The command reads the bounded files and emits the Site, phase and digest map
+only when all the files match. Save that output in restricted storage. Copy
+its `file_sha256` into the corresponding Site and phase under
+`authority_sources` in the outage worksheet. Record an `evidence` reference
+to the local check and the actual operator settings. Leave both fields null
+if the observation is incomplete. The joint review reports counts only.
 
 ## Verify the correspondent at the device
 
@@ -307,6 +353,8 @@ withdrawal worksheet.
 The outage worksheet contains four `authority_restore` entries at each
 Site. Use a second operator and isolated copies of the approved synthetic
 deployment. Quiesce the history writers before recording the later backup.
+Check the [approved authority source files](#check-the-approved-authority-source-files)
+on the restored candidate before starting either service.
 Keep the fingerprint and its authenticated provenance in restricted storage
 independent of the backup. Retain an authentic older backup from the same
 history for the refusal trial.

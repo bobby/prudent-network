@@ -1,11 +1,23 @@
 """Cross-check the measured two-Site outage with the approved operating limits."""
 
+import hashlib
+from pathlib import Path
+import re
+
 import pilot_time
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one,
+    EVIDENCE, SHA256, InputError, duration, object_fields, read_bounded, read_json, text_pattern, version_one,
 )
 
 SITES = ("a", "b")
+SOURCE_PHASES = ("initial", "restored")
+SOURCE_FILES = {
+    "issuer-config", "issuer-log-tls-root", "projection-config",
+    "projection-catalogue", "projection-site-root", "federation-policy",
+}
+ISSUER_STATUS_FILES = {"issuer-status-tls-root", "issuer-status-snapshot"}
+STATUS_PIN = re.compile(r"status-pin-(?:0[1-9]|[1-5][0-9]|6[0-4])")
+MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 AUTHORITY_HISTORIES = ("issuer-status", "issuer-slots", "projection-status", "projection-checkpoint")
 RECOVERY_DIGESTS = ("retained_sha256", "older_sha256", "restored_sha256")
 RECOVERY_CHECKS = ("older_refused", "restored_accepted")
@@ -47,12 +59,76 @@ def worksheet(approval_sha256):
             }
             for site in SITES
         },
+        "authority_sources": {
+            site: {phase: {"file_sha256": None, "evidence": None} for phase in SOURCE_PHASES}
+            for site in SITES
+        },
         "authority_exercise": {
             case: {"observed_policy_sha256": None, "observed_roots": None,
                    "checks": dict.fromkeys(checks), "evidence": None}
             for case, checks in AUTHORITY_CASES.items()
         },
     }
+
+
+def validate_source_files(files):
+    if not isinstance(files, dict) or not SOURCE_FILES <= files.keys():
+        raise InputError("missing required authority source digests")
+    if len(files.keys() & ISSUER_STATUS_FILES) != 1:
+        raise InputError("approve exactly one issuer status source file")
+    extras = files.keys() - SOURCE_FILES - ISSUER_STATUS_FILES
+    if len(extras) > 64 or not all(text_pattern(label, STATUS_PIN) for label in extras):
+        raise InputError("invalid authority source file labels")
+    if not all(text_pattern(value, SHA256) and value != "0" * 64 for value in files.values()):
+        raise InputError("invalid authority source file digest")
+
+
+def validate_source_policy(policy):
+    object_fields(policy, set(SITES), "Site authority source policy")
+    for phases in policy.values():
+        object_fields(phases, set(SOURCE_PHASES), "authority source phases")
+        for files in phases.values():
+            validate_source_files(files)
+
+
+def verify_source_files(arguments, approved):
+    if len(arguments) != len(approved):
+        raise InputError("provide each approved authority source file once")
+    paths = {}
+    for entry in arguments:
+        label, separator, path = entry.partition("=")
+        if not separator or not path or label not in approved or label in paths:
+            raise InputError("invalid or duplicate authority source argument")
+        paths[label] = Path(path)
+
+    observed = {}
+    for label, path in paths.items():
+        if not path.is_file():
+            raise InputError("authority source must be a readable regular file")
+        digest = hashlib.sha256(read_bounded(path, max_bytes=MAX_SOURCE_FILE_BYTES)).hexdigest()
+        if digest != approved[label]:
+            raise InputError("authority source file differs from the approved digest")
+        observed[label] = digest
+    return observed
+
+
+def check_authority_sources(sites, approved):
+    object_fields(sites, set(SITES), "authority source Site observations")
+    totals = dict.fromkeys(("pass", "missing", "digest-mismatch"), 0)
+    for site, phases in sites.items():
+        object_fields(phases, set(SOURCE_PHASES), "authority source observation phases")
+        for phase, row in phases.items():
+            object_fields(row, {"file_sha256", "evidence"}, "authority source observation")
+            if all(value is None for value in row.values()):
+                totals["missing"] += 1
+                continue
+            if not text_pattern(row["evidence"], EVIDENCE):
+                raise InputError("invalid authority source evidence reference")
+            validate_source_files(row["file_sha256"])
+            outcome = "pass" if row["file_sha256"] == approved[site][phase] else "digest-mismatch"
+            totals[outcome] += 1
+    expected = len(SITES) * len(SOURCE_PHASES)
+    return {"expected": expected, **totals, "authority_source_checks_pass": totals["pass"] == expected}
 
 
 def validate_authority_policy(policy):
@@ -174,10 +250,10 @@ def check_publisher_time(sites, time_policies):
     return {"expected": len(SITES), **totals, "publisher_time_checks_pass": totals["pass"] == len(SITES)}
 
 
-def summarize(path, approval_sha256, limits, time_policies, receivers, authority_policy):
+def summarize(path, approval_sha256, limits, time_policies, receivers, authority_policy, source_policy):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
     object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence",
-                            "sites", "time", "publisher_time", "authority_restore", "authority_exercise"},
+                            "sites", "time", "publisher_time", "authority_restore", "authority_exercise", "authority_sources"},
                   "outage results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
         raise InputError("outage results do not refer to the jointly approved pilot run")
@@ -199,6 +275,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers, authority
     time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
     restore = check_authority_restore(results["authority_restore"])
     publish = check_publisher_time(results["publisher_time"], time_policies)
+    sources = check_authority_sources(results["authority_sources"], source_policy)
     exercise = check_authority_exercise(results["authority_exercise"], authority_policy)
     return {
         "window_ms": window,
@@ -209,9 +286,11 @@ def summarize(path, approval_sha256, limits, time_policies, receivers, authority
         },
         "time": time,
         "authority_restore": restore,
+        "authority_sources": sources,
         "publisher_time": publish,
         "authority_exercise": exercise,
         "outage_checks_pass": (window_result == "pass" and all(outcome == "pass" for outcome in outcomes)
                                and time["time_checks_pass"] and restore["authority_restore_checks_pass"]
-                               and publish["publisher_time_checks_pass"] and exercise["authority_exercise_pass"]),
+                               and publish["publisher_time_checks_pass"] and exercise["authority_exercise_pass"]
+                               and sources["authority_source_checks_pass"]),
     }

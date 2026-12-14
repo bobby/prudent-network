@@ -30,7 +30,7 @@ def candidate_from(path):
                               "site_time_sources", "site_privacy", "simplex_profiles",
                               "simplex_correspondents", "simplex_groups", "simplex_impairment",
                               "artifacts", "mobile_enrollment", "receiver_rollout",
-                              "authority_exercise", "private_record"}, "candidate record")
+                              "authority_exercise", "site_authority_sources", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
     if not text_pattern(candidate["deployment"], SHA256) or candidate["deployment"] == "0" * 64:
@@ -41,6 +41,7 @@ def candidate_from(path):
         raise InputError("missing or overlong private candidate record")
     pilot_time.validate_site_policies(candidate["site_time_sources"])
     pilot_outage.validate_authority_policy(candidate["authority_exercise"])
+    pilot_outage.validate_source_policy(candidate["site_authority_sources"])
     limits = candidate["operating_limits"]
     object_fields(limits, {"planned_outage_ms", "signed_status_max_age_ms",
                            "retained_authority_max_age_ms", "max_clock_uncertainty_ms"}, "operating limits")
@@ -136,7 +137,8 @@ def validated_plan(kind, path, *arguments):
 def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(
-        args.outage_results, approval, limits, candidate["site_time_sources"], receivers, candidate["authority_exercise"],
+        args.outage_results, approval, limits, candidate["site_time_sources"], receivers,
+        candidate["authority_exercise"], candidate["site_authority_sources"],
     )
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
     simplex = pilot_simplex.summarize(
@@ -199,6 +201,11 @@ def main(argv=None):
     approvals.add_argument("--site-a-approved-sha256", required=True)
     approvals.add_argument("--site-b-approved-sha256", required=True)
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
+    sources = commands.add_parser("verify-authority-sources", parents=[files, approvals],
+                                  help="compare actual authority files with one Site's approved inputs")
+    sources.add_argument("--site", choices=pilot_outage.SITES, required=True)
+    sources.add_argument("--phase", choices=pilot_outage.SOURCE_PHASES, required=True)
+    sources.add_argument("--source", metavar="LABEL=FILE", action="append", required=True)
     commands.add_parser("outage-worksheet", parents=[files, approvals],
                         help="list required outage observations for the approved run")
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
@@ -222,6 +229,16 @@ def main(argv=None):
             verify_site_digests(args, binding)
             if args.command == "verify":
                 status, report = 0, binding | {"matching_site_digests": 2}
+            elif args.command == "verify-authority-sources":
+                approved = candidate["site_authority_sources"][args.site][args.phase]
+                observed = pilot_outage.verify_source_files(args.source, approved)
+                status, report = 0, {
+                    "version": 1,
+                    "approval_sha256": binding["approval_sha256"],
+                    "site": args.site,
+                    "phase": args.phase,
+                    "file_sha256": observed,
+                }
             elif args.command == "outage-worksheet":
                 status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
             elif args.command == "privacy-worksheet":

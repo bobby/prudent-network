@@ -40,6 +40,17 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             for role, component in (("issuer", "enrollment"), ("projection", "prudent-meshd"),
                                     ("smp", "smp"), ("xftp", "xftp")):
                 targets[f"{site}-{role}"] = (component,)
+        self.source_files = {}
+        for site in ("a", "b"):
+            for phase in ("initial", "restored"):
+                files = {}
+                for label in ("issuer-config", "issuer-log-tls-root", "projection-config",
+                              "projection-catalogue", "projection-site-root", "federation-policy",
+                              "issuer-status-tls-root", "status-pin-01"):
+                    path = self.directory / f"private-{site}-{phase}-{label}"
+                    path.write_text(f"synthetic authority source {site}/{phase}/{label}")
+                    files[label] = path
+                self.source_files[site, phase] = files
         self.candidate = {
             "version": 1,
             "candidate_tree": "41" * 20,
@@ -53,6 +64,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "site_time_sources": {
                 "a": {"policy_sha256": "75" * 32, "max_holdover_ms": 3000},
                 "b": {"policy_sha256": "76" * 32, "max_holdover_ms": 6000},
+            },
+            "site_authority_sources": {
+                site: {phase: {
+                    label: hashlib.sha256(path.read_bytes()).hexdigest()
+                    for label, path in self.source_files[site, phase].items()
+                } for phase in ("initial", "restored")} for site in ("a", "b")
             },
             "site_privacy": {
                 "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
@@ -149,6 +166,50 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertIn("differs from the jointly approved version", result.stderr)
                 self.assertEqual(result.stdout, "")
                 path.write_bytes(content)
+
+    def test_authority_source_command_hashes_the_actual_files_for_the_approved_phase(self):
+        approval = self.prepare()["approval_sha256"]
+        approved = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval)
+        files = self.source_files["b", "restored"]
+        sources = [argument for label, path in files.items() for argument in ("--source", f"{label}={path}")]
+        result = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *sources)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "version": 1,
+            "approval_sha256": approval,
+            "site": "b",
+            "phase": "restored",
+            "file_sha256": self.candidate["site_authority_sources"]["b"]["restored"],
+        })
+        wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *sources)
+        self.assertEqual(wrong_phase.returncode, 2, wrong_phase.stderr)
+        self.assertFalse(wrong_phase.stdout)
+        for wrong_sources in (sources[:-2], sources[:-2] + sources[:2]):
+            rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *wrong_sources)
+            self.assertEqual(rejected.returncode, 2, rejected.stderr)
+            self.assertFalse(rejected.stdout)
+        files["projection-site-root"].write_text("substituted pin")
+        rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *sources)
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn("differs from the approved digest", rejected.stderr)
+        self.assertFalse(rejected.stdout)
+        self.assertNotIn(str(self.directory), rejected.stderr)
+        self.assertNotIn("substituted pin", rejected.stderr)
+
+    def test_prepare_rejects_missing_pins_and_conflicting_issuer_status_sources(self):
+        files = self.candidate["site_authority_sources"]["a"]["initial"]
+        self.candidate["site_authority_sources"]["a"]["initial"] = {
+            label: digest for label, digest in files.items() if label != "projection-site-root"
+        }
+        self.write_candidate()
+        rejected = self.invoke("prepare")
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn("missing required authority source", rejected.stderr)
+        self.candidate["site_authority_sources"]["a"]["initial"] = files | {"issuer-status-snapshot": "62" * 32}
+        self.write_candidate()
+        rejected = self.invoke("prepare")
+        self.assertEqual(rejected.returncode, 2, rejected.stderr)
+        self.assertIn("exactly one issuer status source", rejected.stderr)
 
     def test_approvals_from_different_candidates_cannot_be_pooled(self):
         a = self.prepare()["approval_sha256"]
@@ -342,6 +403,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertIsNone(row["observed_roots"])
             row.update(observed_policy_sha256=policy["policy_sha256"], observed_roots=observed.copy(),
                        checks=dict.fromkeys(row["checks"], True), evidence="ev-9805")
+        for site, phases in self.candidate["site_authority_sources"].items():
+            for phase, files in phases.items():
+                row = self.outage["authority_sources"][site][phase]
+                self.assertEqual(row, {"file_sha256": None, "evidence": None})
+                row.update(file_sha256=files.copy(), evidence="ev-9806")
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
             self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
@@ -494,6 +560,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["outage"]["authority_restore"]["pass"], 8)
+        self.assertEqual(summary["outage"]["authority_sources"]["pass"], 4)
         self.assertEqual(summary["outage"]["authority_exercise"]["pass"], 4)
         self.assertEqual(summary["outage"]["publisher_time"]["pass"], 2)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
@@ -524,7 +591,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         self.candidate["authority_exercise"]["policy_sha256"],
                         *self.candidate["authority_exercise"]["site_roots"].values(),
                         self.candidate["authority_exercise"]["unapproved_root"],
-                        self.candidate["authority_exercise"]["successor_root"]):
+                        self.candidate["authority_exercise"]["successor_root"], "ev-9806",
+                        self.candidate["site_authority_sources"]["a"]["initial"]["projection-site-root"]):
             self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_authority_exercise_requires_independent_roots_and_a_fresh_successor(self):
@@ -625,6 +693,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(report["outage"]["publisher_time"][failure], 1)
                 self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
                 self.assertNotIn("ev-9804", result.stdout + result.stderr)
+
+    def test_review_rejects_missing_and_unapproved_source_evidence(self):
+        options, _, _ = self.prepare_review()
+        sources = self.outage["authority_sources"]
+        sources["a"]["initial"] = {"file_sha256": None, "evidence": None}
+        changed = sources["b"]["restored"]["file_sha256"]
+        changed["projection-site-root"] = "64" * 32
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["outage"]["authority_sources"], {
+            "expected": 4, "pass": 2, "missing": 1, "digest-mismatch": 1,
+            "authority_source_checks_pass": False,
+        })
+        self.assertFalse(summary["review_checks_pass"])
+        self.assertNotIn(changed["projection-site-root"], result.stdout + result.stderr)
 
     def test_review_requires_restore_evidence_from_both_sites(self):
         options, _, _ = self.prepare_review()
