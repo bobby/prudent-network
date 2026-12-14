@@ -13,7 +13,9 @@ use prudent_core::clock::{DecisionTime, TimeInterval};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::codec::{CoseContext, CosePurpose};
-use prudent_core::credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef};
+use prudent_core::credentials::{
+    AdmissionAudience, DeviceAddition, DidUri, MemberVC, StatusListRef,
+};
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::oid4vci;
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ use super::types::{
     SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
 };
 use crate::{
-    transparency::{ContentLogSubmitter, PendingLogged44},
+    transparency::{ContentLogSubmitter, PendingLogged44, STHCache},
     verifier::status::{CheckedStatusBucket, StatusBucketProvider, StatusCheckError},
 };
 use prudent_core::identity::KeySetBytes;
@@ -236,7 +238,148 @@ fn check_enrollment_status(
     Ok(deadline)
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct EnrollmentApprover {
+    status: StatusListRef,
+    deadline: u64,
+}
+
+/// Evidence and expected policy for adding a device under a direct Site membership.
+pub struct DeviceAdditionRequest<'a> {
+    pub membership: LoggedEnvelope44,
+    pub approval: &'a [u8],
+    pub expected_device: PubkeyThumbprint,
+    pub status: StatusListRef,
+    pub capabilities: ScopeSet,
+}
+
+/// One authorized offer, still subject to the operator's durable slot reservation.
+pub struct AuthorizedDeviceAddition {
+    issuer: DidUri,
+    root: PubkeyThumbprint,
+    audience: AdmissionAudience,
+    device: PubkeyThumbprint,
+    status: StatusListRef,
+    capabilities: ScopeSet,
+    approver: EnrollmentApprover,
+    approver_device: PubkeyThumbprint,
+    member_valid_until: u64,
+}
+
+impl AuthorizedDeviceAddition {
+    pub fn approving_slot(&self) -> &StatusListRef {
+        &self.approver.status
+    }
+
+    pub fn approving_device(&self) -> PubkeyThumbprint {
+        self.approver_device
+    }
+}
+
+struct OfferAuthorization {
+    device: PubkeyThumbprint,
+    capabilities: ScopeSet,
+    status: StatusListRef,
+    valid_from: u64,
+    valid_until: u64,
+    approver: Option<EnrollmentApprover>,
+}
+
 impl OID4VCIIssuer {
+    /// Authorize a new device under the current direct Site membership and
+    /// exact signed approval. The caller provides independently retained
+    /// checkpoint evidence and subsequently reserves the authorized slot.
+    pub fn authorize_device_addition(
+        &self,
+        request: DeviceAdditionRequest<'_>,
+        checkpoints: Arc<dyn STHCache>,
+        time: &DecisionTime,
+    ) -> Result<AuthorizedDeviceAddition, OID4VCIError> {
+        use crate::verifier::{MembershipEvidence, TrustedRoot, Verifier};
+
+        let audience = self.audience.ok_or(OID4VCIError::DeviceAdditionScope)?;
+        let provider = self
+            .status_provider
+            .clone()
+            .ok_or(OID4VCIError::StatusUnavailable)?;
+        let keys = self.site_secret.public_keys();
+        let mut verifier = Verifier::new(
+            vec![TrustedRoot {
+                site: self.issuer_did.clone(),
+                root_pubkeys: (&keys).into(),
+            }],
+            provider,
+            checkpoints,
+            self.rekor_submitter.log_id(),
+        )
+        .with_admission_audience(audience);
+        if let Some(max_age) = NonZeroU64::new(self.status_max_age_ms) {
+            verifier = verifier.with_status_max_age(max_age);
+        }
+        let member = verifier
+            .authenticate_member(&MembershipEvidence::new(request.membership), time.clone())
+            .map_err(|error| OID4VCIError::DeviceAdditionMembership(Box::new(error)))?;
+        let claim = member.claim();
+        let approval = DeviceAddition::verify(
+            request.approval,
+            audience,
+            &claim.subject_keys,
+            time.interval()?,
+        )?;
+        if approval.member != member.credential_digest()
+            || approval.device != request.expected_device
+            || approval.device == claim.subject_pubkey_thumbprint
+            || approval.status != request.status
+            || approval.status == claim.status_list_ref
+            || !request
+                .capabilities
+                .is_subset_of(member.effective_capabilities())
+        {
+            return Err(OID4VCIError::DeviceAdditionScope);
+        }
+        let deadline = approval.valid_until.min(member.authority_valid_until());
+        time.check_interval_until(deadline)?;
+        Ok(AuthorizedDeviceAddition {
+            issuer: self.issuer_did.clone(),
+            root: keys.thumbprint(),
+            audience,
+            device: request.expected_device,
+            status: request.status,
+            capabilities: request.capabilities,
+            approver: EnrollmentApprover {
+                status: claim.status_list_ref.clone(),
+                deadline,
+            },
+            approver_device: claim.subject_pubkey_thumbprint,
+            member_valid_until: claim.valid_until,
+        })
+    }
+
+    /// Generate the wallet offer after the Site has durably reserved its slot.
+    pub fn generate_device_addition_offer(
+        &self,
+        code: [u8; 32],
+        addition: AuthorizedDeviceAddition,
+        valid_until: u64,
+        pin: Option<String>,
+        time: DecisionTime,
+    ) -> Result<CredentialOffer, OID4VCIError> {
+        if self.audience != Some(addition.audience)
+            || self.issuer_did != addition.issuer
+            || self.site_secret.public_keys().thumbprint() != addition.root
+        {
+            return Err(OID4VCIError::DeviceAdditionScope);
+        }
+        let grant = OfferAuthorization {
+            device: addition.device,
+            capabilities: addition.capabilities,
+            status: addition.status,
+            valid_from: time.interval()?.earliest_ms(),
+            valid_until: valid_until.min(addition.member_valid_until),
+            approver: Some(addition.approver),
+        };
+        self.generate_authorized_offer(code, grant, pin, time)
+    }
     /// Check eligibility before the stock operator path reserves a status slot.
     pub fn check_offer_status(
         &self,
@@ -280,32 +423,42 @@ impl OID4VCIIssuer {
         }
     }
 
-    async fn credential_status_deadline(
+    fn grant_status_deadline(
         &self,
         reference: &StatusListRef,
+        approver: Option<&EnrollmentApprover>,
+        time: &DecisionTime,
+        usage: SlotUse,
+    ) -> Result<u64, OID4VCIError> {
+        let mut deadline = self.status_deadline(reference, time, usage)?;
+        if let Some(approver) = approver {
+            time.check_interval_until(approver.deadline)?;
+            let status = self.status_deadline(&approver.status, time, SlotUse::Issue)?;
+            deadline = deadline.min(status).min(approver.deadline);
+        }
+        Ok(deadline)
+    }
+
+    async fn credential_status_deadline(
+        &self,
+        entry: &PreAuthCodeEntry,
         time: &DecisionTime,
     ) -> Result<u64, OID4VCIError> {
         #[cfg(madsim)]
         {
-            self.status_deadline(reference, time, SlotUse::Issue)
+            self.grant_status_deadline(
+                &entry.status_list_ref,
+                entry.approver.as_ref(),
+                time,
+                SlotUse::Issue,
+            )
         }
         #[cfg(not(madsim))]
         {
-            let Some(provider) = self.status_provider.clone() else {
-                return self.status_deadline(reference, time, SlotUse::Issue);
-            };
-            let (issuer, reference, time) =
-                (self.issuer_did.clone(), reference.clone(), time.clone());
-            let max_age_ms = self.status_max_age_ms;
+            let (issuer, time) = (self.clone(), time.clone());
+            let (reference, approver) = (entry.status_list_ref.clone(), entry.approver.clone());
             tokio::task::spawn_blocking(move || {
-                check_enrollment_status(
-                    provider.as_ref(),
-                    &issuer,
-                    &reference,
-                    &time,
-                    SlotUse::Issue,
-                    max_age_ms,
-                )
+                issuer.grant_status_deadline(&reference, approver.as_ref(), &time, SlotUse::Issue)
             })
             .await
             .map_err(|_| OID4VCIError::StatusUnavailable)?
@@ -337,31 +490,59 @@ impl OID4VCIIssuer {
         tx_code_pin: Option<String>,
         time: DecisionTime,
     ) -> Result<CredentialOffer, OID4VCIError> {
+        self.generate_authorized_offer(
+            pre_authorized_code_bytes,
+            OfferAuthorization {
+                device: subject_pubkey_thumbprint,
+                capabilities,
+                status: status_list_ref,
+                valid_from: vc_valid_from_ms,
+                valid_until: vc_valid_until_ms,
+                approver: None,
+            },
+            tx_code_pin,
+            time,
+        )
+    }
+
+    fn generate_authorized_offer(
+        &self,
+        pre_authorized_code_bytes: [u8; 32],
+        grant: OfferAuthorization,
+        tx_code_pin: Option<String>,
+        time: DecisionTime,
+    ) -> Result<CredentialOffer, OID4VCIError> {
         let _transaction = self
             .token_exchange
             .lock()
             .map_err(|_| OID4VCIError::TokenExchangeUnavailable)?;
-        if vc_valid_from_ms >= vc_valid_until_ms {
+        if grant.valid_from >= grant.valid_until {
             return Err(OID4VCIError::CredentialWindowElapsed);
         }
-        let status_deadline = self.status_deadline(&status_list_ref, &time, SlotUse::Allocate)?;
+        let status_deadline = self.grant_status_deadline(
+            &grant.status,
+            grant.approver.as_ref(),
+            &time,
+            SlotUse::Allocate,
+        )?;
         self.pre_auth_store
             .evict_expired(time.interval()?.earliest_ms());
         let deadline = enrollment_deadline(
             time.interval()?.earliest_ms(),
             self.pre_auth_code_ttl_ms,
-            vc_valid_until_ms,
+            grant.valid_until,
         )?;
         let release_deadline = deadline.min(status_deadline);
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
-            subject_pubkey_thumbprint,
-            capabilities,
+            subject_pubkey_thumbprint: grant.device,
+            capabilities: grant.capabilities,
             tx_code: tx_code_pin.clone(),
             expires_at_ms: deadline,
-            status_list_ref,
-            vc_valid_from_ms,
-            vc_valid_until_ms,
+            status_list_ref: grant.status,
+            vc_valid_from_ms: grant.valid_from,
+            vc_valid_until_ms: grant.valid_until,
+            approver: grant.approver,
         };
         self.pre_auth_store.insert(&code, entry)?;
         if let Err(error) = time.check_interval_until(release_deadline) {
@@ -440,8 +621,12 @@ impl OID4VCIIssuer {
             (None, Some(_)) => return Err(OID4VCIError::TxCodeUnexpected),
             (None, None) => {}
         }
-        let status_deadline =
-            self.status_deadline(&pre_auth.status_list_ref, &time, SlotUse::Issue)?;
+        let status_deadline = self.grant_status_deadline(
+            &pre_auth.status_list_ref,
+            pre_auth.approver.as_ref(),
+            &time,
+            SlotUse::Issue,
+        )?;
         self.access_token_store
             .evict_expired(check_offer(status_deadline)?.earliest_ms());
         let expires_at_ms = enrollment_deadline(
@@ -596,8 +781,9 @@ impl OID4VCIIssuer {
             return Err(OID4VCIError::AccessTokenNotFound);
         }
         check_time(u64::MAX)?;
-        let reference = &token_entry.pre_auth.status_list_ref;
-        let initial_status_deadline = self.credential_status_deadline(reference, &time).await?;
+        let initial_status_deadline = self
+            .credential_status_deadline(&token_entry.pre_auth, &time)
+            .await?;
         check_time(initial_status_deadline)?;
         if state.is_none() {
             let vc = MemberVC {
@@ -640,7 +826,9 @@ impl OID4VCIIssuer {
             )
             .await?;
         check_time(initial_status_deadline)?;
-        let final_status_deadline = self.credential_status_deadline(reference, &time).await?;
+        let final_status_deadline = self
+            .credential_status_deadline(&token_entry.pre_auth, &time)
+            .await?;
         let status_deadline = initial_status_deadline.min(final_status_deadline);
         let final_vc = prepared.vc.clone();
         // Build response.

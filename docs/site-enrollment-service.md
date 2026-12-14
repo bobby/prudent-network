@@ -313,6 +313,44 @@ identifier. Direct enrollment needs no publication flags.
 Record device replacement and actual network acceptance using the
 [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
 
+### Authorize an additional device
+
+The existing device signs its approval for the full new device thumbprint,
+the exact unused status slot and the configured deployment. Use the
+[device addition claim](scoped-identity-wire.md#adding-a-device-at-one-site)
+and keep the approving device's private keys on that device. The Site
+operator witnesses the second device and receives the signed approval
+alongside the existing device's logged Member VC through the private channel.
+
+With the existing device's local key directory, run the approval command on
+that device. It reads the exact current credential and writes a private
+approval file for the Site operator.
+
+```sh
+prudent-enrollmentd approve-device-addition --member "$old_member_credential" \
+  --device-keys "$local_device_keys" --audience "$deployment_id" \
+  --new-device "$new_device_thumbprint" --status-url "$status_url" \
+  --status-bucket "$status_bucket" --status-index "$unused_slot" \
+  --out "$private_signed_approval"
+```
+
+Set `device_addition_checkpoint_history` in the Site service config to an
+existing authenticated checkpoint-history file for that Site's configured
+log. Keep it current through the operator's authenticated checkpoint
+procedure. Use the private enrollment socket to issue the offer.
+
+```sh
+prudent-enrollmentd offer --admin-socket "$admin_socket" \
+  --witnessed-device "$new_device_thumbprint" --status-index "$unused_slot" \
+  --approving-credential "$old_member_credential" \
+  --addition-approval "$private_signed_approval" --out "$private_offer"
+```
+
+The new device uses the same wallet enrollment path as other witnessed
+devices. The approving device must remain authorized until the response
+is released. The issued credential has separate status. Repeat the
+application's correspondent verification for the new device.
+
 ### Authorize a witnessed replacement
 
 Publish the lost device's revocation through the configured status publisher

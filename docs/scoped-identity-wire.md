@@ -288,6 +288,36 @@ verifier provisioning, plus independent Rust and Go enforcement. Enrollment
 proofs, reaffirmation challenge and response, application authorization and
 offline issuance have separate entries in the inventory below.
 
+## Adding a device at one Site
+
+The current device hybrid-signs a distinct device-addition approval under the
+configured Admission audience. The approval binds the digest of its exact
+signed Member VC to the new device's full thumbprint and exact target status
+reference. Both bounds of the Site's decision time must fit within the
+approval's signed interval of at most ten minutes. The Site independently
+witnesses the new keys and verifies the approving membership against the
+current status and independently retained checkpoint history. Only direct
+membership in the same issuing Site and deployment can approve an additional
+device through this path.
+
+The requested new capabilities must be a subset of the approving membership.
+The new credential's expiry cannot exceed the approving credential's
+expiry. The Site checks that the approving device's status remains current
+and unrevoked through offer redemption and credential release, bounded by
+the original approval and authenticated membership deadlines. The exact
+unused status slot is reserved durably before releasing the offer. That slot
+provides the approval's single-use identity, including across restart. The
+stock wallet proves possession of its independently generated new keys in
+its own bound enrollment challenge.
+
+The approval and approving credential remain with the devices and private
+operator workflow. They are absent from the issued Member VC, wallet offer,
+and public log. The Site's approval gives network enrollment authority for
+that device. Application contact trust still follows the selected app's
+witnessed procedure.
+
+[Device addition CDDL](../spec/cddl/credentials/device-addition.cddl)
+
 ## Witnessed device replacement at one Site
 
 The stock Site operator can authorize replacement of a lost device in the
@@ -356,6 +386,7 @@ isolation.
 | `federation-group` | Bind the authorized federation audience and exact group under the configured authority. Check membership and capability ceilings on the receiving path. |
 | `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
 | `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
+| `device-addition` | Verify the configured Admission audience, direct approving membership, exact successor keys and target status slot. Recheck the approving membership status through issuance. |
 | `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
 | `meshcore-psk` | Require the pinned Site key, exact group, full recipient and independently approved rotation ID before releasing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |

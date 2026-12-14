@@ -2,6 +2,7 @@
 
 use std::{
     collections::HashMap,
+    fmt,
     fs::{self, File, TryLockError},
     future::IntoFuture,
     io::{self, Read, Write},
@@ -19,14 +20,15 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
 use prudent_admission::{
     did_resolver::{document::MAX_DID_DOCUMENT_BYTES, sign_did_document},
     issuer::oid4vci::{
         http::{wallet_routes_with_time, CredentialMaterial, RequestMaterial, TokenMaterial},
-        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
-        OID4VCIIssuer, OID4VCIIssuerBuilder,
+        CredentialOffer, DeviceAdditionRequest, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore,
+        OID4VCIError, OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
     issuer::x_site_tc::encode_x_site_publication,
     local_time::{load_operator_time, OPERATOR_TIME_PATH},
@@ -44,13 +46,17 @@ use prudent_core::{
     },
     credentials::{
         x_site_trust_bundle::{MAX_BUNDLE_PAYLOAD, MAX_TCS_PER_BUNDLE, MAX_TC_BYTES},
-        AdmissionAudience, DidUri, StatusListRef,
+        AdmissionAudience, DeviceAddition, DidUri, MemberCredentialDigest, MemberVC, StatusListRef,
+        MAX_PRESENTED_CREDENTIAL_BYTES,
     },
     identity::{keyfile::load_keyset, KeySetBytes, PubkeyThumbprint},
     status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
-    transparency::{AnchorEntropy, CommitmentOpening},
+    transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44},
 };
-use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use serde::{
+    de::{DeserializeOwned, Visitor},
+    Deserialize, Deserializer, Serialize,
+};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use zeroize::{Zeroize, Zeroizing};
@@ -67,7 +73,11 @@ use reservations::{Reservation, SlotReservations};
 mod receiver_time;
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
-const MAX_OPERATOR_BODY_BYTES: usize = 1024;
+const MAX_APPROVER_BYTES: usize = MAX_PRESENTED_CREDENTIAL_BYTES;
+const MAX_DEVICE_APPROVAL_BYTES: usize =
+    prudent_core::credentials::device_addition::MAX_DEVICE_ADDITION_BYTES;
+const MAX_OPERATOR_BODY_BYTES: usize =
+    (MAX_APPROVER_BYTES + MAX_DEVICE_APPROVAL_BYTES).div_ceil(3) * 4 + 1024;
 const MAX_OFFER_BYTES: usize = 8 * 1024;
 const MAX_PIN_BYTES: usize = 64;
 const MAX_VALIDITY_HOURS: u64 = 366 * 24;
@@ -163,6 +173,25 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+    /// Sign an approval on the already enrolled device using its local keys.
+    ApproveDeviceAddition {
+        #[arg(long)]
+        member: PathBuf,
+        #[arg(long)]
+        device_keys: PathBuf,
+        #[arg(long)]
+        audience: String,
+        #[arg(long)]
+        new_device: String,
+        #[arg(long)]
+        status_url: String,
+        #[arg(long)]
+        status_bucket: u32,
+        #[arg(long)]
+        status_index: u32,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
         #[arg(long)]
@@ -177,6 +206,16 @@ enum Command {
         /// Full witnessed thumbprint of the withdrawn device.
         #[arg(long, requires = "replaces_status_index")]
         replaces_device: Option<String>,
+        /// Logged credential for the existing device approving this addition.
+        #[arg(
+            long,
+            requires = "addition_approval",
+            conflicts_with = "replaces_device"
+        )]
+        approving_credential: Option<PathBuf>,
+        /// Hybrid-signed device addition approval from the enrolled device.
+        #[arg(long, requires = "approving_credential")]
+        addition_approval: Option<PathBuf>,
         #[arg(long)]
         pin_file: Option<PathBuf>,
         #[arg(long)]
@@ -210,6 +249,7 @@ struct Config {
     log_tls_root_der: PathBuf,
     log_origin: String,
     log_verifier_key: String,
+    device_addition_checkpoint_history: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -225,6 +265,8 @@ struct WitnessedOffer {
     status_index: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces: Option<ReplacesDevice>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    addition: Option<AdditionEvidence>,
     #[serde(default, deserialize_with = "read_pin")]
     pin: Option<String>,
 }
@@ -234,6 +276,48 @@ struct WitnessedOffer {
 struct ReplacesDevice {
     status_index: u32,
     device: [u8; 32],
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct AdditionEvidence {
+    #[serde(deserialize_with = "read_addition_text::<_, MAX_APPROVER_BYTES>")]
+    member: String,
+    #[serde(deserialize_with = "read_addition_text::<_, MAX_DEVICE_APPROVAL_BYTES>")]
+    approval: String,
+}
+
+fn read_addition_text<'de, D: Deserializer<'de>, const MAX_BYTES: usize>(
+    input: D,
+) -> Result<String, D::Error> {
+    struct BoundedText<const MAX_BYTES: usize>;
+
+    impl<'de, const MAX_BYTES: usize> Visitor<'de> for BoundedText<MAX_BYTES> {
+        type Value = String;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "base64 for at most {MAX_BYTES} bytes")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<String, E> {
+            if value.len() > MAX_BYTES.div_ceil(3) * 4 {
+                return Err(E::invalid_length(value.len(), &self));
+            }
+            Ok(value.to_owned())
+        }
+    }
+
+    input.deserialize_str(BoundedText::<MAX_BYTES>)
+}
+
+fn decode_addition_bytes(encoded: &str, limit: usize) -> Result<Vec<u8>, StatusCode> {
+    let bytes = URL_SAFE_NO_PAD
+        .decode(encoded)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if bytes.len() > limit {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(bytes)
 }
 
 fn read_pin<'de, D: Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
@@ -286,6 +370,7 @@ struct OfferPolicy {
     reservations: Mutex<SlotReservations>,
     _slot_lock: File,
     audience: AdmissionAudience,
+    addition_checkpoints: Option<Arc<CheckpointHistory>>,
     scope: ScopeSet,
     lifetime_ms: u64,
     status_url: String,
@@ -336,7 +421,9 @@ impl OfferPolicy {
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         let invalid = StatusCode::BAD_REQUEST;
         let pin = Zeroizing::new(request.pin.take());
-        if request.status_index >= self.status_capacity {
+        if request.status_index >= self.status_capacity
+            || (request.replaces.is_some() && request.addition.is_some())
+        {
             return Err(invalid);
         }
         let reference =
@@ -352,6 +439,41 @@ impl OfferPolicy {
         if reservations.is_replaced_device(self.audience, request.device) {
             return Err(StatusCode::CONFLICT);
         }
+        let addition = if let Some(evidence) = request.addition {
+            let checkpoints = self.addition_checkpoints.clone().ok_or(unavailable)?;
+            let member = decode_addition_bytes(&evidence.member, MAX_APPROVER_BYTES)?;
+            let approval = decode_addition_bytes(&evidence.approval, MAX_DEVICE_APPROVAL_BYTES)?;
+            let membership = LoggedEnvelope44::decode(&member).map_err(|_| invalid)?;
+            let addition = self
+                .issuer
+                .authorize_device_addition(
+                    DeviceAdditionRequest {
+                        membership,
+                        approval: &approval,
+                        expected_device: PubkeyThumbprint(request.device),
+                        status: reference.clone(),
+                        capabilities: self.scope.clone(),
+                    },
+                    checkpoints,
+                    &time,
+                )
+                .map_err(offer_status)?;
+            let prior = addition.approving_slot();
+            let device = addition.approving_device();
+            if prior.bucket_url != self.status_url
+                || prior.bucket != self.status_bucket
+                || !reservations.get(prior.bucket_index).is_some_and(|record| {
+                    record.device == device.0 && record.audience == self.audience
+                })
+                || reservations.is_replaced_device(self.audience, device.0)
+                || reservations.contains_device(self.audience, request.device)
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            Some(addition)
+        } else {
+            None
+        };
         let predecessor = if let Some(prior) = request.replaces {
             if prior.status_index == request.status_index
                 || prior.device == request.device
@@ -397,18 +519,23 @@ impl OfferPolicy {
                     unavailable
                 }
             })?;
-        self.issuer
-            .generate_offer(
+        let pin = pin.as_ref().cloned();
+        if let Some(addition) = addition {
+            self.issuer
+                .generate_device_addition_offer(*code, addition, expires, pin, time)
+        } else {
+            self.issuer.generate_offer(
                 *code,
                 PubkeyThumbprint(request.device),
                 self.scope.clone(),
                 reference,
                 now,
                 expires,
-                pin.as_ref().cloned(),
+                pin,
                 time,
             )
-            .map_err(offer_status)
+        }
+        .map_err(offer_status)
     }
 }
 
@@ -417,6 +544,9 @@ fn offer_status(error: OID4VCIError) -> StatusCode {
         OID4VCIError::StatusSlotRevoked
         | OID4VCIError::StatusBucketFrozen
         | OID4VCIError::PredecessorNotRevoked => StatusCode::CONFLICT,
+        OID4VCIError::DeviceAdditionScope
+        | OID4VCIError::DeviceAdditionProof(_)
+        | OID4VCIError::DeviceAdditionMembership(_) => StatusCode::FORBIDDEN,
         _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
@@ -652,6 +782,11 @@ async fn serve(
             _ => return Err("configure exactly one absolute enrollment status source path".into()),
         };
     let pins = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
+    let addition_checkpoints = config
+        .device_addition_checkpoint_history
+        .as_deref()
+        .map(|path| CheckpointHistory::open_existing(path, pins.clone()).map(Arc::new))
+        .transpose()?;
     let tls_root =
         reqwest::Certificate::from_der(&read_bounded(&config.log_tls_root_der, MAX_CONFIG_BYTES)?)?;
     let submitter = HttpContentLog::new_with_tls_root(
@@ -682,6 +817,7 @@ async fn serve(
         reservations: Mutex::new(reservations),
         _slot_lock: slot_lock,
         audience,
+        addition_checkpoints,
         scope,
         lifetime_ms: config.member_validity_hours * HOUR_MS,
         status_url: config.status_url,
@@ -976,12 +1112,53 @@ pub async fn run() -> Result<(), Failure> {
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
         #[cfg(target_os = "linux")]
         Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,
+        Command::ApproveDeviceAddition {
+            member,
+            device_keys,
+            audience,
+            new_device,
+            status_url,
+            status_bucket,
+            status_index,
+            out,
+        } => {
+            let audience = approved_audience(&audience)?;
+            require_directory(&device_keys, 0o077)?;
+            let keys = load_keyset(&device_keys)?;
+            let member = LoggedEnvelope44::decode(&read_bounded(&member, MAX_APPROVER_BYTES)?)?;
+            let claim = MemberVC::decode_from_envelope(&member.envelope)?;
+            if claim.subject_pubkey_thumbprint != keys.public_keys().thumbprint() {
+                return Err("member credential does not identify the local approving keys".into());
+            }
+            let mut new_thumbprint = [0; 32];
+            hex::decode_to_slice(&new_device, &mut new_thumbprint)?;
+            if PubkeyThumbprint(new_thumbprint) == claim.subject_pubkey_thumbprint {
+                return Err("the additional device must have different keys".into());
+            }
+            https_url(&status_url)?;
+            let issued_at = SystemClock.now_ms();
+            let valid_until = issued_at
+                .checked_add(
+                    prudent_core::credentials::device_addition::MAX_DEVICE_ADDITION_VALIDITY_MS,
+                )
+                .ok_or("invalid approval time")?;
+            let approval = DeviceAddition {
+                member: MemberCredentialDigest::from_envelope(&member.envelope)?,
+                device: PubkeyThumbprint(new_thumbprint),
+                status: StatusListRef::new(status_url, status_bucket, status_index)?,
+                issued_at,
+                valid_until: valid_until.min(claim.valid_until),
+            };
+            stage_publication(&out, &approval.sign(audience, &keys)?)
+        }
         Command::Offer {
             admin_socket,
             witnessed_device,
             status_index,
             replaces_status_index,
             replaces_device,
+            approving_credential,
+            addition_approval,
             pin_file,
             out,
         } => {
@@ -999,10 +1176,20 @@ pub async fn run() -> Result<(), Failure> {
                 (None, None) => None,
                 _ => return Err("supply the preceding slot and device together".into()),
             };
+            let addition = match (approving_credential, addition_approval) {
+                (Some(member), Some(approval)) => Some(AdditionEvidence {
+                    member: URL_SAFE_NO_PAD.encode(read_bounded(&member, MAX_APPROVER_BYTES)?),
+                    approval: URL_SAFE_NO_PAD
+                        .encode(read_bounded(&approval, MAX_DEVICE_APPROVAL_BYTES)?),
+                }),
+                (None, None) => None,
+                _ => return Err("supply both the approving credential and its approval".into()),
+            };
             let request = WitnessedOffer {
                 device,
                 status_index,
                 replaces,
+                addition,
                 pin: None,
             };
             write_offer(admin_socket, request, pin_file, out).await

@@ -54,7 +54,7 @@ func parameters(s Scheme) ([]byte, int, mldsa.Parameters, error) {
 // Context is selected by the receiving operation, never extracted from wire data.
 func ExternalAAD(purpose string, binding []byte) ([]byte, error) {
 	switch purpose {
-	case "oid4vci-proof", "reaffirmation-challenge", "member-vc", "x-site-trust",
+	case "oid4vci-proof", "device-addition", "reaffirmation-challenge", "member-vc", "x-site-trust",
 		"federation-group", "capability-delta", "reaffirmation", "offline-offer",
 		"meshcore-psk", "status-bucket", "status-snapshot", "status-mutation",
 		"did-document", "disaster-officer-set", "disaster-log-entry", "disaster-batch",
