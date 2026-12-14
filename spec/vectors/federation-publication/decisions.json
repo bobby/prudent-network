@@ -1,0 +1,17 @@
+{
+  "now_ms": 1750000000000,
+  "publication_age_ms": 100,
+  "status_validity_ms": 10000,
+  "issuer": "did:web:d.example",
+  "granted_scopes": ["mesh.bootstrap", "mesh.peer"],
+  "decisions": [
+    {"name":"initial_live_path","offset_ms":0,"unavailable":[],"omitted":[],"want":"allow","pulls":[0,1,2]},
+    {"name":"one_live_link_with_cached_neighbors","offset_ms":10,"unavailable":[0],"omitted":[],"want":"allow","pulls":[0,1]},
+    {"name":"all_links_unavailable","offset_ms":20,"unavailable":[0,1,2],"omitted":[],"want":"no-live-publication","pulls":[0,1,2]},
+    {"name":"removed_link_replaces_cached_publication","offset_ms":30,"unavailable":[],"omitted":[0],"want":"publication-mismatch","pulls":[0]},
+    {"name":"removed_link_cannot_be_reused_during_outage","offset_ms":40,"unavailable":[0],"omitted":[],"want":"publication-unavailable","pulls":[0]},
+    {"name":"restored_publication","offset_ms":50,"unavailable":[],"omitted":[],"want":"allow","pulls":[0]},
+    {"name":"expired_observation_cannot_cover_an_outage","offset_ms":150,"unavailable":[0],"omitted":[],"want":"publication-unavailable","pulls":[0]},
+    {"name":"status_expiry_prevents_pulls","offset_ms":10000,"unavailable":[],"omitted":[],"want":"status-expired","pulls":[]}
+  ]
+}
