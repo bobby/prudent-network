@@ -374,9 +374,80 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         .check_saved_credential(wallet_signer.clone(), verified.clone())
         .expect("the same saved credential remains exportable offline");
     assert!(matches!(
-        wallet.check_saved_credential(other_signer, verified.clone()),
+        wallet.check_saved_credential(other_signer.clone(), verified.clone()),
         Err(EnrollmentWalletError::IssuerResponse)
     ));
+    let next_device = PubkeyThumbprint(other_signer.thumbprint().try_into().unwrap());
+    let slot = member.status_list_ref.bucket_index + 1;
+    let approval = wallet
+        .approve_device_addition(
+            wallet_signer.clone(),
+            verified.clone(),
+            next_device.0.to_vec(),
+            slot,
+        )
+        .expect("saved credential and local keys can approve a second device offline");
+    let audience = AdmissionAudience::new(DEPLOYMENT).unwrap();
+    let approved = DeviceAddition::verify(
+        &approval,
+        audience,
+        &member.subject_keys,
+        prudent_core::clock::TimeInterval::at(NOW),
+    )
+    .unwrap();
+    assert_eq!(
+        approved.member,
+        MemberCredentialDigest::from_envelope(&envelope.envelope).unwrap()
+    );
+    assert_eq!(approved.device, next_device);
+    assert_eq!(approved.status.bucket_index, slot);
+    assert_eq!(approved.status.bucket, member.status_list_ref.bucket);
+    assert_eq!(
+        approved.status.bucket_url,
+        member.status_list_ref.bucket_url
+    );
+    assert_eq!(
+        approved.valid_until,
+        member
+            .valid_until
+            .min(NOW + MAX_DEVICE_ADDITION_VALIDITY_MS)
+    );
+
+    for (device, index) in [
+        (thumbprint.clone(), slot),
+        (vec![0; 31], slot),
+        (next_device.0.to_vec(), member.status_list_ref.bucket_index),
+        (next_device.0.to_vec(), MAX_BUCKET_SIZE),
+    ] {
+        assert!(matches!(
+            wallet.approve_device_addition(wallet_signer.clone(), verified.clone(), device, index),
+            Err(EnrollmentWalletError::DeviceAddition)
+        ));
+    }
+    let foreign = open_wallet(other_deployment);
+    assert!(matches!(
+        foreign.approve_device_addition(
+            wallet_signer.clone(),
+            verified.clone(),
+            next_device.0.to_vec(),
+            slot
+        ),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    drop(foreign);
+    clock.set(member.valid_until);
+    assert!(matches!(
+        wallet.approve_device_addition(
+            wallet_signer.clone(),
+            verified.clone(),
+            next_device.0.to_vec(),
+            slot
+        ),
+        Err(EnrollmentWalletError::Clock)
+    ));
+    drop(wallet);
+    clock.set(NOW);
+    let wallet = open_wallet(DEPLOYMENT);
     let mut wrong_log = LoggedEnvelope44::decode(&verified).unwrap();
     wrong_log.receipt.inclusion.log_id[0] ^= 1;
     assert!(matches!(

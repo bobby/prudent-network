@@ -19,8 +19,13 @@ use prudent_admission::{
 use prudent_core::{
     capability::Scope,
     clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
-    credentials::{AdmissionAudience, DidUri},
-    identity::KeySetBytes,
+    credentials::{
+        device_addition::MAX_DEVICE_ADDITION_VALIDITY_MS, AdmissionAudience, DeviceAddition,
+        DidUri, MemberCredentialDigest, MemberVC,
+    },
+    identity::{KeySetBytes, PubkeyThumbprint},
+    status_list::MAX_BUCKET_SIZE,
+    transparency::LoggedEnvelope44,
 };
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -68,6 +73,8 @@ pub enum EnrollmentWalletError {
     Clock,
     #[error("the device credential was not verified")]
     Verification,
+    #[error("the requested device or status slot is invalid for addition")]
+    DeviceAddition,
 }
 
 /// Opaque device-bound credential response awaiting Site verification.
@@ -177,6 +184,62 @@ impl EnrollmentWallet {
         credential: Vec<u8>,
     ) -> Result<(), EnrollmentWalletError> {
         self.restore_pending(signer, credential).map(|_| ())
+    }
+
+    /// Sign a witnessed second-device approval with the existing device keys.
+    /// The target slot belongs to the same status bucket as the saved member.
+    /// This operation is local. The issuing Site checks current authorization.
+    pub fn approve_device_addition(
+        &self,
+        signer: Arc<EnrollmentSigner>,
+        credential: Vec<u8>,
+        new_device: Vec<u8>,
+        status_index: u32,
+    ) -> Result<Vec<u8>, EnrollmentWalletError> {
+        let device = PubkeyThumbprint(
+            new_device
+                .try_into()
+                .map_err(|_| EnrollmentWalletError::DeviceAddition)?,
+        );
+        if device.0 == signer.thumbprint || status_index >= MAX_BUCKET_SIZE {
+            return Err(EnrollmentWalletError::DeviceAddition);
+        }
+        let enrollment = DeviceEnrollment::new(&self.issuer, &signer.keys);
+        let pending = enrollment
+            .restore_pending(&credential)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        pending
+            .check_retry_binding(&self.trusted_root, self.log_id, self.audience)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let credential = LoggedEnvelope44::decode(&credential)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let member = MemberVC::decode_from_envelope(&credential.envelope)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let mut status = member.status_list_ref;
+        if status_index == status.bucket_index {
+            return Err(EnrollmentWalletError::DeviceAddition);
+        }
+        status.bucket_index = status_index;
+        let interval = DecisionTime::new(self.clock.clone())
+            .interval()
+            .map_err(|_| EnrollmentWalletError::Clock)?;
+        let issued_at = interval.earliest_ms();
+        let valid_until = issued_at
+            .saturating_add(MAX_DEVICE_ADDITION_VALIDITY_MS)
+            .min(member.valid_until);
+        if issued_at < member.valid_from || interval.latest_ms() >= valid_until {
+            return Err(EnrollmentWalletError::Clock);
+        }
+        DeviceAddition {
+            member: MemberCredentialDigest::from_envelope(&credential.envelope)
+                .map_err(|_| EnrollmentWalletError::IssuerResponse)?,
+            device,
+            status,
+            issued_at,
+            valid_until,
+        }
+        .sign(self.audience, &signer.keys)
+        .map_err(|_| EnrollmentWalletError::DeviceAddition)
     }
 
     /// Refresh the two independently pinned sources and verify this response.

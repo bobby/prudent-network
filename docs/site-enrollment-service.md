@@ -322,6 +322,16 @@ and keep the approving device's private keys on that device. The Site
 operator witnesses the second device and receives the signed approval
 alongside the existing device's logged Member VC through the private channel.
 
+On iOS or Android, open the enrolled phone's verified wallet and choose
+**Approve another device**. Compare the complete thumbprint on the new phone
+in person and enter the unused slot supplied by the Site witness. The wallet
+takes the status bucket and URL from its saved signed credential. Save the
+signed approval and give it to your witness through the same private channel
+as the exported member credential. The new phone's seed is generated on that
+phone and the approving phone keeps its own seed in its platform key store.
+The approval can be signed offline. The Site checks current membership
+before accepting it.
+
 With the existing device's local key directory, run the approval command on
 that device. It reads the exact current credential and writes a private
 approval file for the Site operator.

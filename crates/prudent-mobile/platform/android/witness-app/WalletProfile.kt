@@ -85,6 +85,9 @@ internal class WalletProfile(context: Context) {
         checkedCredential(wallet, signer)
     }
 
+    fun approveDeviceAddition(signer: EnrollmentSigner, device: ByteArray, slot: UInt): ByteArray =
+        open().use { wallet -> wallet.approveDeviceAddition(signer, credentials.readVerified(), device, slot) }
+
     fun credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner): Boolean? {
         if (!credentials.hasVerified()) return null
         return runCatching { checkedCredential(wallet, signer) }.isSuccess

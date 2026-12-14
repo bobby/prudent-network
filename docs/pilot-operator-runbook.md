@@ -93,6 +93,13 @@ For witnessed mobile issuance, start the
 [Site enrollment service](site-enrollment-service.md) and create the one-time
 offer only after the witness compares the full device thumbprint.
 
+Also exercise [approval of a second device](site-enrollment-service.md#authorize-an-additional-device)
+on each phone platform. Use an existing verified wallet to sign for the new
+phone's witnessed thumbprint and the unused slot supplied by the Site. Confirm
+that both devices can enroll and that the added device completes its own
+SimpleX correspondent verification. Record the outcome without retaining the
+approval, thumbprints or contact codes in the field report.
+
 ## Exercise issuance and publication
 
 Use a `prudent-meshd` build with `nebula-enrollment` and the approved

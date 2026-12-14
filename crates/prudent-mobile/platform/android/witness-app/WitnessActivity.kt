@@ -30,6 +30,7 @@ class WitnessActivity : Activity() {
     private lateinit var verifyOffer: Button
     private lateinit var discardOffer: Button
     private lateinit var exportCredential: Button
+    private lateinit var approveDevice: Button
     private var thumbprint: String? = null
     private var hasCredential = false
     private var pendingAuthorization: ByteArray? = null
@@ -90,6 +91,7 @@ class WitnessActivity : Activity() {
         exportCredential = content.button("Save verified member credential") {
             launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_CREDENTIAL)
         }
+        approveDevice = content.button("Approve another device") { enterAddition() }
         importKey = content.button("Authorize Mobile Nebula public key") {
             launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_KEY)
         }
@@ -129,6 +131,7 @@ class WitnessActivity : Activity() {
             .setType(if (action == Intent.ACTION_OPEN_DOCUMENT) "*/*" else "application/octet-stream")
         when (request) {
             SAVE_AUTHORIZATION -> picker.putExtra(Intent.EXTRA_TITLE, "nebula-host-authorization.cbor")
+            SAVE_ADDITION -> picker.putExtra(Intent.EXTRA_TITLE, "device-addition-approval.cbor")
             SAVE_CREDENTIAL -> picker.putExtra(Intent.EXTRA_TITLE, "member-credential.cbor")
         }
         try {
@@ -157,17 +160,17 @@ class WitnessActivity : Activity() {
                     status.text = "Verified credential saved. Give it to your witness through the approved private channel."
                 }
             }
-            SAVE_AUTHORIZATION -> {
+            SAVE_AUTHORIZATION, SAVE_ADDITION -> {
                 val authorization = pendingAuthorization
                 pendingAuthorization = null
                 if (result == RESULT_OK && uri != null && authorization != null) {
-                    runOperation("Could not save the authorization. Select the public key to try again.", {
+                    runOperation("Could not save the authorization. Create a new one to try again.", {
                         saveOutput(uri, authorization)
                     }) {
                         status.text = "Authorization saved. Give this file to your witness through the approved private channel."
                     }
                 } else {
-                    status.text = "The authorization was not saved. Select the public key to try again."
+                    status.text = "The authorization was not saved. Create a new one to try again."
                 }
             }
         }
@@ -226,6 +229,51 @@ class WitnessActivity : Activity() {
         }
     }
 
+    private fun enterAddition() {
+        val expected = thumbprint ?: return
+        if (!hasCredential) return
+        val device = EditText(this).apply {
+            hint = "Full new device thumbprint"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            filters = arrayOf(InputFilter.LengthFilter(64))
+        }
+        val slot = EditText(this).apply {
+            hint = "New status slot"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            filters = arrayOf(InputFilter.LengthFilter(10))
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(device)
+            addView(slot)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Approve another device")
+            .setMessage("Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot.")
+            .setView(fields)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Sign approval") { _, _ ->
+                val hex = device.text.toString()
+                val index = slot.text.toString().toUIntOrNull()
+                if (hex.length != 64 || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' } || index == null) {
+                    status.text = "Enter the full 64-character thumbprint and the unused status slot."
+                    return@setPositiveButton
+                }
+                val key = ByteArray(32) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+                runOperation("Could not sign the approval. Check the device and status slot with your witness.", {
+                    store.open().use { signer ->
+                        check(signer.thumbprint().hex() == expected)
+                        profile.approveDeviceAddition(signer, key, index)
+                    }
+                }) { authorization ->
+                    pendingAuthorization = authorization
+                    launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_ADDITION)
+                }
+            }
+            .show()
+    }
+
     private fun saveOutput(uri: Uri, bytes: ByteArray) {
         val output = contentResolver.openOutputStream(uri, "wt")
             ?: throw IOException("Could not open selected output")
@@ -274,6 +322,7 @@ class WitnessActivity : Activity() {
         discardOffer.isEnabled = ready && pending
         exportCredential.isEnabled = ready && hasCredential
         importKey.isEnabled = ready && hasCredential
+        approveDevice.isEnabled = ready && hasCredential
     }
 
     private fun LinearLayout.button(label: String, action: () -> Unit): Button =
@@ -290,6 +339,7 @@ class WitnessActivity : Activity() {
         const val SAVE_AUTHORIZATION = 2
         const val PICK_OFFER = 3
         const val SAVE_CREDENTIAL = 4
+        const val SAVE_ADDITION = 5
         const val MAX_OFFER_BYTES = 8192
         const val MAX_PIN_CHARACTERS = 1024
         const val MAX_IMPORT_BYTES = 512
