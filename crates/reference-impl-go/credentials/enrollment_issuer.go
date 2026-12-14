@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -34,7 +35,7 @@ var (
 	ErrEnrollmentCollision = errors.New("enrollment code or token is already reserved")
 	ErrEnrollmentCapacity  = errors.New("enrollment store capacity exceeded")
 	errEnrollmentProof     = errors.New("enrollment proof verification failed")
-	ErrEnrollmentClock     = errors.New("enrollment issuer clock moved backward")
+	ErrEnrollmentClock     = errors.New("enrollment issuer time is unavailable or regressed")
 	ErrEnrollmentStatus    = errors.New("current enrollment status is unavailable")
 	ErrEnrollmentRevoked   = errors.New("the selected enrollment status slot is revoked")
 	ErrEnrollmentFrozen    = errors.New("the selected enrollment status bucket is frozen")
@@ -82,9 +83,10 @@ type EnrollmentInclusion struct {
 type EnrollmentLog func(logID [32]byte, digest [64]byte, anchor transparency.Anchor, nowSeconds uint64) (EnrollmentInclusion, error)
 
 // EnrollmentStatus supplies the latest authenticated observation for a Site
-// and exact reference. The caller owns monotonic retention of observations,
-// using StatusHistory for a durable source. Calls are serialized by the issuer.
-// The source must not call back into the issuer.
+// and exact reference. The time argument is the earliest possible UTC time.
+// The caller owns monotonic retention of observations and can use StatusHistory
+// for a durable source. Calls are serialized by the issuer. The source must
+// avoid calling back into the issuer.
 type EnrollmentStatus func(site string, ref StatusReference, nowMS uint64) (StatusObservation, error)
 
 type enrollmentOffer struct {
@@ -114,18 +116,34 @@ type EnrollmentIssuer struct {
 	site      string
 	keys      KeySet
 	logID     [32]byte
-	clock     func() (uint64, error)
+	clock     func() (roughtime.Interval, error)
 	submit    EnrollmentLog
 	status    EnrollmentStatus
 	capacity  int
-	timeFloor uint64
+	timeFloor roughtime.Interval
 	mu        sync.Mutex
 	offers    map[[32]byte]enrollmentOffer
 	tokens    map[[32]byte]*enrollmentReservation
 }
 
+// NewEnrollmentIssuer uses an exact clock for deterministic conformance runs.
 func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
 	clock func() (uint64, error), status EnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
+	var intervalClock func() (roughtime.Interval, error)
+	if clock != nil {
+		intervalClock = func() (roughtime.Interval, error) {
+			now, err := clock()
+			return roughtime.Interval{EarliestMS: now, LatestMS: now}, err
+		}
+	}
+	return NewEnrollmentIssuerWithInterval(site, keys, logID, capacity, intervalClock, status, submit)
+}
+
+// NewEnrollmentIssuerWithInterval requires a caller-validated UTC interval.
+// Both bounds must be nondecreasing. The source must return an error when it
+// cannot establish the bounds, and must avoid calling back into the issuer.
+func NewEnrollmentIssuerWithInterval(site string, keys KeySet, logID [32]byte, capacity int,
+	clock func() (roughtime.Interval, error), status EnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
 	if capacity < 1 || capacity > maxEnrollmentState {
 		return nil, ErrEnrollmentCapacity
 	}
@@ -136,49 +154,56 @@ func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
 		offers: make(map[[32]byte]enrollmentOffer), tokens: make(map[[32]byte]*enrollmentReservation)}, nil
 }
 
-func (s *EnrollmentIssuer) nowLocked() (uint64, error) {
+func (s *EnrollmentIssuer) nowLocked() (roughtime.Interval, error) {
 	now, err := s.clock()
 	if err != nil {
-		return 0, err
+		return roughtime.Interval{}, errors.Join(ErrEnrollmentClock, err)
 	}
-	if now < s.timeFloor {
-		return 0, ErrEnrollmentClock
+	if now.EarliestMS > now.LatestMS || now.EarliestMS < s.timeFloor.EarliestMS || now.LatestMS < s.timeFloor.LatestMS {
+		return roughtime.Interval{}, ErrEnrollmentClock
 	}
 	s.timeFloor = now
 	return now, nil
 }
 
-// statusLocked returns the sampled decision time and signed expiry.
-func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now uint64, allocating bool) (uint64, uint64, error) {
-	observation, err := s.status(s.site, ref, now)
+// statusLocked returns the sampled decision interval and signed expiry.
+func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now roughtime.Interval, allocating bool) (roughtime.Interval, uint64, error) {
+	observation, err := s.status(s.site, ref, now.EarliestMS)
 	if err != nil {
-		return 0, 0, errors.Join(ErrEnrollmentStatus, err)
+		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, err)
 	}
 	now, err = s.nowLocked()
 	if err != nil {
-		return 0, 0, err
+		return roughtime.Interval{}, 0, err
 	}
 	if observation.key != s.keys.Ed25519 {
-		return 0, 0, ErrEnrollmentStatus
+		return roughtime.Interval{}, 0, ErrEnrollmentStatus
 	}
-	revoked, err := observation.Revoked(s.site, ref, now)
+	if now.LatestMS >= observation.claim.ValidUntilMS {
+		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, ErrTime)
+	}
+	revoked, err := observation.Revoked(s.site, ref, now.EarliestMS)
 	if err != nil {
-		return 0, 0, errors.Join(ErrEnrollmentStatus, err)
+		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, err)
 	}
 	if allocating && observation.claim.Frozen {
-		return 0, 0, ErrEnrollmentFrozen
+		return roughtime.Interval{}, 0, ErrEnrollmentFrozen
 	}
 	if revoked {
-		return 0, 0, ErrEnrollmentRevoked
+		return roughtime.Interval{}, 0, ErrEnrollmentRevoked
 	}
 	return now, observation.claim.ValidUntilMS, nil
 }
 
-func enrollmentExpiry(now, ttl, approvedUntil uint64) (uint64, error) {
-	if approvedUntil <= now || now > math.MaxUint64-ttl {
+func enrollmentExpiry(now roughtime.Interval, ttl, approvedUntil uint64) (uint64, error) {
+	if now.EarliestMS > math.MaxUint64-ttl {
 		return 0, ErrTime
 	}
-	return min(now+ttl, approvedUntil), nil
+	expiry := min(now.EarliestMS+ttl, approvedUntil)
+	if now.LatestMS >= expiry {
+		return 0, ErrTime
+	}
+	return expiry, nil
 }
 
 // Offer records an approval and returns the base64url pre-authorized code.
@@ -202,7 +227,7 @@ func (s *EnrollmentIssuer) Offer(code [32]byte, approval EnrollmentApproval, pin
 		return "", err
 	}
 	for key, entry := range s.offers {
-		if now >= entry.expires {
+		if now.EarliestMS >= entry.expires {
 			delete(s.offers, key)
 		}
 	}
@@ -240,7 +265,7 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 		return EnrollmentToken{}, err
 	}
 	offer, ok := s.offers[codeKey]
-	if !ok || now >= offer.expires {
+	if !ok || now.LatestMS >= offer.expires {
 		return EnrollmentToken{}, ErrEnrollmentOffer
 	}
 	if offer.hasPIN != (pin != nil) {
@@ -253,7 +278,7 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 		}
 	}
 	for key, entry := range s.tokens {
-		if now >= entry.expires {
+		if now.EarliestMS >= entry.expires {
 			delete(s.tokens, key)
 		}
 	}
@@ -267,7 +292,7 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 	if err != nil {
 		return EnrollmentToken{}, err
 	}
-	if now >= offer.expires {
+	if now.LatestMS >= offer.expires {
 		return EnrollmentToken{}, ErrEnrollmentOffer
 	}
 	expiry, err := enrollmentExpiry(now, enrollmentTokenTTL, offer.approval.ValidUntil)
@@ -277,7 +302,7 @@ func (s *EnrollmentIssuer) Exchange(grant, code string, pin *string, token, nonc
 	challenge := base64.RawURLEncoding.EncodeToString(nonce[:])
 	s.tokens[tokenKey] = &enrollmentReservation{offer: offer, expires: expiry, nonce: challenge}
 	delete(s.offers, codeKey)
-	remaining := (expiry - now) / 1000
+	remaining := (expiry - now.LatestMS) / 1000
 	return EnrollmentToken{AccessToken: wire, TokenType: "Bearer", ExpiresIn: remaining,
 		Nonce: challenge, NonceExpiresIn: remaining}, nil
 }
@@ -288,29 +313,32 @@ func (s *EnrollmentIssuer) authorizeEnrollmentLocked(key [32]byte, reservation *
 	if err != nil {
 		return 0, err
 	}
-	if now >= ceiling {
+	if now.LatestMS >= ceiling {
 		return 0, ErrEnrollmentStatus
 	}
 	now, deadline, err := s.statusLocked(reservation.offer.approval.Status, now, false)
 	if err != nil {
 		return 0, err
 	}
-	if now >= reservation.expires {
+	if now.LatestMS >= reservation.expires {
 		return 0, ErrEnrollmentToken
 	}
-	if now >= ceiling {
+	if now.LatestMS >= ceiling {
 		return 0, ErrEnrollmentStatus
 	}
 	return min(ceiling, deadline), nil
 }
 
-func (s *EnrollmentIssuer) checkEnrollmentLocked(key [32]byte, expected *enrollmentReservation) (uint64, error) {
+func (s *EnrollmentIssuer) checkEnrollmentLocked(key [32]byte, expected *enrollmentReservation) (roughtime.Interval, error) {
 	now, err := s.nowLocked()
 	if err != nil {
-		return 0, err
+		return roughtime.Interval{}, err
 	}
-	if expected == nil || s.tokens[key] != expected || now >= expected.expires {
-		return 0, ErrEnrollmentToken
+	if expected == nil || s.tokens[key] != expected || now.LatestMS >= expected.expires {
+		return roughtime.Interval{}, ErrEnrollmentToken
+	}
+	if now.EarliestMS < expected.offer.approval.ValidFrom {
+		return roughtime.Interval{}, errors.Join(ErrEnrollmentToken, ErrTime)
 	}
 	return now, nil
 }
@@ -356,10 +384,10 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 	if err != nil {
 		return nil, err
 	}
-	if now >= statusDeadline {
+	if now.LatestMS >= statusDeadline {
 		return nil, ErrEnrollmentStatus
 	}
-	wire, err := reservation.pending.submit(s.submit, now/1000)
+	wire, err := reservation.pending.submit(s.submit, now.EarliestMS/1000)
 	if err != nil {
 		return nil, err
 	}

@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -137,6 +138,10 @@ func TestRustWalletUsesGoEnrollmentHTTPS(t *testing.T) {
 		t.Skip("set PRUDENT_TEST_RUST_WALLET=1 to build and run the Rust wallet test")
 	}
 	f := enrollmentFixtureFor(t, 2)
+	f.useInterval(t, func() (roughtime.Interval, error) {
+		now := f.clock.Load()
+		return roughtime.Interval{EarliestMS: now, LatestMS: now + 250}, nil
+	})
 	pin := "123456"
 	code := f.offer(t, 0x42, &pin)
 	var issued atomic.Uint64

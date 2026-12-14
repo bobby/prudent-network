@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -413,4 +414,122 @@ func TestEnrollmentStatusRechecksAfterLoggingAndPreservesCommitment(t *testing.T
 			assertEnrollmentFixture(t, "logged-member.cbor", wire)
 		})
 	}
+}
+
+func (f *enrollmentFixture) useInterval(t *testing.T, clock func() (roughtime.Interval, error)) {
+	t.Helper()
+	prior := f.issuer
+	var err error
+	f.issuer, err = NewEnrollmentIssuerWithInterval(prior.site, prior.keys, prior.logID, prior.capacity,
+		clock, prior.status, prior.submit)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEnrollmentIntervalRequiresBothApprovalBounds(t *testing.T) {
+	for _, expiresDuringLog := range []bool{false, true} {
+		name := "release inside interval"
+		if expiresDuringLog {
+			name = "approval expiry during log"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := enrollmentFixtureFor(t, 1)
+			now := roughtime.Interval{EarliestMS: enrollmentNow, LatestMS: enrollmentNow + 2_000}
+			f.useInterval(t, func() (roughtime.Interval, error) { return now, nil })
+			f.approval.ValidFrom = enrollmentNow + 1_000
+			f.approval.ValidUntil = enrollmentNow + 6_000
+
+			token := f.exchange(t, f.offer(t, 0x42, nil), nil)
+			if token.ExpiresIn != 4 || token.NonceExpiresIn != 4 {
+				t.Fatalf("unexpected advertised lifetime: %d/%d", token.ExpiresIn, token.NonceExpiresIn)
+			}
+			request := f.proof(t, token.Nonce)
+			logCalls := 0
+			*f.log = func(id [32]byte, digest [64]byte, anchor transparency.Anchor, seconds uint64) (EnrollmentInclusion, error) {
+				logCalls++
+				if seconds != (enrollmentNow+1_000)/1_000 {
+					t.Fatalf("log time used the wrong bound: %d", seconds)
+				}
+				if expiresDuringLog {
+					now.LatestMS = f.approval.ValidUntil
+				}
+				return singleEnrollmentLeaf(id, digest, anchor, seconds)
+			}
+			if wire, err := f.issuer.Redeem(token.AccessToken, request, f.material); wire != nil || !errors.Is(err, ErrTime) || logCalls != 0 {
+				t.Fatalf("released or logged before approval was current: %v (%d log calls)", err, logCalls)
+			}
+
+			now.EarliestMS = enrollmentNow - 1
+			now.LatestMS = enrollmentNow + 3_000
+			if wire, err := f.issuer.Redeem(token.AccessToken, request, f.material); wire != nil || !errors.Is(err, ErrEnrollmentClock) {
+				t.Fatalf("accepted a regressed lower bound: %v", err)
+			}
+			now.EarliestMS = f.approval.ValidFrom
+			now.LatestMS = enrollmentNow + 1_500
+			if wire, err := f.issuer.Redeem(token.AccessToken, request, f.material); wire != nil || !errors.Is(err, ErrEnrollmentClock) {
+				t.Fatalf("accepted a regressed upper bound: %v", err)
+			}
+			now.EarliestMS = enrollmentNow + 5_000
+			now.LatestMS = enrollmentNow + 4_000
+			if wire, err := f.issuer.Redeem(token.AccessToken, request, f.material); wire != nil || !errors.Is(err, ErrEnrollmentClock) {
+				t.Fatalf("accepted an inverted interval: %v", err)
+			}
+			now.EarliestMS = f.approval.ValidFrom
+			wire, err := f.issuer.Redeem(token.AccessToken, request, f.material)
+			if expiresDuringLog {
+				if wire != nil || !errors.Is(err, ErrEnrollmentToken) {
+					t.Fatalf("released a credential at its exclusive upper deadline: %v", err)
+				}
+			} else if len(wire) == 0 || err != nil {
+				t.Fatalf("issuance failed after the lower bound caught up: %v", err)
+			}
+			if logCalls != 1 {
+				t.Fatalf("expected one log call, got %d", logCalls)
+			}
+		})
+	}
+}
+
+func TestEnrollmentIntervalChecksStatusExpiryDuringLogging(t *testing.T) {
+	f := enrollmentFixtureFor(t, 1)
+	now := roughtime.Interval{EarliestMS: enrollmentNow, LatestMS: enrollmentNow + 2_000}
+	f.useInterval(t, func() (roughtime.Interval, error) { return now, nil })
+
+	*f.status = f.fixtureStatus(t, 1, now.LatestMS, 0, false)
+	code := repeatedBytes32(0x42)
+	if offer, err := f.issuer.Offer(code, f.approval, nil); offer != "" || !errors.Is(err, ErrEnrollmentStatus) {
+		t.Fatalf("accepted status expiring at the latest bound: %v", err)
+	}
+	*f.status = f.fixtureStatus(t, 2, enrollmentNow+3_000, 0, false)
+	token := f.exchange(t, f.offer(t, 0x42, nil), nil)
+	if token.ExpiresIn != 298 || token.NonceExpiresIn != 298 {
+		t.Fatalf("token TTL ignored the width of the interval: %d/%d", token.ExpiresIn, token.NonceExpiresIn)
+	}
+	request := f.proof(t, token.Nonce)
+	var digest [64]byte
+	var anchor transparency.Anchor
+	*f.log = func(id [32]byte, candidate [64]byte, signed transparency.Anchor, seconds uint64) (EnrollmentInclusion, error) {
+		digest, anchor = candidate, signed
+		now.LatestMS = enrollmentNow + 3_000
+		*f.status = f.fixtureStatus(t, 3, enrollmentNow+4_000, 0, false)
+		return singleEnrollmentLeaf(id, candidate, signed, seconds)
+	}
+	if wire, err := f.issuer.Redeem(token.AccessToken, request, f.material); wire != nil || !errors.Is(err, ErrEnrollmentStatus) {
+		t.Fatalf("refreshed status extended the in-flight deadline: %v", err)
+	}
+
+	changed := f.material
+	changed.Opening[0]++
+	*f.log = func(id [32]byte, candidate [64]byte, signed transparency.Anchor, seconds uint64) (EnrollmentInclusion, error) {
+		if candidate != digest || signed != anchor {
+			t.Fatal("commitment changed on retry")
+		}
+		return singleEnrollmentLeaf(id, candidate, signed, seconds)
+	}
+	wire, err := f.issuer.Redeem(token.AccessToken, request, changed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertEnrollmentFixture(t, "logged-member.cbor", wire)
 }

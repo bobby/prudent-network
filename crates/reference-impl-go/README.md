@@ -187,8 +187,12 @@ and signs and logs the Member VC. It uses a bounded local store and injected
 time, entropy and log submission. It requires an authenticated observation
 of current status for the selected slot at offer creation, token exchange,
 and before and after logging. It pins the observation to the issuer key
-and exact reference. A frozen bucket prevents new allocations. Within
-a request, a refresh cannot extend the earlier signed deadline. The
+and exact reference. A frozen bucket prevents new allocations. The issuer
+can take caller-validated UTC bounds, including an authenticated Roughtime
+holdover interval. It uses the earliest bound to prove that approval has
+started and the latest bound to enforce exclusive expiry. An exact clock
+is an interval whose bounds coincide. During issuance, a status refresh
+cannot extend the earlier signed deadline. The
 independent history supplies current status against its separately retained
 floor. The tests reject missing or restored history and preserve the
 same prepared log commitment on retry. Rust and Go reproduce the same
