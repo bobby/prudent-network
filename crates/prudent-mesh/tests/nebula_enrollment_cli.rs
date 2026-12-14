@@ -803,6 +803,9 @@ impl Drop for HttpsAuthority {
     }
 }
 
+// The synthetic authenticated time interval is used by the Linux signer.
+const SIGNER_TIME_MAX_WIDTH_MS: u64 = if cfg!(target_os = "linux") { 1_000 } else { 0 };
+
 #[cfg(target_os = "linux")]
 fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::JoinHandle<()> {
     use std::{io::Read, num::NonZeroU64, os::unix::net::UnixListener};
@@ -834,7 +837,7 @@ fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::Join
             oldest_at_ms: at,
             policy: HoldoverPolicy {
                 max_elapsed_ms: NonZeroU64::new(30_000).unwrap(),
-                max_width_ms: NonZeroU64::new(1000).unwrap(),
+                max_width_ms: NonZeroU64::new(SIGNER_TIME_MAX_WIDTH_MS).unwrap(),
                 max_drift_ppm: 100,
             },
         })
@@ -1185,7 +1188,14 @@ runpy.run_path(sys.argv[0], run_name="__main__")
             .parse()
             .unwrap();
         let deadline = manifest["not_after_ms"].as_u64().unwrap();
-        assert!((deadline - 1_999..=deadline).contains(&expiry_ms));
+        // The signer budgets from the latest authenticated time. Both the
+        // remaining duration and Nebula's start timestamp round down to
+        // whole seconds, in addition to that conservative time allowance.
+        let maximum_shortfall = SIGNER_TIME_MAX_WIDTH_MS + 2 * 999;
+        assert!(
+            (deadline - maximum_shortfall..=deadline).contains(&expiry_ms),
+            "certificate expiry {expiry_ms} is outside the allowed window ending at {deadline}"
+        );
         expiry = expiry.min(expiry_ms);
         fingerprints.push(cert["fingerprint"].as_str().unwrap().to_owned());
         issuers.push(cert["details"]["issuer"].as_str().unwrap().to_owned());
