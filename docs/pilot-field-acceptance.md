@@ -39,6 +39,7 @@ All durations are in integer milliseconds.
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both sampled endpoints, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
 | `simplex_groups` | Objects `a` and `b`. Each contains `endpoints` with distinct delivery-roster labels for `owner`, `retained`, and `excluded`, plus the approved `minimum_observation_ms`. Place the excluded device behind a separate router. |
+| `simplex_impairment` | The exact private impairment configuration digest `policy_sha256`, approved `endpoints` with labels for Sites `a` and `b`, and positive `deadlines_ms` for `text` and `file`. The endpoint pair must already have approved Nebula delivery routes in both directions. |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
 
 Each Site's private time policy identifies its approved sources and operator
@@ -815,10 +816,36 @@ or a failed direct or retained group control leaves the case unqualified.
 The shared summary contains counts. Group identifiers, contact codes,
 message bodies and raw traces stay out of the shared report.
 
+### Verify delivery on the impaired inter-Site link
+
+Use the `impairment` section of the approved SimpleX worksheet before the
+hard partition. Compare the active impairment configuration with the private
+configuration approved at both Sites and record its `observed_policy_sha256`.
+Use the approved pair of physical endpoints and their verified SimpleX
+correspondent. Send fresh synthetic text and a file in each direction.
+
+For `a-to-b` and `b-to-a`, record the measured `delayed_packets`,
+`dropped_packets` and `reordered_packets` on the selected path during the
+same transfer window. Record `active_through_delivery` only when the
+impairment was active during sending and receipt. Verify it was the intended
+route and that traffic did not bypass it through an alternate link. A
+configured impairment alone does not establish that it affected any packets.
+
+Record `text_matches`, elapsed monotonic `text_ms` and `file_ms`, and the
+`sent_sha256` and `received_sha256` of the synthetic file. Record the
+restricted source evidence in `network_evidence` and `delivery_evidence`.
+Keep the full configuration, traces and content private. The shared report
+contains counts and whether the observed policy matched.
+
+Each direction must show all three impairment effects and successful text
+and file delivery within the approved bounds. Leave the row blank when the
+observations are unavailable. Complete the hard partition and recovery
+exercise separately.
+
 ## Review the approved field evidence
 
 Use the recorded Site approvals to check deployed artifacts, SimpleX
-correspondents, group access and ratchets, privacy, the measured outage,
+correspondents, group access, ratchets and impaired-link delivery, privacy, the measured outage,
 delivery, and withdrawal together.
 The command verifies the candidate and both plans again
 and supplies the plan and run digests to the individual evidence checkers.

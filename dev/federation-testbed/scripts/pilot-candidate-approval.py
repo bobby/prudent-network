@@ -28,7 +28,8 @@ def candidate_from(path):
     raw, candidate = read_json(path)
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
                               "site_time_sources", "site_privacy", "simplex_profiles",
-                              "simplex_correspondents", "simplex_groups", "artifacts", "mobile_enrollment",
+                              "simplex_correspondents", "simplex_groups", "simplex_impairment",
+                              "artifacts", "mobile_enrollment",
                               "authority_exercise", "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
@@ -67,6 +68,7 @@ def candidate_binding(args):
     pilot_artifacts.validate_mobile_roster(candidate["mobile_enrollment"], delivery, withdrawal)
     pilot_simplex.validate_correspondents(candidate["simplex_correspondents"], delivery)
     pilot_simplex.validate_groups(candidate["simplex_groups"], delivery)
+    pilot_simplex.validate_impairment(candidate["simplex_impairment"], delivery)
     deadlines = delivery["deadlines_ms"]
     if max(deadlines["outage-isolated"]["observation"],
            *deadlines["outage-restarted"].values()) > candidate["operating_limits"]["planned_outage_ms"]:
@@ -141,7 +143,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
     )
     simplex = pilot_simplex.summarize(
         args.simplex_results, approval, candidate["simplex_profiles"], candidate["simplex_correspondents"],
-        candidate["simplex_groups"],
+        candidate["simplex_groups"], candidate["simplex_impairment"],
     )
     maximum_isolation = min(outage["window_ms"] or 0, limits["planned_outage_ms"])
     common = ("--approval-sha256", approval)
@@ -163,7 +165,8 @@ def review_evidence(args, binding, limits, candidate, receivers):
               and artifacts["mobile_enrollment"]["mobile_checks_pass"]
               and simplex["simplex_profile_checks_pass"]
               and simplex["correspondents"]["correspondent_checks_pass"]
-              and simplex["private_groups"]["group_access_checks_pass"])
+              and simplex["private_groups"]["group_access_checks_pass"]
+              and simplex["impairment"]["impairment_checks_pass"])
     return (0 if passed else 1), {
         "version": 1,
         "measurement": "jointly-approved-pilot-evidence",
@@ -198,7 +201,7 @@ def main(argv=None):
     commands.add_parser("artifact-worksheet", parents=[files, approvals],
                         help="list required artifact and mobile enrollment observations")
     commands.add_parser("simplex-worksheet", parents=[files, approvals],
-                        help="list required SimpleX correspondent, group access and ratchet observations")
+                        help="list required SimpleX correspondent, group, ratchet and impaired-link observations")
     review = commands.add_parser("review", parents=[files, approvals],
                                  help="check deployment, privacy, SimpleX, outage, delivery and withdrawal")
     for name in ("artifact-results", "simplex-results", "privacy-results", "outage-results", "delivery-results", "withdrawal-results",
@@ -225,6 +228,7 @@ def main(argv=None):
             elif args.command == "simplex-worksheet":
                 status, report = 0, pilot_simplex.worksheet(
                     binding["approval_sha256"], candidate["simplex_correspondents"], candidate["simplex_groups"],
+                    candidate["simplex_impairment"],
                 )
             else:
                 status, report = review_evidence(args, binding, limits, candidate, receivers)

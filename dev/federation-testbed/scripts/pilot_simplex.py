@@ -1,6 +1,6 @@
 """Check witnessed correspondents, private-group access and endpoint ratchets."""
 
-from pilot_evidence import EVIDENCE, InputError, duration, object_fields, read_json, text_pattern, version_one
+from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one
 
 SITES = ("a", "b")
 SURFACES = ("direct", "private-group")
@@ -24,6 +24,10 @@ GROUP_EXPECTED = {
     "excluded_direct_delivery": True,
 }
 GROUP_CASES = ("uninvited", "removed-online", "after-reconnect", "after-restart")
+DIRECTIONS = ("a-to-b", "b-to-a")
+IMPAIRMENT_COUNTS = ("delayed_packets", "dropped_packets", "reordered_packets")
+IMPAIRMENT_FIELDS = (*IMPAIRMENT_COUNTS, "active_through_delivery", "text_matches", "text_ms",
+                     "file_ms", "sent_sha256", "received_sha256", "network_evidence", "delivery_evidence")
 
 
 def validate_profiles(profiles):
@@ -60,6 +64,26 @@ def validate_groups(groups, delivery):
             raise InputError("private-group checks require a routed device and a finite observation window")
 
 
+def validate_impairment(policy, delivery):
+    object_fields(policy, {"policy_sha256", "endpoints", "deadlines_ms"}, "approved SimpleX impairment")
+    if not text_pattern(policy["policy_sha256"], SHA256) or policy["policy_sha256"] == "0" * 64:
+        raise InputError("invalid approved SimpleX impairment policy digest")
+    endpoints = policy["endpoints"]
+    object_fields(endpoints, set(SITES), "SimpleX impairment endpoints")
+    roster = {entry["id"] for entry in delivery["endpoints"]}
+    if any(not isinstance(label, str) or not label.startswith(site + "-") or label not in roster
+           for site, label in endpoints.items()):
+        raise InputError("SimpleX impairment requires an approved endpoint at each Site")
+    online = {(row["sender"], row["receiver"]) for row in delivery["routes"] if row["mode"] == "nebula-online"}
+    a, b = endpoints["a"], endpoints["b"]
+    if not {(a, b), (b, a)} <= online:
+        raise InputError("SimpleX impairment requires approved Nebula routes in both directions")
+    deadlines = policy["deadlines_ms"]
+    object_fields(deadlines, {"text", "file"}, "SimpleX impairment deadlines")
+    if any(not duration(value, minimum=1) for value in deadlines.values()):
+        raise InputError("invalid approved SimpleX impairment deadline")
+
+
 def group_checks(case):
     if case == "uninvited":
         return GROUP_EXPECTED | {"uninvited_join_rejected": True}
@@ -68,7 +92,7 @@ def group_checks(case):
     return GROUP_EXPECTED
 
 
-def worksheet(approval, pairs, groups):
+def worksheet(approval, pairs, groups, impairment):
     return {
         "version": 1,
         "approval_sha256": approval,
@@ -83,6 +107,11 @@ def worksheet(approval, pairs, groups):
                    "cases": {case: dict.fromkeys((*group_checks(case), "observation_ms", "evidence"))
                              for case in GROUP_CASES}}
             for site, group in groups.items()
+        },
+        "impairment": {
+            "endpoints": impairment["endpoints"],
+            "observed_policy_sha256": None,
+            "directions": {direction: dict.fromkeys(IMPAIRMENT_FIELDS) for direction in DIRECTIONS},
         },
         "sites": {
             site: {
@@ -165,9 +194,46 @@ def check_group_access(observed, approved):
     return {"expected": expected, **counts, "group_access_checks_pass": counts["pass"] == expected}
 
 
-def summarize(path, approval, profiles, pairs, groups):
+def check_impairment(observed, approved):
+    object_fields(observed, {"endpoints", "observed_policy_sha256", "directions"}, "SimpleX impairment observation")
+    if observed["endpoints"] != approved["endpoints"]:
+        raise InputError("observed SimpleX impairment endpoints differ from the approved roster")
+    digest = observed["observed_policy_sha256"]
+    if digest is not None and not text_pattern(digest, SHA256):
+        raise InputError("invalid observed SimpleX impairment policy digest")
+    policy_matches = digest == approved["policy_sha256"]
+
+    directions = observed["directions"]
+    object_fields(directions, set(DIRECTIONS), "SimpleX impairment directions")
+    counts = dict.fromkeys(("pass", "missing", "impairment-unobserved", "delivery-failed", "late"), 0)
+    deadlines = approved["deadlines_ms"]
+    for row in directions.values():
+        object_fields(row, set(IMPAIRMENT_FIELDS), "SimpleX impairment direction")
+        if all(value is None for value in row.values()):
+            counts["missing"] += 1
+            continue
+        if (any(type(row[key]) is not int or not 0 <= row[key] < 2**32 for key in IMPAIRMENT_COUNTS)
+                or any(type(row[key]) is not bool for key in ("active_through_delivery", "text_matches"))
+                or any(not duration(row[key]) for key in ("text_ms", "file_ms"))
+                or any(not text_pattern(row[key], SHA256) for key in ("sent_sha256", "received_sha256"))
+                or any(not text_pattern(row[key], EVIDENCE) for key in ("network_evidence", "delivery_evidence"))):
+            raise InputError("invalid SimpleX impairment or delivery measurement")
+        if not row["active_through_delivery"] or not all(row[key] for key in IMPAIRMENT_COUNTS):
+            counts["impairment-unobserved"] += 1
+        elif not row["text_matches"] or row["sent_sha256"] != row["received_sha256"]:
+            counts["delivery-failed"] += 1
+        elif row["text_ms"] > deadlines["text"] or row["file_ms"] > deadlines["file"]:
+            counts["late"] += 1
+        else:
+            counts["pass"] += 1
+    return counts | {"policy_matches": policy_matches,
+                     "impairment_checks_pass": policy_matches and counts["pass"] == len(DIRECTIONS)}
+
+
+def summarize(path, approval, profiles, pairs, groups, impairment):
     _, results = read_json(path, max_bytes=32 * 1024)
-    object_fields(results, {"version", "approval_sha256", "sites", "correspondents", "private_groups"}, "SimpleX results")
+    object_fields(results, {"version", "approval_sha256", "sites", "correspondents", "private_groups",
+                            "impairment"}, "SimpleX results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval:
         raise InputError("SimpleX results do not refer to the jointly approved pilot run")
     sites = results["sites"]
@@ -188,6 +254,7 @@ def summarize(path, approval, profiles, pairs, groups):
         "surfaces": totals,
         "correspondents": check_correspondents(results["correspondents"], pairs),
         "private_groups": check_group_access(results["private_groups"], groups),
+        "impairment": check_impairment(results["impairment"], impairment),
         "simplex_profile_checks_pass": all(not (counts["missing"] or counts["pq-gap"])
                                            for counts in totals.values()),
     }

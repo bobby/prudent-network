@@ -76,6 +76,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                        "minimum_observation_ms": 8_000}
                 for site in ("a", "b")
             },
+            "simplex_impairment": {
+                "policy_sha256": "89" * 32,
+                "endpoints": {"a": "a-ios-01", "b": "b-ios-01"},
+                "deadlines_ms": {"text": 3_000, "file": 8_000},
+            },
             "mobile_enrollment": {
                 "ios": {"original": "a-ios-01", "replacement": "a-ios-05", "receivers": ["a-r01", "b-r01"]},
                 "android": {"original": "b-android-01", "replacement": "b-android-05", "receivers": ["b-r01"]},
@@ -424,6 +429,17 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertTrue(all(value is None for value in row.values()))
                 row.update({key: not key.startswith("excluded_received_") for key in row})
                 row.update(observation_ms=group["minimum_observation_ms"], evidence="ev-9605")
+        impairment = self.simplex["impairment"]
+        self.assertIsNone(impairment["observed_policy_sha256"])
+        approved_impairment = self.candidate["simplex_impairment"]
+        self.assertEqual(impairment["endpoints"], approved_impairment["endpoints"])
+        self.assertEqual(set(impairment["directions"]), {"a-to-b", "b-to-a"})
+        impairment["observed_policy_sha256"] = approved_impairment["policy_sha256"]
+        for row in impairment["directions"].values():
+            self.assertTrue(all(value is None for value in row.values()))
+            row.update(delayed_packets=8, dropped_packets=1, reordered_packets=2, active_through_delivery=True,
+                       text_matches=True, text_ms=3_000, file_ms=8_000, sent_sha256="13" * 32,
+                       received_sha256="13" * 32, network_evidence="ev-9606", delivery_evidence="ev-9607")
         self.write_simplex()
         options = (
             *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
@@ -468,6 +484,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
         self.assertEqual(summary["simplex"]["correspondents"]["pass"], 8)
         self.assertEqual(summary["simplex"]["private_groups"]["pass"], 8)
+        self.assertTrue(summary["simplex"]["impairment"]["impairment_checks_pass"])
         self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 4)
         self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
@@ -849,6 +866,57 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("require a routed device", result.stderr)
         self.assertNotIn("a-linux-02", result.stderr)
+
+    def test_prepare_requires_an_approved_route_for_each_impairment_direction(self):
+        self.candidate["simplex_impairment"]["endpoints"]["b"] = "b-ios-02"
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("approved Nebula routes in both directions", result.stderr)
+        self.assertNotIn("b-ios-02", result.stderr)
+
+    def test_review_requires_qualified_delivery_and_all_impairments_in_both_directions(self):
+        options, _, _ = self.prepare_review()
+        impairment = self.simplex["impairment"]
+        reverse = impairment["directions"]["b-to-a"]
+        for changes, reason in (
+            (dict.fromkeys(reverse), "missing"),
+            ({"reordered_packets": 0}, "impairment-unobserved"),
+            ({"active_through_delivery": False}, "impairment-unobserved"),
+            ({"received_sha256": "14" * 32}, "delivery-failed"),
+            ({"file_ms": 8_001}, "late"),
+        ):
+            with self.subTest(changes=list(changes)):
+                impairment["directions"]["b-to-a"] = reverse | changes
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertTrue(report["simplex"]["simplex_profile_checks_pass"])
+                self.assertEqual(report["simplex"]["impairment"][reason], 1)
+                self.assertEqual(report["simplex"]["impairment"]["pass"], 1)
+                for private in ("ev-9606", "ev-9607", "b-ios-01", "delayed_packets", "13" * 32):
+                    self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_review_rejects_impairment_policy_drift_and_wrong_endpoint(self):
+        options, _, _ = self.prepare_review()
+        impairment = self.simplex["impairment"]
+        impairment["observed_policy_sha256"] = "88" * 32
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        counts = json.loads(result.stdout)["simplex"]["impairment"]
+        self.assertEqual(counts["pass"], 2)
+        self.assertFalse(counts["policy_matches"])
+        self.assertFalse(counts["impairment_checks_pass"])
+
+        impairment["endpoints"]["b"] = "b-ios-02"
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("endpoints differ from the approved roster", result.stderr)
+        self.assertNotIn("b-ios-02", result.stderr)
 
     def test_review_rejects_one_direction_downgrade_after_restart(self):
         options, _, _ = self.prepare_review()
