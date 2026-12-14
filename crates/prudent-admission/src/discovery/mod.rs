@@ -37,7 +37,7 @@
 //! Cycle detection via a per-call `HashSet<DidUri>` of visited Site
 //! DIDs.
 //!
-//! [`HttpsBundleFetcher`] uses the DID resolver's bounded cache and fetches
+//! [`HttpsBundleFetcher`](crate::discovery::HttpsBundleFetcher) uses the DID resolver's bounded cache and fetches
 //! the current bundle over HTTPS from the Site origin.
 
 pub mod bundle {

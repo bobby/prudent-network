@@ -1,7 +1,9 @@
 package credentials
 
 import (
+	"bytes"
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -21,6 +23,7 @@ var (
 	ErrMembershipChain   = errors.New("membership chain does not connect a trusted root to the issuing Site")
 	ErrMembershipGroup   = errors.New("federation group lacks a trusted administrator or required path coverage")
 	ErrMembershipRevoked = errors.New("membership evidence is revoked")
+	ErrChainPublication  = errors.New("federation link is absent from its current Site publication")
 )
 
 // MembershipSources supplies authenticated local state for one decision.
@@ -83,6 +86,73 @@ func (v *MembershipVerifier) Verify(wire []byte, deltas [][]byte, sources Member
 		return VerifiedMembership{}, err
 	}
 	return v.verifyPresentation(presentation, deltas, sources, nowMS)
+}
+
+// TrustBundleSource pulls current publications for the expected Sites.
+// Supply a DIDResolver for the direct HTTPS path.
+type TrustBundleSource interface {
+	FetchTrustBundle(context.Context, string) (XSiteTrustBundle, error)
+}
+
+// VerifyWithLivePublication requires fresh publication for every federation
+// link, in addition to ordinary authority checks. The caller supplies the
+// decision clock so the authority is checked again after the network work.
+func (v *MembershipVerifier) VerifyWithLivePublication(ctx context.Context, wire []byte, deltas [][]byte,
+	sources MembershipSources, publication TrustBundleSource, clock func() (uint64, error)) (VerifiedMembership, error) {
+	if clock == nil {
+		return VerifiedMembership{}, ErrMembershipPolicy
+	}
+	if err := ctx.Err(); err != nil {
+		return VerifiedMembership{}, err
+	}
+	presentation, err := DecodePresentation(wire)
+	if err != nil {
+		return VerifiedMembership{}, err
+	}
+	started, err := clock()
+	if err != nil {
+		return VerifiedMembership{}, err
+	}
+	member, err := v.verifyPresentation(presentation, deltas, sources, started)
+	if err != nil || len(presentation.Chain) == 0 {
+		return member, err
+	}
+	if publication == nil {
+		return VerifiedMembership{}, ErrMembershipPolicy
+	}
+	savedDeltas := make([][]byte, len(deltas))
+	for i, delta := range deltas {
+		savedDeltas[i] = bytes.Clone(delta)
+	}
+	for hop, carrier := range presentation.Chain {
+		logged, err := decodeLoggedHybrid44(carrier, maxCarrierCredential)
+		if err != nil {
+			return VerifiedMembership{}, err
+		}
+		claim, err := DecodeXSiteClaim(logged.envelope.Payload)
+		if err != nil {
+			return VerifiedMembership{}, err
+		}
+		bundle, err := publication.FetchTrustBundle(ctx, claim.Issuer)
+		if err != nil {
+			return VerifiedMembership{}, fmt.Errorf("link %d publication: %w", hop, err)
+		}
+		if bundle.Issuer != claim.Issuer || len(bundle.TCs) > maxTrustBundleTCs ||
+			!slices.ContainsFunc(bundle.TCs, func(published []byte) bool { return bytes.Equal(published, carrier) }) {
+			return VerifiedMembership{}, fmt.Errorf("link %d: %w", hop, ErrChainPublication)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return VerifiedMembership{}, err
+	}
+	finished, err := clock()
+	if err != nil {
+		return VerifiedMembership{}, err
+	}
+	if finished < started {
+		return VerifiedMembership{}, ErrTime
+	}
+	return v.verifyPresentation(presentation, savedDeltas, sources, finished)
 }
 
 func (v *MembershipVerifier) verifyPresentation(presentation Presentation, deltas [][]byte, sources MembershipSources,

@@ -711,3 +711,99 @@ fn same_issuer_and_number_cannot_substitute_another_status_list_namespace() {
         );
     }
 }
+
+#[tokio::test]
+async fn live_publication_is_required_alongside_status_and_transparency() {
+    use prudent_admission::discovery::{BundleFetcher, DiscoveryError, InMemoryBundleFetcher};
+    use prudent_core::credentials::XSiteTrustBundle;
+
+    let world = World::new();
+    let input = world.input();
+    let fetcher = InMemoryBundleFetcher::new();
+    for (site, link) in world.sites.iter().zip(&input.evidence.chain) {
+        fetcher.insert(
+            site.did.clone(),
+            XSiteTrustBundle {
+                issuer: site.did.clone(),
+                published_at: NOW,
+                tcs: vec![link.envelope.encode().unwrap()],
+            },
+        );
+    }
+    let accepted = world
+        .verifier
+        .verify_with_live_publication(input.clone(), &fetcher)
+        .await
+        .unwrap();
+    assert_eq!(accepted.claim.issuer, world.sites[3].did);
+    assert_eq!(fetcher.fetch_count(), 3);
+
+    let final_link_issuer = &world.sites[2].did;
+    fetcher.insert(
+        final_link_issuer.clone(),
+        XSiteTrustBundle {
+            issuer: final_link_issuer.clone(),
+            published_at: NOW,
+            tcs: vec![],
+        },
+    );
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(input.clone(), &fetcher)
+            .await,
+        Err(VerifierError::ChainPublicationMismatch { hop: 2 })
+    ));
+    fetcher.insert(
+        final_link_issuer.clone(),
+        XSiteTrustBundle {
+            issuer: final_link_issuer.clone(),
+            published_at: NOW,
+            tcs: vec![input.evidence.chain[2].envelope.encode().unwrap()],
+        },
+    );
+
+    let before = fetcher.fetch_count();
+    let mut changed = input.clone();
+    let opening = &mut changed.evidence.chain[2].envelope.opening;
+    let mut bytes = *opening.as_bytes();
+    bytes[0] ^= 1;
+    *opening = prudent_core::transparency::CommitmentOpening::new(bytes);
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(changed, &fetcher)
+            .await,
+        Err(VerifierError::TransparencyBundle(_) | VerifierError::ContentLog(_))
+    ));
+    assert_eq!(fetcher.fetch_count(), before);
+
+    struct RevokingPublisher<'a> {
+        world: &'a World,
+        fetcher: &'a InMemoryBundleFetcher,
+    }
+    impl BundleFetcher for RevokingPublisher<'_> {
+        async fn fetch(&self, did: &DidUri) -> Result<XSiteTrustBundle, DiscoveryError> {
+            let bundle = self.fetcher.fetch(did).await?;
+            if did == &self.world.sites[2].did {
+                self.world.replace_bucket(
+                    LINK_URLS[2],
+                    bucket(&self.world.sites[2], 32, Some(LINK_BITS[2])),
+                    2,
+                );
+            }
+            Ok(bundle)
+        }
+    }
+    let source = RevokingPublisher {
+        world: &world,
+        fetcher: &fetcher,
+    };
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(input, &source)
+            .await,
+        Err(VerifierError::ChainRevoked { hop: 2, .. })
+    ));
+}

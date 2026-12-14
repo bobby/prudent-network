@@ -5,11 +5,15 @@ package credentials
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ed25519"
 	"errors"
+	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
@@ -266,9 +270,17 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				wantScopes = []string{"mesh.bootstrap", "mesh.peer"}
 			}
 			result, err := verifier.Verify(wire, deltas, sources, now)
+			if c.name == "complete multihop" {
+				livePublicationRoundTrip(t, verifier, wire, deltas, presentation, sources, now)
+			}
+
 			if c.want != nil {
 				if !errors.Is(err, c.want) {
 					t.Fatalf("wanted %v, got %v", c.want, err)
+				}
+				clock := func() (uint64, error) { return now, nil }
+				if _, err := verifier.VerifyWithLivePublication(t.Context(), wire, deltas, sources, nil, clock); !errors.Is(err, c.want) {
+					t.Fatalf("invalid evidence reached the publication stage: %v", err)
 				}
 				return
 			}
@@ -464,4 +476,68 @@ func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.Priva
 		t.Fatal(err)
 	}
 	return wire
+}
+
+func livePublicationRoundTrip(t *testing.T, verifier *MembershipVerifier, wire []byte, deltas [][]byte,
+	presentation Presentation, sources MembershipSources, now uint64) {
+	t.Helper()
+	hosts := []string{"a.example", "b.example", "c.example"}
+	siteLinks := map[string][]byte{}
+	for i, host := range hosts {
+		siteLinks[host] = presentation.Chain[i]
+	}
+	var hideLast atomic.Bool
+	var pulls atomic.Int32
+	resolver := newLoopbackDIDResolver(t, hosts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		issuer := "did:web:" + r.Host
+		switch r.URL.Path {
+		case "/.well-known/did.json":
+			fmt.Fprintf(w, `{"id":%q,"service":[{"id":"#bundle","type":"XSiteTrustBundle","serviceEndpoint":%q}]}`,
+				issuer, "https://"+r.Host+"/bundle")
+		case "/bundle":
+			pulls.Add(1)
+			bundle := XSiteTrustBundle{Issuer: issuer, PublishedMS: now}
+			if r.Host != "c.example" || !hideLast.Load() {
+				bundle.TCs = [][]byte{siteLinks[r.Host]}
+			}
+			body, err := bundle.Encode()
+			if err != nil {
+				t.Errorf("fixture bundle: %v", err)
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Write(body)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	clock := func() (uint64, error) { return now, nil }
+	admitted, err := verifier.VerifyWithLivePublication(t.Context(), wire, deltas, sources, resolver, clock)
+	if err != nil || !slices.Equal(admitted.Scopes, []string{"mesh.peer"}) || pulls.Load() != 3 {
+		t.Fatalf("live three-link admission = %v, %v; pulls = %d", admitted.Scopes, err, pulls.Load())
+	}
+	hideLast.Store(true)
+	if _, err := verifier.VerifyWithLivePublication(t.Context(), wire, deltas, sources, resolver, clock); !errors.Is(err, ErrChainPublication) {
+		t.Fatalf("removed final link: %v", err)
+	}
+	hideLast.Store(false)
+	reads := 0
+	expiresDuringPull := func() (uint64, error) {
+		reads++
+		if reads == 1 {
+			return now, nil
+		}
+		return now + 10_000, nil
+	}
+	if _, err := verifier.VerifyWithLivePublication(t.Context(), wire, deltas, sources, resolver, expiresDuringPull); !errors.Is(err, ErrTime) {
+		t.Fatalf("status that expired during publication checks: %v", err)
+	}
+	invalidReceipt := sources
+	invalidReceipt.receipt = func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
+		return transparency.CheckpointReceipt{}, ErrCredentialReceipt
+	}
+	previousPulls := pulls.Load()
+	if _, err := verifier.VerifyWithLivePublication(context.Background(), wire, deltas, invalidReceipt, resolver, clock); !errors.Is(err, ErrCredentialReceipt) || pulls.Load() != previousPulls {
+		t.Fatalf("missing transparency evidence reached discovery: %v", err)
+	}
 }
