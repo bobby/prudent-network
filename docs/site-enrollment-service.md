@@ -194,8 +194,18 @@ observation and its remaining authority. Projection stops if the socket is
 unavailable or the observation expires before publication. After switching
 clock sources, the earliest authenticated time must reach the retained
 status and checkpoint floors before projection resumes. The command
-does not contact the time servers. The standalone Nebula certificate signer
-and receivers still rely on their existing host clocks.
+does not contact the time servers.
+
+Pass the same `--authority-time-socket` option before the inventory command's
+`init`, `issue`, or `reconciliation-roster` subcommand. For an operator job
+that invokes these commands together, set `NEBULA_AUTHORITY_TIME_SOCKET`
+to that socket path. Issuance stops if the observation is unavailable,
+its earliest time is below the retained signer floor, or its latest time
+reaches the certificate's expiry. Nebula still stamps the certificate with
+its host clock, so the signer requires that clock to agree with the
+authenticated bounds and checks the resulting signed times. Inventory
+withdrawal recording remains available when time is unavailable. Running
+Nebula receivers still use their local clocks.
 
 
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,

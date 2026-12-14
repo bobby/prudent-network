@@ -351,7 +351,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(
             String::from_utf8_lossy(&rejected.stderr).contains("private, absolute operator socket")
         );
-        let operator = synthetic_time_endpoint(&socket);
+        let operator = synthetic_time_endpoint(&socket, 0);
         checked(run_with_time());
         operator.join().unwrap();
         let timed: serde_json::Value =
@@ -694,7 +694,7 @@ impl Drop for HttpsAuthority {
 }
 
 #[cfg(target_os = "linux")]
-fn synthetic_time_endpoint(path: &Path) -> std::thread::JoinHandle<()> {
+fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::JoinHandle<()> {
     use std::{io::Read, num::NonZeroU64, os::unix::net::UnixListener};
 
     use prudent_admission::local_time::{boot_elapsed_clock, LocalTimeObservation};
@@ -714,13 +714,16 @@ fn synthetic_time_endpoint(path: &Path) -> std::thread::JoinHandle<()> {
         let len = stream.read(&mut request).unwrap();
         assert!(request[..len].starts_with(b"GET /authority-time HTTP/1.1"));
         let at = boot_elapsed_clock().unwrap().elapsed_ms().unwrap();
-        let utc = SystemClock.now_ms();
+        let utc = SystemClock
+            .now_ms()
+            .checked_add_signed(utc_offset_ms)
+            .unwrap();
         let anchor = LocalTimeObservation::from_anchor(RoughtimeAnchor {
             received: TimeInterval::new(utc - 250, utc + 250).unwrap(),
             received_at_ms: at,
             oldest_at_ms: at,
             policy: HoldoverPolicy {
-                max_elapsed_ms: NonZeroU64::new(10_000).unwrap(),
+                max_elapsed_ms: NonZeroU64::new(30_000).unwrap(),
                 max_width_ms: NonZeroU64::new(1000).unwrap(),
                 max_drift_ppm: 100,
             },
@@ -818,22 +821,32 @@ fn verify_issuance(
         command
     };
     checked(inventory().arg("init").output().unwrap());
-    let sign = |index: usize, manifest_path: &Path, network: &str| {
-        let (ca, ca_key) = &ca_files[index];
-        inventory()
-            .args(["issue", "--manifest"])
-            .arg(manifest_path)
-            .arg("--ca")
-            .arg(&trust)
-            .arg("--signing-ca")
-            .arg(ca)
-            .arg("--signing-key")
-            .arg(ca_key)
-            .arg("--nebula-cert")
-            .arg(&nebula_cert)
-            .arg("--withdrawal-dir")
-            .arg(root)
-            .args(["--network", network, "--max-duration-seconds", "900"])
+    let sign_command =
+        |index: usize, manifest_path: &Path, network: &str, socket: Option<PathBuf>| {
+            let (ca, ca_key) = &ca_files[index];
+            let mut command = inventory();
+            if let Some(socket) = socket {
+                command.arg("--authority-time-socket").arg(socket);
+            }
+            command
+                .args(["issue", "--manifest"])
+                .arg(manifest_path)
+                .arg("--ca")
+                .arg(&trust)
+                .arg("--signing-ca")
+                .arg(ca)
+                .arg("--signing-key")
+                .arg(ca_key)
+                .arg("--nebula-cert")
+                .arg(&nebula_cert)
+                .arg("--withdrawal-dir")
+                .arg(root)
+                .args(["--network", network, "--max-duration-seconds", "900"]);
+            command
+        };
+
+    let sign = |index, manifest_path, network: &str, socket| {
+        sign_command(index, manifest_path, network, socket)
             .output()
             .unwrap()
     };
@@ -842,10 +855,91 @@ fn verify_issuance(
     let mut wrong_claim = manifests[0].1.clone();
     wrong_claim["deployment"] = ("22".repeat(32)).into();
     fs::write(&wrong_manifest, serde_json::to_vec(&wrong_claim).unwrap()).unwrap();
-    let wrong = sign(0, &wrong_manifest, "10.252.0.9/24");
+    let wrong = sign(0, &wrong_manifest, "10.252.0.9/24", None);
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
     assert!(String::from_utf8_lossy(&wrong.stderr)
         .contains("manifest belongs to a different deployment"));
+
+    #[cfg(target_os = "linux")]
+    {
+        let socket = root.join("signer-negative-time.sock");
+        let unavailable = sign(0, manifests[0].0, "10.252.0.9/24", Some(socket.clone()));
+        assert!(!unavailable.status.success() && unavailable.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&unavailable.stderr)
+            .contains("authenticated signer time is unavailable"));
+
+        let server = synthetic_time_endpoint(&socket, 60_000);
+        let wrong_clock = sign(0, manifests[0].0, "10.252.0.9/24", Some(socket.clone()));
+        server.join().unwrap();
+        assert!(!wrong_clock.status.success() && wrong_clock.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&wrong_clock.stderr)
+            .contains("Nebula host clock disagrees with authenticated time"));
+
+        let late_inventory = root.join("late-signing.sqlite");
+        checked(
+            inventory()
+                .arg("--inventory")
+                .arg(&late_inventory)
+                .arg("init")
+                .output()
+                .unwrap(),
+        );
+        let short_manifest = root.join("short-signing-manifest.yaml");
+        let mut claims = manifests[0].1.clone();
+        claims["not_after_ms"] = (SystemClock.now_ms() + 8_000).into();
+        fs::write(&short_manifest, serde_json::to_vec(&claims).unwrap()).unwrap();
+
+        let socket = root.join("late-release-time.sock");
+        sleep(Duration::from_millis(300));
+        let server = synthetic_time_endpoint(&socket, 0);
+        let invocation = sign_command(0, &short_manifest, "10.252.0.9/24", Some(socket.clone()));
+        // Update the time used by the original observation only after the
+        // real signer commits. The host wall clock remains unchanged.
+        let after_commit = r#"
+import runpy, sqlite3, sys, time
+from pathlib import Path
+sys.argv = sys.argv[1:]
+sys.path.insert(0, str(Path(sys.argv[0]).parent))
+expired = False
+original_clock = time.clock_gettime_ns
+original_connect = sqlite3.connect
+class CommitHook(sqlite3.Connection):
+    def commit(self):
+        global expired
+        super().commit()
+        expired = True
+time.clock_gettime_ns = lambda clock: original_clock(clock) + (
+    12_000_000_000 if expired and clock == time.CLOCK_BOOTTIME else 0
+)
+sqlite3.connect = lambda *args, **kwargs: original_connect(*args, factory=CommitHook, **kwargs)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"#;
+        let arguments: Vec<_> = invocation.get_args().skip(1).collect();
+        let issue = arguments.iter().position(|arg| *arg == "issue").unwrap();
+        let late = Command::new(&python)
+            .args(["-B", "-c", after_commit])
+            .args(&arguments[..issue])
+            .arg("--inventory")
+            .arg(&late_inventory)
+            .args(&arguments[issue..])
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(!late.status.success() && late.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&late.stderr).contains("certificate expired before release")
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&checked(
+            inventory()
+                .arg("--inventory")
+                .arg(&late_inventory)
+                .arg("snapshot")
+                .output()
+                .unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(saved["generation"], 1);
+    }
 
     let mut fingerprints = Vec::new();
     let mut issuers = Vec::new();
@@ -854,7 +948,20 @@ fn verify_issuance(
         let node = index + 9;
         let network = format!("10.252.0.{node}/24");
         let certificate = root.join(format!("node-{node}.crt"));
-        fs::write(&certificate, checked(sign(index, manifest_path, &network))).unwrap();
+        #[cfg(target_os = "linux")]
+        let issuance = {
+            let socket = root.join(format!("signer-time-{index}.sock"));
+            // The previous inventory floor must be reached by the next
+            // observation's lower bound, including its fixture uncertainty.
+            sleep(Duration::from_millis(300));
+            let server = synthetic_time_endpoint(&socket, 0);
+            let result = sign(index, manifest_path, &network, Some(socket.clone()));
+            server.join().unwrap();
+            result
+        };
+        #[cfg(not(target_os = "linux"))]
+        let issuance = sign(index, manifest_path, &network, None);
+        fs::write(&certificate, checked(issuance)).unwrap();
         checked(
             Command::new(&nebula_cert)
                 .args(["verify", "-ca"])
@@ -912,7 +1019,7 @@ fn verify_issuance(
         &retired_fingerprint,
         status_ca,
         || {
-            let retired = sign(0, manifest_path, "10.252.0.9/24");
+            let retired = sign(0, manifest_path, "10.252.0.9/24", None);
             assert!(!retired.status.success() && retired.stdout.is_empty());
             assert!(String::from_utf8_lossy(&retired.stderr).contains("host key already retired"));
             confirm();
@@ -922,7 +1029,7 @@ fn verify_issuance(
     assert!(SystemClock.now_ms() < expiry);
     for (index, (manifest_path, _)) in manifests.into_iter().enumerate() {
         let network = format!("10.252.0.{}/24", index + 9);
-        let denied = sign(index, manifest_path, &network);
+        let denied = sign(index, manifest_path, &network, None);
         assert!(!denied.status.success() && denied.stdout.is_empty());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("subject already withdrawn"));
     }

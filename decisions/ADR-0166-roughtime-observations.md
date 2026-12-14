@@ -99,13 +99,21 @@ public wallet socket and has no member-specific request or response fields.
 Projection applies the interval to Site history floors, signed status,
 membership, checkpoints, and the manifest's publication deadline. It
 computes the certificate lifetime cap from the earliest possible time and
-checks publication against the latest possible time. Nebula's standalone
-certificate signer and receivers continue to use their existing clock
-inputs.
+checks publication against the latest possible time.
+
+The Nebula inventory signer can read the same private socket. It carries
+one observation through signing, the inventory transaction, and release.
+It persists the earliest time as the signer floor and requires that the
+entire interval precede certificate expiry. Nebula stamps certificates
+with its host clock. The inventory signer checks that clock against the
+observation before calling Nebula and checks the resulting certificate's
+signed interval before release. The roster keeps certificates that might
+still be active at the earliest possible time. Withdrawal recording has
+no clock requirement.
 
 Site operators still select and approve the independent sources and operating
-bounds. Native Mesh and standalone Nebula enforcement still require field evidence and
-authenticated-time integration. See [Site enrollment service
+bounds. Native Mesh and Nebula receivers still require authenticated-time
+integration and field evidence. See [Site enrollment service
 configuration](../docs/site-enrollment-service.md).
 
 Lessons L1, L7, L9, L12, L18 and L26.

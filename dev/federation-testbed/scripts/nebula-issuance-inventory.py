@@ -4,14 +4,16 @@
 import argparse
 import base64
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from hashlib import file_digest, sha256
+from http.client import HTTPConnection, HTTPException
 import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import stat
 import subprocess
@@ -192,11 +194,123 @@ def verify_issuance(executable, certificate, ca_bundle, policy):
     return (fingerprint, policy.subject, policy.public_key, issuer, policy.vc_id, expiry), start
 
 
-def checked_signer_time(floor_ms):
-    now_ms = time.time_ns() // 1_000_000
-    if not max(floor_ms, 1) <= now_ms < 2**63:
+@dataclass(frozen=True)
+class SigningTime:
+    earliest: int
+    latest: int
+
+
+@dataclass(frozen=True)
+class AuthorityObservation:
+    earliest_ms: int
+    latest_ms: int
+    received_at_ms: int
+    oldest_at_ms: int
+    max_elapsed_ms: int
+    max_width_ms: int
+    max_drift_ppm: int
+
+    @classmethod
+    def load(cls, path):
+        def private_path(path, expected):
+            mode = path.lstat().st_mode
+            return expected(mode) and not mode & 0o077
+
+        if (not path.is_absolute() or not private_path(path.parent, stat.S_ISDIR)
+                or not private_path(path, stat.S_ISSOCK) or not hasattr(time, "CLOCK_BOOTTIME")):
+            raise InvalidInput("authenticated time requires a private Linux operator socket")
+        connection = HTTPConnection("localhost", timeout=2)
+        with closing(connection), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stream:
+            stream.settimeout(2)
+            stream.connect(str(path))
+            connection.sock = stream
+            connection.request("GET", "/authority-time", headers={"Connection": "close"})
+            with connection.getresponse() as response:
+                if response.status != 200:
+                    raise InvalidInput("authenticated signer time is unavailable")
+                data = response.read(1025)
+        if len(data) > 1024:
+            raise InvalidInput("invalid authenticated signer time response")
+
+        def unique(fields):
+            result = dict(fields)
+            if len(result) != len(fields):
+                raise InvalidInput("duplicate authenticated signer time field")
+            return result
+
+        payload = json.loads(data, object_pairs_hook=unique)
+        required = {field.name for field in fields(cls)} | {"time_namespace"}
+        if (not isinstance(payload, dict) or set(payload) != required
+                or any(type(value) is not int or not 0 <= value < 2**64 for value in payload.values())):
+            raise InvalidInput("invalid authenticated signer time response")
+        if payload.pop("time_namespace") != Path("/proc/self/ns/time").stat().st_ino:
+            raise InvalidInput("signer and issuer must share the Linux time namespace")
+        anchor = cls(**payload)
+        if (not 0 < anchor.earliest_ms <= anchor.latest_ms < 2**63
+                or anchor.oldest_at_ms > anchor.received_at_ms
+                or min(anchor.max_elapsed_ms, anchor.max_width_ms) == 0
+                or anchor.max_drift_ppm >= 1_000_000):
+            raise InvalidInput("invalid authenticated signer time response")
+        return anchor
+
+    def sample(self):
+        # Same outward rounding as prudent_core::roughtime, using the original
+        # receipt and oldest contributing observation in the shared namespace.
+        now = time.clock_gettime_ns(time.CLOCK_BOOTTIME) // 1_000_000
+        elapsed = now - self.received_at_ms
+        scale = 1_000_000
+        slow = scale - self.max_drift_ppm
+
+        def elapsed_upper(measured):
+            return ((measured + 1) * scale + slow - 1) // slow
+
+        if elapsed < 0 or elapsed_upper(now - self.oldest_at_ms) > self.max_elapsed_ms:
+            raise InvalidInput("authenticated signer time has expired")
+        earliest = self.earliest_ms + max(elapsed - 1, 0) * scale // (scale + self.max_drift_ppm)
+        latest = self.latest_ms + elapsed_upper(elapsed)
+        if latest - earliest > self.max_width_ms:
+            raise InvalidInput("authenticated signer time exceeds its uncertainty bound")
+        return SigningTime(earliest, latest)
+
+
+def signer_observation(path):
+    if path is None:
+        return None
+    try:
+        return AuthorityObservation.load(path)
+    except (OSError, HTTPException):
+        raise InvalidInput("authenticated signer time is unavailable") from None
+
+
+def checked_signer_time(floor_ms, observation=None):
+    if observation is None:
+        now_ms = time.time_ns() // 1_000_000
+        sample = SigningTime(now_ms, now_ms)
+    else:
+        sample = observation.sample()
+    if not max(floor_ms, 1) <= sample.earliest <= sample.latest < 2**63:
         raise InvalidInput("signer clock is below the retained issuance time floor or invalid")
-    return now_ms
+    return sample
+
+
+def check_nebula_host_clock(observation, sample):
+    if observation is not None and not sample.earliest <= time.time_ns() // 1_000_000 <= sample.latest:
+        raise InvalidInput("Nebula host clock disagrees with authenticated time")
+
+
+def wait_until_certificate_starts(observation, floor, start, deadline):
+    # nebula-cert stamps its wall clock into the certificate. Timestamp
+    # rounding can leave the certificate just ahead of the earliest UTC bound.
+    while True:
+        checked = checked_signer_time(floor, observation)
+        if checked.latest >= deadline:
+            raise InvalidInput("certificate expired before it could be recorded")
+        if start > checked.latest:
+            raise InvalidInput("certificate start time differs from the checked signing interval")
+        if start <= checked.earliest:
+            return
+        floor = checked.earliest
+        time.sleep(min(0.05, (start - checked.earliest) / 1000))
 
 
 def sign_certificate(executable, args, policy, now_ms):
@@ -259,8 +373,8 @@ def private_inventory(path, initialize=False, *, read_only=False):
                            isolation_level=None)
 
 
-def initialize(path, deployment):
-    floor_ms = checked_signer_time(0)
+def initialize(path, deployment, observation=None):
+    floor_ms = checked_signer_time(0, observation).earliest
     with closing(private_inventory(path, initialize=True)) as database:
         database.execute("PRAGMA synchronous = FULL")
         database.executescript(f"BEGIN IMMEDIATE; {SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; "
@@ -417,8 +531,9 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
-def reconciliation_roster(database):
-    now_ms = checked_signer_time(read_signer_floor(database))
+def reconciliation_roster(database, observation=None):
+    # Include certificates that may still be active anywhere in the interval.
+    now_ms = checked_signer_time(read_signer_floor(database), observation).earliest
     rows = database.execute("""
         SELECT DISTINCT issued.subject, issued.vc_id FROM issued
         WHERE issued.expiry_ms > ?
@@ -581,6 +696,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inventory", type=Path, required=True)
     parser.add_argument("--deployment", default=os.environ.get("NEBULA_WITHDRAWAL_DEPLOYMENT"))
+    parser.add_argument("--authority-time-socket", type=Path,
+                        default=os.environ.get("NEBULA_AUTHORITY_TIME_SOCKET"),
+                        help="private Site enrollment operator socket on this host")
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("init")
     operations.add_parser("check-deployment")
@@ -621,7 +739,7 @@ def main():
     if deployment == "00" * 32:
         raise InvalidInput("deployment identifier cannot be zero")
     if args.operation == "init":
-        initialize(args.inventory, deployment)
+        initialize(args.inventory, deployment, signer_observation(args.authority_time_socket))
         return
     if args.operation == "pilot-credentials":
         print(json.dumps(pilot_credentials(args, deployment)))
@@ -644,7 +762,7 @@ def main():
                     check_recovery(database, args.inventory, args.reference, deployment, args.reference_sha256)
                 result = snapshot(database)
             else:
-                result = reconciliation_roster(database)
+                result = reconciliation_roster(database, signer_observation(args.authority_time_socket))
             database.commit()
             print(json.dumps(result))
             return
@@ -654,11 +772,17 @@ def main():
             executable = checked_cert_binary(args.nebula_cert)
             ca_bundle = bounded_bytes(args.ca, MAX_CA_BYTES)
             if args.operation == "issue":
-                signing_started_ms = checked_signer_time(read_signer_floor(database))
-                certificate = sign_certificate(executable, args, policy, signing_started_ms)
+                observation = signer_observation(args.authority_time_socket)
+                signing_started = checked_signer_time(read_signer_floor(database), observation)
+                check_nebula_host_clock(observation, signing_started)
+                certificate = sign_certificate(executable, args, policy, signing_started.latest)
             else:
                 certificate = bounded_bytes(args.certificate, MAX_CERTIFICATE_BYTES)
             record, certificate_start_ms = verify_issuance(executable, certificate, ca_bundle, policy)
+            if args.operation == "issue" and observation is not None:
+                wait_until_certificate_starts(
+                    observation, signing_started.earliest, certificate_start_ms, record[-1]
+                )
         elif args.operation == "retire-host-key":
             retiring = identifier(args.fingerprint, HEX32, "issued certificate fingerprint")
         elif args.operation == "withdraw":
@@ -670,12 +794,12 @@ def main():
         if certificates:
             if args.operation == "issue":
                 check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
-                now_ms = checked_signer_time(max(signing_started_ms, read_signer_floor(database)))
-                if now_ms >= record[-1]:
+                now = checked_signer_time(max(signing_started.earliest, read_signer_floor(database)), observation)
+                if now.latest >= record[-1]:
                     raise InvalidInput("certificate expired before it could be recorded")
-                if not signing_started_ms // 1000 * 1000 <= certificate_start_ms <= now_ms:
+                if not signing_started.earliest // 1000 * 1000 <= certificate_start_ms <= now.earliest:
                     raise InvalidInput("certificate start time differs from the checked signing interval")
-                database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (now_ms,))
+                database.execute("UPDATE inventory SET signer_time_floor_ms = ? WHERE id = 1", (now.earliest,))
             record_issuance(database, record, issuing=args.operation == "issue")
         elif args.operation == "retire-host-key":
             retire_host_key(database, retiring)
@@ -685,7 +809,8 @@ def main():
         if args.operation == "issue":
             check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
             check_inventory_denials(database, policy.subject, policy.public_key, issuing=True)
-            if checked_signer_time(now_ms) >= record[-1]:
+            release = checked_signer_time(max(now.earliest, read_signer_floor(database)), observation)
+            if release.latest >= record[-1]:
                 raise InvalidInput("certificate expired before release")
             sys.stdout.buffer.write(certificate)
         if args.operation == "withdraw-spool":
