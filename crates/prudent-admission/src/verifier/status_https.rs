@@ -67,6 +67,35 @@ impl HttpsStatusProvider {
         Self::for_catalogue(seeds, history, clock, Some(root))
     }
 
+    /// Refresh one operator-configured bucket under the issuer's history pin.
+    /// The reference selects the bucket, while later callers select its slots.
+    #[cfg(feature = "durable-status")]
+    pub fn for_pinned_bucket(
+        issuer: DidUri,
+        mut reference: StatusListRef,
+        history: StatusHistory,
+        clock: Arc<dyn Clock>,
+        root: Certificate,
+    ) -> Result<Self, StatusError> {
+        if history.pinned_signing_key(&issuer).is_none() {
+            return Err(transport("configured status issuer has no signing pin"));
+        }
+        let url = catalogue_url(&reference.bucket_url)?;
+        let key = reference.bucket_url.clone();
+        reference.bucket_index = 0;
+        let entry = CatalogueEntry {
+            url,
+            expected: KnownStatusRef { issuer, reference },
+        };
+        Self::with_catalogue(
+            BTreeMap::from([(key, entry)]),
+            history,
+            clock,
+            false,
+            Some(root),
+        )
+    }
+
     fn for_catalogue(
         seeds: &[SnapshotBucket],
         history: StatusHistory,
@@ -233,22 +262,7 @@ fn parse_catalogue_entry(
     seed: &SnapshotBucket,
     history: &StatusHistory,
 ) -> Result<CatalogueEntry, StatusError> {
-    if seed.url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
-        return Err(transport("configured status URL exceeds size limit"));
-    }
-    let url = Url::parse(&seed.url).map_err(|_| transport("invalid configured URL"))?;
-    if url.scheme() != "https"
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.as_str() != seed.url
-    {
-        return Err(transport(
-            "status URL must be canonical HTTPS without credentials, query or fragment",
-        ));
-    }
+    let url = catalogue_url(&seed.url)?;
     if seed.envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
         return Err(transport("configured status envelope exceeds size limit"));
     }
@@ -256,6 +270,26 @@ fn parse_catalogue_entry(
         .map_err(|_| transport("invalid configured status envelope"))?;
     let expected = history.catalogue_entry(envelope, &seed.url)?;
     Ok(CatalogueEntry { url, expected })
+}
+
+fn catalogue_url(value: &str) -> Result<Url, StatusError> {
+    if value.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
+        return Err(transport("configured status URL exceeds size limit"));
+    }
+    let url = Url::parse(value).map_err(|_| transport("invalid configured URL"))?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str() != value
+    {
+        return Err(transport(
+            "status URL must be canonical HTTPS without credentials, query or fragment",
+        ));
+    }
+    Ok(url)
 }
 
 impl StatusBucketProvider for HttpsStatusProvider {

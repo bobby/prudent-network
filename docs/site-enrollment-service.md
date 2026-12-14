@@ -60,6 +60,24 @@ for retry within its existing deadlines. Preserve the slot directory and
 status history in the Site's protected backups. A reserved slot remains
 reserved after a failed offer or service restart.
 
+To refresh this bucket directly from its configured HTTPS URL, replace
+`status_snapshot` with an absolute TLS root path:
+
+```toml
+status_tls_root_der = "/etc/prudent/status-tls-root.der"
+```
+
+The service uses that root for a background request at startup and every
+15 seconds after each attempt. The request URL is the fixed configured
+bucket URL. Offers, token exchange, and credential issuance read the
+protected local history. The service authenticates each publication with the
+Site's pinned signing key and checks the configured bucket identity before
+updating history. During an outage, existing signed observations are usable
+through their original expiry. A cold start with no current retained
+observation can serve the sockets, but issuance waits for an authenticated
+publication. Configure one status source. Logs report transitions in source
+availability without including the publication URL, slot, or device.
+
 Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
 the Site operator account. Have the service supervisor own the socket paths
 and clear stale sockets only after it has confirmed the process has exited.

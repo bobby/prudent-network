@@ -6,10 +6,14 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
+use axum::{response::IntoResponse as _, routing::get, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
@@ -38,6 +42,9 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
+
+#[path = "support/local_tls.rs"]
+mod local_tls;
 
 const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
@@ -110,24 +117,8 @@ fn publish_status(
     bits: u8,
     frozen: bool,
 ) {
-    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
-    compressed.write_all(&[bits]).expect("fixture status byte");
     let issued_at = SystemClock.now_ms();
-    let bucket = StatusListBucket {
-        bucket: 0,
-        bucket_url: STATUS_URL.into(),
-        issuer_did: issuer.clone(),
-        size: 8,
-        frozen,
-        issued_at,
-        valid_until: issued_at + 600_000,
-        generation,
-        bitstring: compressed.finish().expect("compressed status"),
-    };
-    let envelope = Ed25519Envelope::sign(bucket.encode_payload(), CosePurpose::StatusBucket, key)
-        .expect("signed status")
-        .encode()
-        .expect("encoded status");
+    let envelope = sign_status(STATUS_URL, issuer, key, generation, bits, frozen, issued_at);
     let snapshot = AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
         log_id: [0x31; 32],
@@ -140,6 +131,34 @@ fn publish_status(
     let temporary = path.with_extension("next");
     fs::write(&temporary, snapshot.encode()).expect("new fixture publication");
     fs::rename(temporary, path).expect("publish fixture status atomically");
+}
+
+fn sign_status(
+    url: &str,
+    issuer: &DidUri,
+    key: &ed25519_dalek::SigningKey,
+    generation: u64,
+    bits: u8,
+    frozen: bool,
+    issued_at: u64,
+) -> Vec<u8> {
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&[bits]).expect("fixture status byte");
+    let bucket = StatusListBucket {
+        bucket: 0,
+        bucket_url: url.into(),
+        issuer_did: issuer.clone(),
+        size: 8,
+        frozen,
+        issued_at,
+        valid_until: issued_at + 600_000,
+        generation,
+        bitstring: compressed.finish().expect("compressed status"),
+    };
+    Ed25519Envelope::sign(bucket.encode_payload(), CosePurpose::StatusBucket, key)
+        .expect("signed status")
+        .encode()
+        .expect("encoded status")
 }
 
 #[tokio::test]
@@ -466,4 +485,185 @@ log_verifier_key = "{key}"
     let rollback = run_offer(root, &device_hex, 4, "roll-back.json");
     assert!(!rollback.status.success());
     assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_service_refreshes_status_independently_and_retains_it_during_outage() {
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let root = directory.path();
+    for name in ["private", "wallet", "slots", "keys"] {
+        let path = root.join(name);
+        fs::create_dir(&path).expect("fixture directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("private directory");
+    }
+    let issuer = DidUri::new("did:web:site.example").expect("issuer DID");
+    let (_, keys) = derive_keyset_from_seed([0xdb; 32]);
+    write_keyset(&root.join("keys"), &keys).expect("save fixture Site keys");
+    let history_id = StatusHistoryId::new([0xda; 32]).expect("history identifier");
+    StatusHistory::initialize(&root.join("status.sqlite"), history_id).expect("status history");
+    let (device, _) = derive_keyset_from_seed([0xdc; 32]);
+    let thumbprint = hex::encode(device.thumbprint().0);
+    fs::write(
+        root.join("private/pin"),
+        "174091
+",
+    )
+    .expect("fixture PIN");
+
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("status listener");
+    let address = tcp.local_addr().expect("status address");
+    let status_url = format!("https://{address}/status/0.cbor");
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()])
+        .expect("status TLS certificate");
+    fs::write(root.join("tls.der"), certificate.cert.der()).expect("configured TLS root");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocols")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .expect("status TLS server");
+    let body = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let replies = body.clone();
+    let observed = requests.clone();
+    let router = Router::new().route(
+        "/status/0.cbor",
+        get(move || {
+            let body = replies.lock().expect("fixture response").clone();
+            observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match body {
+                    Some(bytes) => (StatusCode::OK, bytes).into_response(),
+                    None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = local_tls::LocalTls {
+        tcp,
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    };
+    let status_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("fixture publisher");
+    });
+
+    let log_key = ed25519_dalek::SigningKey::from_bytes(&[0xdd; 32]);
+    let name = signed_note::KeyName::new(ORIGIN.to_owned()).expect("log name");
+    let log_pin = signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            r#"
+issuer_did = "did:web:site.example"
+issuer_url = "https://site.example/enroll/"
+site_keys = "{root}/keys"
+wallet_socket = "{root}/wallet/wallet.sock"
+admin_socket = "{root}/private/admin.sock"
+slot_directory = "{root}/slots"
+member_scope = "mesh.peer"
+member_validity_hours = 24
+status_url = "{status_url}"
+status_bucket = 0
+status_capacity = 8
+status_tls_root_der = "{root}/tls.der"
+status_history = "{root}/status.sqlite"
+status_history_id = "{history_id}"
+log_submit_url = "https://{address}/api/v2/log/entries"
+log_tls_root_der = "{root}/tls.der"
+log_origin = "{ORIGIN}"
+log_verifier_key = "{log_pin}"
+"#,
+            root = root.display(),
+            history_id = hex::encode(history_id.as_bytes()),
+        ),
+    )
+    .expect("issuer configuration");
+
+    let wait_for_requests = |expected| {
+        let requests = &requests;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while requests.load(Ordering::SeqCst) < expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("background status request");
+        }
+    };
+    let service = start(root).await;
+    wait_for_requests(1).await;
+    let admin = unix_client(&root.join("private/admin.sock"));
+    let submit = |slot: u32| {
+        admin
+            .post("http://localhost/offer")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!({"device": device.thumbprint().0, "status_index": slot}).to_string())
+            .send()
+    };
+    assert_eq!(
+        submit(1).await.expect("cold-start offer").status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "offers do not fetch status"
+    );
+
+    *body.lock().expect("fixture response") = Some(sign_status(
+        &status_url,
+        &issuer,
+        &keys.ed25519,
+        1,
+        0b0001_0000, // Slot 3, with bit 0 at the most significant position.
+        false,
+        SystemClock.now_ms(),
+    ));
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let status = submit(1).await.expect("offer after refresh").status();
+            if status == StatusCode::OK {
+                break;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("background refresh enables the unused slot");
+    assert_eq!(
+        submit(3).await.expect("revoked slot").status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        2,
+        "the catalogue request stays independent"
+    );
+
+    drop(service);
+    for socket in ["wallet/wallet.sock", "private/admin.sock"] {
+        fs::remove_file(root.join(socket)).expect("remove socket after process exit");
+    }
+    *body.lock().expect("fixture response") = None;
+    let _restarted = start(root).await;
+    wait_for_requests(3).await;
+    assert!(run_offer(root, &thumbprint, 2, "retained.json")
+        .status
+        .success());
+    assert_eq!(
+        submit(3).await.expect("retained revocation").status(),
+        StatusCode::CONFLICT
+    );
+    status_task.abort();
 }

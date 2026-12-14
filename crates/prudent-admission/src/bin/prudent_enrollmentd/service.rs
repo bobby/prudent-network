@@ -27,7 +27,10 @@ use prudent_admission::{
         OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
     transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
-    verifier::{admission_snapshot::build_file_status_provider, StatusHistory, StatusHistoryId},
+    verifier::{
+        admission_snapshot::build_file_status_provider, HttpsStatusProvider, StatusBucketProvider,
+        StatusHistory, StatusHistoryId,
+    },
 };
 use prudent_core::{
     capability::ScopeSet,
@@ -47,6 +50,7 @@ const MAX_OPERATOR_BODY_BYTES: usize = 1024;
 const MAX_OFFER_BYTES: usize = 8 * 1024;
 const MAX_PIN_BYTES: usize = 64;
 const MAX_VALIDITY_HOURS: u64 = 366 * 24;
+const STATUS_REFRESH_PERIOD: Duration = Duration::from_secs(15);
 const HOUR_MS: u64 = 3_600_000;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
@@ -93,7 +97,8 @@ struct Config {
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
-    status_snapshot: PathBuf,
+    status_snapshot: Option<PathBuf>,
+    status_tls_root_der: Option<PathBuf>,
     status_history: PathBuf,
     status_history_id: String,
     log_submit_url: String,
@@ -309,7 +314,7 @@ async fn serve(config: Config) -> Result<(), Failure> {
         return Err("invalid member lifetime or status capacity".into());
     }
     https_url(&config.status_url)?;
-    StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+    let status_reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
     let slot_directory = slot_namespace(
         &config.slot_directory,
         &issuer,
@@ -321,15 +326,30 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let mut history_id = [0; 32];
     hex::decode_to_slice(&config.status_history_id, &mut history_id)
         .map_err(|_| "invalid enrollment status history identifier")?;
-    if !config.status_snapshot.is_absolute() {
-        return Err("configure an absolute enrollment status snapshot path".into());
-    }
     let history = StatusHistory::open_existing(
         &config.status_history,
         StatusHistoryId::new(history_id)?,
         HashMap::from([(issuer.clone(), site_keys.ed25519.verifying_key())]),
     )?;
-    let status_provider = build_file_status_provider(&config.status_snapshot, history)?;
+    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let (status_provider, online): (Arc<dyn StatusBucketProvider>, _) =
+        match (&config.status_snapshot, &config.status_tls_root_der) {
+            (Some(path), None) if path.is_absolute() => {
+                (build_file_status_provider(path, history)?, None)
+            }
+            (None, Some(path)) if path.is_absolute() => {
+                let root = reqwest::Certificate::from_der(&read_bounded(path, MAX_CONFIG_BYTES)?)?;
+                let source = Arc::new(HttpsStatusProvider::for_pinned_bucket(
+                    issuer.clone(),
+                    status_reference,
+                    history,
+                    clock.clone(),
+                    root,
+                )?);
+                (source.clone(), Some(source))
+            }
+            _ => return Err("configure exactly one absolute enrollment status source path".into()),
+        };
     let pins = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
     let tls_root =
         reqwest::Certificate::from_der(&read_bounded(&config.log_tls_root_der, MAX_CONFIG_BYTES)?)?;
@@ -351,7 +371,6 @@ async fn serve(config: Config) -> Result<(), Failure> {
         .status_provider(status_provider)
         .build(),
     );
-    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
     let wallet = wallet_routes(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,
@@ -367,9 +386,32 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let (wallet_socket, _wallet_guard) = bind_socket(config.wallet_socket, 0o660, 0o022)?;
     tokio::try_join!(
         axum::serve(wallet_socket, wallet).into_future(),
-        axum::serve(admin_socket, admin).into_future()
+        axum::serve(admin_socket, admin).into_future(),
+        refresh_status(online)
     )?;
     Ok(())
+}
+
+async fn refresh_status(source: Option<Arc<HttpsStatusProvider>>) -> io::Result<()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let mut was_unavailable = false;
+    loop {
+        let unavailable = source.refresh().await.unavailable != 0;
+        if unavailable != was_unavailable {
+            eprintln!(
+                "enrollment status refresh {}",
+                if unavailable {
+                    "unavailable"
+                } else {
+                    "recovered"
+                }
+            );
+            was_unavailable = unavailable;
+        }
+        tokio::time::sleep(STATUS_REFRESH_PERIOD).await;
+    }
 }
 
 fn https_url(value: &str) -> Result<url::Url, Failure> {
