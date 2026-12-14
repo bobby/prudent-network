@@ -1707,3 +1707,167 @@ fn durable_round_recovers_from_process_exit_at_append_boundaries() {
     assert_eq!(committed.timestamp, NOW_MS);
     assert_eq!(committed.decode_issuance().unwrap().issuance_id, [0x74; 16]);
 }
+
+#[cfg(all(feature = "durable-status", unix, not(madsim)))]
+#[test]
+fn recovered_disaster_peer_is_retired_by_authenticated_partition_heal() {
+    use prudent_admission::{
+        disaster::{
+            reconcile_logged_batch, DisasterLogFloor, RetainedDisasterRound, SqliteDisasterLog,
+        },
+        transparency::{verify_signed_checkpoint, PinnedContentLog},
+        verifier::VerifierInput,
+    };
+    use prudent_core::{
+        capability::Scope, disaster::DisasterBatch, transparency::LoggedEnvelope44,
+    };
+
+    let roster = Ed25519Envelope::decode(include_bytes!(
+        "../../../spec/vectors/disaster-authorization/roster.cbor"
+    ))
+    .unwrap();
+    let wire = include_bytes!("../../../spec/vectors/disaster-authorization/authorization.cbor");
+    let logged = LoggedEnvelope44::decode(include_bytes!(
+        "../../../spec/vectors/disaster-batch/round.cbor"
+    ))
+    .unwrap();
+    let competing = LoggedEnvelope44::decode(include_bytes!(
+        "../../../spec/vectors/disaster-batch/competing-round.cbor"
+    ))
+    .unwrap();
+    let batch = DisasterBatch::decode_from_envelope(&logged.envelope).unwrap();
+    let floors = include_str!("../../../spec/vectors/disaster-batch/recovery-floors.txt")
+        .lines()
+        .map(|line| {
+            let (count, digest) = line.split_once(' ').unwrap();
+            DisasterLogFloor {
+                record_count: count.parse().unwrap(),
+                fingerprint: std::array::from_fn(|i| {
+                    u8::from_str_radix(&digest[2 * i..2 * i + 2], 16).unwrap()
+                }),
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(floors.len(), 4);
+    let (keys, _) = derive_keyset_from_seed([0x77; 32]);
+    let root = TrustedRoot {
+        site: batch.site_did.clone(),
+        root_pubkeys: KeySetBytes::from(&keys),
+    };
+    let note_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+    let name = signed_note::KeyName::new("conformance.example/disaster-log-key".into()).unwrap();
+    let verifier_key =
+        signed_note::new_encoded_ed25519_verifier_key(&name, &note_key.verifying_key());
+    let origin = "conformance.example/disaster-log";
+    let pin = PinnedContentLog::new(origin.into(), verifier_key.clone()).unwrap();
+    let checkpoint = verify_signed_checkpoint(
+        include_bytes!("../../../spec/vectors/disaster-batch/checkpoint.note"),
+        &verifier_key,
+        Some(origin),
+        NOW_MS / 1_000,
+    )
+    .unwrap();
+    let cache = Arc::new(MemorySTHCache::new());
+    cache.advance(&pin.id(), checkpoint).unwrap();
+    let verifier = Verifier::new(
+        vec![root.clone()],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        pin.id(),
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("round.sqlite");
+    let backup = dir.path().join("open-backup.sqlite");
+    SqliteDisasterLog::initialize(&path, root.clone(), batch.round_id).unwrap();
+    let reopen = |path: &std::path::Path, approved| {
+        SqliteDisasterLog::open_existing(path, root.clone(), batch.round_id, approved)
+    };
+    let append = |store: &SqliteDisasterLog, index: usize| {
+        let record = &batch.log_entries[index];
+        store
+            .append_with_links(&mut |_, _, _| {
+                Ok((record.entry().clone(), record.envelope().clone()))
+            })
+            .unwrap();
+    };
+    let log = reopen(&path, floors[0]).unwrap();
+    append(&log, 0);
+    assert!(matches!(
+        verifier.verify_recovered_disaster_peer(wire, &roster, &log, decision_at(NOW_MS)),
+        Err(VerifierError::DisasterRoundLog(DisasterIssuerError::Audit(
+            _
+        )))
+    ));
+    append(&log, 1);
+    assert_eq!(log.recovery_floor().unwrap(), floors[2]);
+    drop(log);
+    std::fs::copy(&path, &backup).unwrap();
+    let log = reopen(&path, floors[2]).unwrap();
+    let allowed = verifier
+        .verify_recovered_disaster_peer(wire, &roster, &log, decision_at(NOW_MS))
+        .unwrap();
+    assert_eq!(allowed.issuer, batch.site_did);
+    assert_eq!(
+        allowed.effective_capabilities,
+        ScopeSet::from_strings(["mesh.peer"]).unwrap()
+    );
+    let auth = DisasterAuthorization::decode_payload(wire).unwrap();
+    assert_eq!(
+        allowed.subject_pubkey_thumbprint,
+        auth.target.subject_pubkey_thumbprint
+    );
+    assert!(verifier
+        .verify_recovered_disaster_peer(
+            wire,
+            &roster,
+            &log,
+            scripted_decision([TimeInterval::new(NOW_MS, NOW_MS + 501)]),
+        )
+        .is_err());
+
+    let retained = RetainedDisasterRound {
+        round_id: batch.round_id,
+        floor: floors[2],
+    };
+    let heal = |candidate: &LoggedEnvelope44, end| {
+        reconcile_logged_batch(
+            candidate,
+            &root,
+            retained,
+            pin.id(),
+            cache.as_ref(),
+            scripted_decision([TimeInterval::new(NOW_MS + 100, end)]),
+        )
+    };
+    assert!(matches!(
+        heal(&competing, NOW_MS + 101),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+    assert!(heal(&logged, NOW_MS + 86_400_000).is_err());
+    let (_, approved) = heal(&logged, NOW_MS + 101).unwrap();
+    assert_eq!(approved, floors[3]);
+    append(&log, 2);
+    assert_eq!(log.recovery_floor().unwrap(), approved);
+    drop(log);
+    assert!(matches!(
+        reopen(&backup, approved),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+    let closed = reopen(&path, approved).unwrap();
+    assert!(matches!(
+        verifier.verify_recovered_disaster_peer(wire, &roster, &closed, decision_at(NOW_MS + 101)),
+        Err(VerifierError::DisasterRoundLog(
+            DisasterIssuerError::RoundAlreadyClosed
+        ))
+    ));
+
+    // The signed receipt and recovered log do not publish an ordinary Member VC.
+    assert!(verifier
+        .verify(VerifierInput::new(
+            logged,
+            Scope::admission("mesh.peer").unwrap(),
+            decision_at(NOW_MS + 101),
+        ))
+        .is_err());
+}

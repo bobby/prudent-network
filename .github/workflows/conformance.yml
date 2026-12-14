@@ -302,10 +302,11 @@ jobs:
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
       - name: OpenSSL reproduces the witnessed enrollment challenge fixtures
         run: python3 spec/vectors/oid4vci-proof/generate.py
-      - name: Disaster authorization and reconciliation witness regeneration
+      - name: Compare disaster authorization, recovered peer decisions and reconciliation
         run: |
           cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
           cargo run --locked -p prudent-admission --features durable-status --example gen-disaster-batch-vectors
+          cargo test --locked -p prudent-admission --features durable-status --test disaster_e2e
       - name: Verify and regenerate the RFC 10049 probe witnesses
         # The full Go race suite above checks the same locked witnesses.
         run: |
