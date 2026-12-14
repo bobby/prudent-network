@@ -218,12 +218,27 @@ impl CheckedStatusBucket {
                 other => StatusCheckError::Fetch(other),
             })?;
         bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
+        let interval = time.interval().map_err(StatusCheckError::Time)?;
         bucket
-            .validate_at(time.now_ms().map_err(StatusCheckError::Time)?)
+            .validate_at(interval.earliest_ms())
             .map_err(StatusCheckError::Bucket)?;
+        if interval.latest_ms() != interval.earliest_ms() {
+            bucket
+                .validate_at(interval.latest_ms())
+                .map_err(StatusCheckError::Bucket)?;
+        }
         let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
-        time.check_until(bucket.valid_until)
+        let interval = time
+            .check_interval_until(bucket.valid_until)
             .map_err(StatusCheckError::Time)?;
+        if interval.earliest_ms() < bucket.issued_at {
+            return Err(StatusCheckError::Bucket(
+                StatusListBucketError::NotYetValid {
+                    issued_at: bucket.issued_at,
+                    now: interval.earliest_ms(),
+                },
+            ));
+        }
         Ok(Self {
             issuer: bucket.issuer_did,
             number: bucket.bucket,

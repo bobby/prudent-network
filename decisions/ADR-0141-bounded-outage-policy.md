@@ -142,6 +142,8 @@ This check enforces continuity within one process. Its startup anchor
 inherits the host's clock authority. The separate trusted-time profile
 must establish the initial interval, continuity across restart, and the
 approved treatment of suspend and holdover.
+[ADR-0166](ADR-0166-roughtime-observations.md) records the proposed
+authenticated interval source and how the enrollment issuer checks it.
 
 ## Verification before activation
 

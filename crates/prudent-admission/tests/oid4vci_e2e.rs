@@ -1566,3 +1566,161 @@ fn token_reservation_cannot_outlive_or_consume_the_expiring_offer() {
         assert!(tokens.is_empty());
     }
 }
+
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn enrollment_respects_both_ends_of_authenticated_time() {
+    use prudent_admission::{
+        issuer::oid4vci::{TokenRequest, PRE_AUTHORIZED_CODE_GRANT},
+        transparency::{ContentLogSubmitter, SubmitFuture},
+    };
+    use prudent_core::{
+        clock::{Clock, DecisionTime, ElapsedClock},
+        roughtime::{HoldoverPolicy, RoughtimeHoldover, RoughtimeProbe},
+        transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening},
+    };
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    #[derive(Debug)]
+    struct Elapsed(FixedClock);
+    impl ElapsedClock for Elapsed {
+        fn elapsed_ms(&self) -> Option<u64> {
+            Some(self.0.now_ms())
+        }
+    }
+
+    struct TimedLog {
+        inner: MemoryContentLog,
+        advance_on_completion: Option<FixedClock>,
+    }
+    impl ContentLogSubmitter for TimedLog {
+        fn log_id(&self) -> LogId {
+            self.inner.log_id()
+        }
+
+        fn submit<'a>(&'a self, request: &'a AnchorRequest, now_secs: u64) -> SubmitFuture<'a> {
+            Box::pin(async move {
+                let receipt = self.inner.submit(request, now_secs).await?;
+                if let Some(clock) = &self.advance_on_completion {
+                    clock.set(14_000);
+                }
+                Ok(receipt)
+            })
+        }
+    }
+
+    const KEY: &[u8; 32] = include_bytes!("../../../spec/vectors/roughtime/server-key.bin");
+    const WIRE: &[u8] = include_bytes!("../../../spec/vectors/roughtime/single-leaf.bin");
+    for (valid_until, should_issue) in [(NOW_MS + 6_500, false), (NOW_MS + 8_000, true)] {
+        let observed = RoughtimeProbe::new(*KEY, [0x73; 32])
+            .unwrap()
+            .verify(
+                WIRE,
+                750,
+                NonZeroU64::new(1000).unwrap(),
+                NonZeroU32::new(2).unwrap(),
+            )
+            .unwrap();
+        let elapsed = FixedClock::new(10_000);
+        let clock = Arc::new(
+            RoughtimeHoldover::new(
+                observed,
+                10_000,
+                Arc::new(Elapsed(elapsed.clone())),
+                HoldoverPolicy {
+                    max_elapsed_ms: NonZeroU64::new(10_000).unwrap(),
+                    max_width_ms: NonZeroU64::new(5_000).unwrap(),
+                    max_drift_ppm: 0,
+                },
+            )
+            .unwrap(),
+        );
+        let did = DidUri::new("did:web:test-issuer.example").unwrap();
+        let (_, site) = derive_keyset_from_seed([0x61; 32]);
+        let (_, member) = derive_keyset_from_seed([0x62; 32]);
+        let device = DeviceEnrollment::new(&did, &member);
+        let url = "https://test-issuer.example/status/0.cbor";
+        let status = Arc::new(InMemoryStatusProvider::new());
+        status.insert(
+            url,
+            StatusListBucket {
+                bucket: 0,
+                bucket_url: url.into(),
+                issuer_did: did.clone(),
+                size: 128,
+                frozen: false,
+                issued_at: NOW_MS,
+                valid_until: NOW_MS + 30_000,
+                generation: 1,
+                bitstring: gzip_bitstring(128, &[]),
+            },
+        );
+        let log = Arc::new(TimedLog {
+            inner: MemoryContentLog::new(LogId([LOG_BYTE; 32])),
+            advance_on_completion: (!should_issue).then(|| elapsed.clone()),
+        });
+        let issuer = OID4VCIIssuerBuilder::new(
+            did.clone(),
+            site,
+            Arc::new(InMemoryPreAuthCodeStore::new()),
+            Arc::new(InMemoryAccessTokenStore::new()),
+            log.clone(),
+        )
+        .status_provider(status)
+        .build();
+        let offer = issuer
+            .generate_offer(
+                [0x63; 32],
+                device.thumbprint().unwrap(),
+                ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+                StatusListRef::new(url, 0, 5).unwrap(),
+                NOW_MS + 1_500,
+                valid_until,
+                None,
+                decision_at(NOW_MS),
+            )
+            .unwrap();
+        let token_req = TokenRequest {
+            grant_type: PRE_AUTHORIZED_CODE_GRANT.into(),
+            pre_authorized_code: offer.grants.pre_authorized_code.pre_authorized_code,
+            tx_code: None,
+        };
+        let token = || {
+            issuer.handle_token_request(
+                &token_req,
+                [0x64; 32],
+                [0x65; 32],
+                DecisionTime::from_interval_clock(clock.clone()),
+            )
+        };
+        assert!(matches!(token(), Err(OID4VCIError::StatusUnavailable)));
+        elapsed.set(12_200);
+        let token = token().expect("offer is still available after the lower bound catches up");
+        assert_eq!(token.expires_in, if should_issue { 3 } else { 1 });
+        let request = device.credential_request(&token.c_nonce).unwrap();
+        let redeem = || {
+            issuer.handle_credential_request(
+                &token.access_token,
+                &request,
+                [0x66; 16],
+                CommitmentOpening::new([0x67; 32]),
+                AnchorEntropy::new([0x68; 32]),
+                DecisionTime::from_interval_clock(clock.clone()),
+            )
+        };
+        assert!(matches!(
+            redeem().await,
+            Err(OID4VCIError::CredentialWindowNotStarted)
+        ));
+        assert_eq!(log.inner.len().unwrap(), 0);
+        elapsed.set(13_700);
+        let result = redeem().await;
+        if should_issue {
+            assert!(result.is_ok());
+            assert_eq!(log.inner.len().unwrap(), 1);
+        } else {
+            assert!(matches!(result, Err(OID4VCIError::CredentialWindowElapsed)));
+            assert_eq!(log.inner.len().unwrap(), 1); // The log completed before release was refused.
+        }
+    }
+}

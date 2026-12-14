@@ -18,6 +18,8 @@ pub enum OID4VCIError {
     Clock(#[from] prudent_core::clock::DecisionTimeError),
     #[error("the witnessed credential validity window elapsed")]
     CredentialWindowElapsed,
+    #[error("credential validity window has not started for the full time interval")]
+    CredentialWindowNotStarted,
     #[error("the selected status slot is revoked")]
     StatusSlotRevoked,
     #[error("the selected status bucket is frozen")]
@@ -174,7 +176,8 @@ impl OID4VCIError {
             MissingAccessToken
             | AccessTokenNotFound
             | AccessTokenExpired
-            | CredentialWindowElapsed => "invalid_token",
+            | CredentialWindowElapsed
+            | CredentialWindowNotStarted => "invalid_token",
             StatusSlotRevoked | StatusBucketFrozen => "invalid_grant",
             Clock(_) | Store(_) | TokenExchangeUnavailable | StatusUnavailable => {
                 "temporarily_unavailable"

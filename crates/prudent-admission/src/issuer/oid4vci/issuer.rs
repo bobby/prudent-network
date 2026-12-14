@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
 use base64::Engine;
 use prudent_core::capability::ScopeSet;
-use prudent_core::clock::DecisionTime;
+use prudent_core::clock::{DecisionTime, TimeInterval};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
@@ -176,11 +176,13 @@ fn check_enrollment_status(
     time: &DecisionTime,
     allocating: bool,
 ) -> Result<u64, OID4VCIError> {
-    let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, time.now_ms()?)
-        .map_err(|error| match error {
+    let read_time = time.interval()?.earliest_ms();
+    let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(
+        |error| match error {
             StatusCheckError::Time(error) => OID4VCIError::Clock(error),
             _ => OID4VCIError::StatusUnavailable,
-        })?;
+        },
+    )?;
     if allocating && bucket.frozen {
         return Err(OID4VCIError::StatusBucketFrozen);
     }
@@ -281,9 +283,13 @@ impl OID4VCIIssuer {
             return Err(OID4VCIError::CredentialWindowElapsed);
         }
         let status_deadline = self.status_deadline(&status_list_ref, &time, true)?;
-        self.pre_auth_store.evict_expired(time.now_ms()?);
-        let deadline =
-            enrollment_deadline(time.now_ms()?, self.pre_auth_code_ttl_ms, vc_valid_until_ms)?;
+        self.pre_auth_store
+            .evict_expired(time.interval()?.earliest_ms());
+        let deadline = enrollment_deadline(
+            time.interval()?.earliest_ms(),
+            self.pre_auth_code_ttl_ms,
+            vc_valid_until_ms,
+        )?;
         let release_deadline = deadline.min(status_deadline);
         let code = B64URL.encode(pre_authorized_code_bytes);
         let entry = PreAuthCodeEntry {
@@ -296,7 +302,7 @@ impl OID4VCIIssuer {
             vc_valid_until_ms,
         };
         self.pre_auth_store.insert(&code, entry)?;
-        if let Err(error) = time.check_until(release_deadline) {
+        if let Err(error) = time.check_interval_until(release_deadline) {
             self.pre_auth_store.take(&code);
             return Err(error.into());
         }
@@ -347,11 +353,11 @@ impl OID4VCIIssuer {
             .ok_or(OID4VCIError::PreAuthCodeNotFound)?;
         let offer_deadline = pre_auth.expires_at_ms;
         let check_offer = |status_deadline| {
-            let now_ms = time.check_until(status_deadline)?;
-            if now_ms >= offer_deadline {
+            let interval = time.check_interval_until(status_deadline)?;
+            if interval.latest_ms() >= offer_deadline {
                 return Err(OID4VCIError::PreAuthCodeExpired);
             }
-            Ok(now_ms)
+            Ok(interval)
         };
         check_offer(u64::MAX)?;
         match (&pre_auth.tx_code, &req.tx_code) {
@@ -374,10 +380,12 @@ impl OID4VCIIssuer {
         }
         let status_deadline = self.status_deadline(&pre_auth.status_list_ref, &time, false)?;
         self.access_token_store
-            .evict_expired(check_offer(status_deadline)?);
-        let now_ms = check_offer(status_deadline)?;
-        let expires_at_ms =
-            enrollment_deadline(now_ms, self.access_token_ttl_ms, pre_auth.vc_valid_until_ms)?;
+            .evict_expired(check_offer(status_deadline)?.earliest_ms());
+        let expires_at_ms = enrollment_deadline(
+            check_offer(status_deadline)?.earliest_ms(),
+            self.access_token_ttl_ms,
+            pre_auth.vc_valid_until_ms,
+        )?;
         let access_token = B64URL.encode(access_token_bytes);
         let c_nonce = B64URL.encode(c_nonce_bytes);
         let entry = AccessTokenEntry {
@@ -393,7 +401,7 @@ impl OID4VCIIssuer {
             .insert(&access_token, entry.clone())?;
         let release = (|| {
             let check_exchange = || {
-                let now_ms = check_offer(status_deadline)?;
+                let now_ms = check_offer(status_deadline)?.latest_ms();
                 if now_ms >= expires_at_ms {
                     return Err(OID4VCIError::TokenExchangeUnavailable);
                 }
@@ -453,14 +461,17 @@ impl OID4VCIIssuer {
             .get(access_token)
             .ok_or(OID4VCIError::AccessTokenNotFound)?;
         let check_time = |status_deadline| {
-            let now = time.check_until(status_deadline)?;
-            if now >= token_entry.pre_auth.vc_valid_until_ms {
+            let interval = time.check_interval_until(status_deadline)?;
+            if interval.earliest_ms() < token_entry.pre_auth.vc_valid_from_ms {
+                return Err(OID4VCIError::CredentialWindowNotStarted);
+            }
+            if interval.latest_ms() >= token_entry.pre_auth.vc_valid_until_ms {
                 return Err(OID4VCIError::CredentialWindowElapsed);
             }
-            if now >= token_entry.expires_at_ms {
+            if interval.latest_ms() >= token_entry.expires_at_ms {
                 return Err(OID4VCIError::AccessTokenExpired);
             }
-            Ok::<u64, OID4VCIError>(now)
+            Ok::<TimeInterval, OID4VCIError>(interval)
         };
         check_time(u64::MAX)?;
         if req.credential_configuration_id != SUPPORTED_CREDENTIAL_CONFIGURATION_ID {
@@ -551,7 +562,7 @@ impl OID4VCIIssuer {
             .pending
             .submit(
                 self.rekor_submitter.as_ref(),
-                check_time(initial_status_deadline)? / 1000,
+                check_time(initial_status_deadline)?.earliest_ms() / 1000,
             )
             .await?;
         check_time(initial_status_deadline)?;
