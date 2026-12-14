@@ -13,7 +13,16 @@ authenticates the publications through the production source. The providers
 have different local storage formats. The assertions compare their decisions
 and the original signed validity boundaries.
 
-Regenerate with:
+Each sweep also reconciles the same synthetic recorded Nebula targets. The
+Rust publisher writes a marker for the exact authenticated revocation, and Go
+produces the same deployment, inventory subject and observation time from its
+protected status history. Clear bits, foreign issuers, wrong bucket references
+and out-of-range indices yield no markers. An earlier confirmed revocation
+still yields a marker after expiry. Go also checks that an obsolete history
+floor cannot produce a marker. The full certificate inventory and receiver
+comparison is tracked in the Nebula conformance inventory.
+
+Regenerate the signed publications with:
 
 ```sh
 go -C crates/reference-impl-go test -mod=readonly ./credentials \

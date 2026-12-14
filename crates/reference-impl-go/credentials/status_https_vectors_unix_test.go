@@ -25,6 +25,17 @@ var regenerateHTTPSStatus = flag.Bool("regenerate-https-status", false, "write s
 
 type httpsStatusSweepCorpus struct {
 	NowMS  uint64 `json:"now_ms"`
+	Nebula struct {
+		DeploymentByte byte   `json:"deployment_byte"`
+		WithdrawalName string `json:"withdrawal_name"`
+		Targets        []struct {
+			SubjectByte byte `json:"subject_byte"`
+			References  []struct {
+				Issuer string `json:"issuer"`
+				StatusReference
+			} `json:"references"`
+		} `json:"targets"`
+	} `json:"nebula"`
 	Sweeps []struct {
 		Name                string    `json:"name"`
 		Earliest            uint64    `json:"earliest_offset_ms"`
@@ -119,6 +130,16 @@ func TestHTTPSStatusSweepCorpus(t *testing.T) {
 	sourceTransport.DialContext = transport.DialContext
 	t.Cleanup(sourceTransport.CloseIdleConnections)
 
+	deployment := [32]byte(bytes.Repeat([]byte{script.Nebula.DeploymentByte}, 32))
+	targets := make([]RecordedNebulaTarget, 0, len(script.Nebula.Targets))
+	for _, target := range script.Nebula.Targets {
+		record := RecordedNebulaTarget{Subject: [32]byte(bytes.Repeat([]byte{target.SubjectByte}, 32))}
+		for _, ref := range target.References {
+			record.References = append(record.References, NebulaWithdrawalReference{ref.Issuer, ref.StatusReference})
+		}
+		targets = append(targets, record)
+	}
+	genesis := floor
 	for _, sweep := range script.Sweeps {
 		t.Run(sweep.Name, func(t *testing.T) {
 			mu.Lock()
@@ -156,6 +177,20 @@ func TestHTTPSStatusSweepCorpus(t *testing.T) {
 			_, err = history.RetainedCeiling(floor, issuers[0], refs[0], interval.EarliestMS)
 			if errors.Is(err, ErrStatusKnownRevoked) != sweep.ARetainedRevocation || (err != nil && !errors.Is(err, ErrStatusKnownRevoked)) {
 				t.Fatalf("A retained revocation: %v", err)
+			}
+			reconciled, err := history.ReconcileNebulaWithdrawals(floor, deployment, targets, interval)
+			if err != nil || reconciled.UnavailableReferences != 4 {
+				t.Fatalf("reconciliation: %+v, %v", reconciled, err)
+			}
+			var markers []NebulaRemovalMarker
+			if sweep.ARetainedRevocation {
+				markers = []NebulaRemovalMarker{{script.Nebula.WithdrawalName, hex.EncodeToString(deployment[:]), interval.LatestMS}}
+			}
+			if !slices.Equal(reconciled.Markers, markers) {
+				t.Fatalf("withdrawals = %+v, want %+v", reconciled.Markers, markers)
+			}
+			if result, err := history.ReconcileNebulaWithdrawals(genesis, deployment, targets, interval); !errors.Is(err, ErrStatusHistoryContinuity) || len(result.Markers) != 0 {
+				t.Fatalf("rollback reconciliation = %+v, %v", result, err)
 			}
 			mu.Lock()
 			defer mu.Unlock()

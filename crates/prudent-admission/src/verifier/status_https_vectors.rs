@@ -23,6 +23,11 @@ const CORPUS: &str = concat!(
 struct Corpus {
     now_ms: u64,
     sweeps: Vec<Sweep>,
+    #[cfg(feature = "agent-nebula")]
+    nebula: NebulaFixture,
+    #[cfg(not(feature = "agent-nebula"))]
+    #[serde(rename = "nebula")]
+    _nebula: serde::de::IgnoredAny,
 }
 
 #[derive(Deserialize)]
@@ -37,6 +42,33 @@ struct Sweep {
     b_generation: u64,
     b_expiry_offset_ms: u64,
     a_retained_revocation: bool,
+}
+
+#[cfg(feature = "agent-nebula")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NebulaFixture {
+    deployment_byte: u8,
+    withdrawal_name: String,
+    targets: Vec<NebulaTarget>,
+}
+
+#[cfg(feature = "agent-nebula")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NebulaTarget {
+    subject_byte: u8,
+    references: Vec<NebulaReference>,
+}
+
+#[cfg(feature = "agent-nebula")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NebulaReference {
+    issuer: String,
+    url: String,
+    bucket: u32,
+    index: u32,
 }
 
 #[derive(Debug)]
@@ -204,7 +236,7 @@ async fn rust_matches_the_shared_https_status_sweeps() {
         .unwrap();
         *clock.0.lock().unwrap() = interval;
         *requests.lock().unwrap() = Requests {
-            responses: sweep.responses,
+            responses: sweep.responses.clone(),
             contacted: Vec::new(),
         };
         assert_eq!(
@@ -249,9 +281,78 @@ async fn rust_matches_the_shared_https_status_sweeps() {
             "{}",
             sweep.name
         );
+        #[cfg(feature = "agent-nebula")]
+        assert_nebula_withdrawal(&provider, clock.clone(), &corpus.nebula, &sweep, interval);
         let mut state = requests.lock().unwrap();
         state.contacted.sort_unstable();
         assert_eq!(state.contacted, [0, 1], "{}", sweep.name);
     }
     server.await.unwrap();
+}
+
+#[cfg(feature = "agent-nebula")]
+fn assert_nebula_withdrawal(
+    provider: &HttpsStatusProvider,
+    clock: Arc<FixtureClock>,
+    fixture: &NebulaFixture,
+    sweep: &Sweep,
+    interval: TimeInterval,
+) {
+    use crate::{
+        agents::{
+            confirm_recorded_withdrawals,
+            nebula::{NebulaAgent, NebulaAgentConfig, NebulaRemovalMarker},
+        },
+        verifier::{KnownStatusRef, KnownStatusReferences},
+    };
+    use prudent_core::{clock::DecisionTime, identity::PubkeyThumbprint};
+
+    let targets: Vec<_> = fixture
+        .targets
+        .iter()
+        .map(|target| {
+            let references = target
+                .references
+                .iter()
+                .map(|query| KnownStatusRef {
+                    issuer: DidUri::new(query.issuer.clone()).unwrap(),
+                    reference: StatusListRef::new(query.url.clone(), query.bucket, query.index)
+                        .unwrap(),
+                })
+                .collect();
+            (
+                PubkeyThumbprint([target.subject_byte; 32]),
+                KnownStatusReferences::new(references).unwrap(),
+            )
+        })
+        .collect();
+    let withdrawals =
+        confirm_recorded_withdrawals(provider, &targets, DecisionTime::from_interval_clock(clock))
+            .unwrap();
+
+    let private = tempfile::tempdir().unwrap();
+    let agent = NebulaAgent::for_deployment(
+        NebulaAgentConfig::new(private.path()),
+        [fixture.deployment_byte; 32],
+    );
+    let markers = agent.apply_confirmed_withdrawals(&withdrawals).unwrap();
+    if sweep.a_retained_revocation {
+        let expected = NebulaRemovalMarker {
+            name: fixture.withdrawal_name.clone(),
+            deployment: Some(format!("{:02x}", fixture.deployment_byte).repeat(32)),
+            revoked_at_ms: interval.latest_ms(),
+        };
+        let wire = std::fs::read_to_string(private.path().join(expected.filename())).unwrap();
+        let written: NebulaRemovalMarker = serde_saphyr::from_str(&wire).unwrap();
+        assert_eq!(written, expected, "{}", sweep.name);
+        assert_eq!(markers, [expected], "{}", sweep.name);
+    } else {
+        assert!(markers.is_empty(), "{}", sweep.name);
+    }
+    assert_eq!(
+        std::fs::read_dir(private.path()).unwrap().count(),
+        usize::from(sweep.a_retained_revocation),
+        "{}",
+        sweep.name,
+    );
 }
