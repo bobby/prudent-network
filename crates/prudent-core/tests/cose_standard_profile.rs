@@ -6,6 +6,7 @@ use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::codec::{CoseContext, CosePurpose};
 use prudent_core::crypto::hybrid::HybridVerifyError;
 use prudent_core::identity::derive_keyset_from_seed;
+use sha2::{Digest, Sha256};
 
 fn sample() -> HybridEnvelope44 {
     let (_, sk) = derive_keyset_from_seed([69; 32]);
@@ -283,10 +284,9 @@ fn trusted_decode_budget_and_global_payload_cap() {
     );
 }
 
-#[test]
-fn all_registered_purposes_have_distinct_authenticated_contexts() {
+const PURPOSES: [CosePurpose; 29] = {
     use CosePurpose::*;
-    let purposes = [
+    [
         Oid4vciProof,
         ReaffirmationChallenge,
         MemberVc,
@@ -310,16 +310,120 @@ fn all_registered_purposes_have_distinct_authenticated_contexts() {
         L2GroupEpoch,
         L2PairwiseInit,
         L2PairwiseResponse,
-    ];
+        TlsKeyDelegation,
+        NebulaWithdrawals,
+        NebulaHostKey,
+        SiteRootSuccessor,
+        SiteRootPredecessor,
+        SiteRootRecovery,
+    ]
+};
+
+#[test]
+fn all_registered_purposes_have_distinct_authenticated_contexts() {
     let (pk, sk) = derive_keyset_from_seed([69; 32]);
-    for purpose in purposes {
+    for purpose in PURPOSES {
         let env =
             Ed25519Envelope::sign(b"same payload".to_vec(), purpose, &sk.ed25519).expect("sign");
-        for expected in purposes {
+        for expected in PURPOSES {
             assert_eq!(
                 env.verify(expected, &pk.ed25519).is_ok(),
                 purpose == expected
             );
         }
+    }
+}
+
+#[test]
+fn every_purpose_matches_independent_standard_inputs_and_envelope_bytes() {
+    use ml_dsa::Keypair as _;
+    let inputs = include_str!("../../../spec/vectors/cose/purpose-inputs.tsv");
+    let locked = include_str!("../../../spec/vectors/cose/purpose-envelope-digests.tsv");
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[0x91; 32]);
+    let ml = ml_dsa::SigningKey::<ml_dsa::MlDsa44>::from_seed(&[0x92; 32].into());
+    let mut witnessed = std::collections::HashSet::new();
+    let mut want = locked.lines().filter(|line| !line.starts_with('#'));
+    for row in inputs.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let [label, profile, binding_name, binding, want_ed, want_ml] = fields.as_slice() else {
+            panic!("invalid COSE purpose witness row {row}");
+        };
+        let case = format!("{label}/{binding_name}");
+        let purpose = PURPOSES
+            .iter()
+            .copied()
+            .find(|purpose| purpose.label() == label.as_bytes())
+            .expect("registered purpose");
+        assert!(
+            witnessed.insert((*label, *binding_name)),
+            "duplicate {case}"
+        );
+        let binding = if *binding == "-" {
+            Vec::new()
+        } else {
+            hex::decode(binding).unwrap()
+        };
+        let context = CoseContext::with_binding(purpose, &binding).unwrap();
+        let mut changed_binding = binding.clone();
+        changed_binding.push(0);
+        let wrong = CoseContext::with_binding(purpose, &changed_binding).unwrap();
+        let aad = context.external_aad();
+        let payload = b"public COSE purpose witness\0\xff".to_vec();
+        let wire = match *profile {
+            "sign1" => {
+                assert_eq!(*want_ml, "-", "{case}");
+                let env = Ed25519Envelope::sign(payload, context, &ed).unwrap();
+                let wire = env.encode().unwrap();
+                let cose = CoseSign1::from_slice(&wire).unwrap();
+                assert_eq!(hex::encode(cose.tbs_data(&aad)), *want_ed, "{case}");
+                let reparsed = Ed25519Envelope::decode(&wire).unwrap();
+                reparsed.verify(context, &ed.verifying_key()).unwrap();
+                assert!(
+                    reparsed.verify(wrong, &ed.verifying_key()).is_err(),
+                    "{case}"
+                );
+                wire
+            }
+            "hybrid44" => {
+                let env = HybridEnvelope44::sign(payload, context, &ed, &ml).unwrap();
+                let wire = env.encode().unwrap();
+                let cose = CoseSign::from_slice(&wire).unwrap();
+                assert_eq!(
+                    hex::encode(cose.tbs_data(&aad, &cose.signatures[0])),
+                    *want_ed,
+                    "{case}"
+                );
+                assert_eq!(
+                    hex::encode(cose.tbs_data(&aad, &cose.signatures[1])),
+                    *want_ml,
+                    "{case}"
+                );
+                let reparsed = HybridEnvelope44::decode(&wire).unwrap();
+                reparsed
+                    .verify(context, &ed.verifying_key(), &ml.verifying_key())
+                    .unwrap();
+                assert!(
+                    reparsed
+                        .verify(wrong, &ed.verifying_key(), &ml.verifying_key())
+                        .is_err(),
+                    "{case}"
+                );
+                wire
+            }
+            _ => panic!("unknown COSE profile {profile}"),
+        };
+        let got = format!(
+            "{label}\t{binding_name}\t{}",
+            hex::encode(Sha256::digest(wire))
+        );
+        assert_eq!(Some(got.as_str()), want.next(), "{case}");
+    }
+    assert!(want.next().is_none(), "additional envelope digests");
+    for purpose in PURPOSES {
+        let label = std::str::from_utf8(purpose.label()).unwrap();
+        assert!(
+            witnessed.iter().any(|(witness, _)| *witness == label),
+            "missing {label}"
+        );
     }
 }
