@@ -22,6 +22,8 @@ NODE = re.compile(r"node-[0-9]{2}")
 CLIENT = re.compile(r"android-[0-9]{2}")
 RUN_CHECKS = ("no_uplink", "no_cellular", "path_verified", "comparable")
 ROW_FIELDS = ("mode", "phase", "kind", "sender", "recipient", "trial")
+EVENT_EVIDENCE = ("outcome", "sent_ms", "watch_until_ms", "elapsed_ms", "duplicates", "evidence")
+RUN_EVIDENCE = (*RUN_CHECKS, "bench_sha256", "interruption_started_ms", "interruption_ms", "evidence")
 MAX_ROWS = 4096
 
 
@@ -62,7 +64,7 @@ def load_plan(path):
     if type(trials) is not int or not 1 <= trials <= 10:
         raise InputError("invalid HaLow trial count")
     limits = plan["limits"]
-    times = ("baseline_ms", "recovered_ms", "interruption_ms", "first_fresh_after_restore_ms")
+    times = ("baseline_ms", "recovered_ms", "interruption_ms", "queued_watch_ms", "first_fresh_after_restore_ms")
     object_fields(limits, {*times, "interruption_tolerance_ms", "duplicates"}, "HaLow limits")
     if any(not duration(limits[key], minimum=1) for key in times):
         raise InputError("HaLow time limits must be positive milliseconds")
@@ -82,52 +84,73 @@ def worksheet(digest, rows):
     return {
         "version": 1,
         "plan_sha256": digest,
-        "runs": {mode: dict.fromkeys((*RUN_CHECKS, "bench_sha256", "interruption_ms",
-                                    "first_fresh_after_restore_ms", "evidence")) for mode in MODES},
+        "runs": {mode: dict.fromkeys(RUN_EVIDENCE) for mode in MODES},
         "observations": [
             dict(zip(ROW_FIELDS, row, strict=True)) |
-            dict.fromkeys(("outcome", "elapsed_ms", "duplicates", "evidence"))
+            dict.fromkeys(EVENT_EVIDENCE)
             for row in rows
         ],
     }
 
 
-def valid_run(row, plan):
-    object_fields(row, {*RUN_CHECKS, "bench_sha256", "interruption_ms", "first_fresh_after_restore_ms",
-                        "evidence"}, "HaLow run")
+def run_window(row, plan):
+    object_fields(row, set(RUN_EVIDENCE), "HaLow run")
     if all(value is None for value in row.values()):
-        return False
-    first_fresh = row["first_fresh_after_restore_ms"]
+        return False, None
+    started = row["interruption_started_ms"]
+    cut = row["interruption_ms"]
     if (any(type(row[field]) is not bool for field in RUN_CHECKS)
             or not text_pattern(row["bench_sha256"], SHA256)
             or not text_pattern(row["evidence"], EVIDENCE)
-            or not duration(row["interruption_ms"], minimum=1)
-            or (first_fresh is not None and not duration(first_fresh))):
+            or not duration(started, minimum=1)
+            or not duration(cut, minimum=1)
+            or not duration(started + cut)):
         raise InputError("invalid HaLow run observation")
     limits = plan["limits"]
-    return (row["bench_sha256"] == plan["bench_sha256"]
-            and abs(row["interruption_ms"] - limits["interruption_ms"]) <= limits["interruption_tolerance_ms"]
-            and all(row[field] for field in RUN_CHECKS))
+    comparable = (row["bench_sha256"] == plan["bench_sha256"]
+                  and abs(cut - limits["interruption_ms"]) <= limits["interruption_tolerance_ms"]
+                  and all(row[field] for field in RUN_CHECKS))
+    return comparable, (started, started + cut)
 
 
-def observe(row, phase, limits):
-    outcome, elapsed, duplicates, evidence = (row[key] for key in ("outcome", "elapsed_ms", "duplicates", "evidence"))
-    if all(value is None for value in (outcome, elapsed, duplicates, evidence)):
-        return "missing"
+def observe(row, phase, limits, window):
+    if all(row[key] is None for key in EVENT_EVIDENCE):
+        return "missing", None
+    outcome = row["outcome"]
+    sent, watched, elapsed = (row[key] for key in ("sent_ms", "watch_until_ms", "elapsed_ms"))
     if (outcome not in ("delivered", "queued-and-delivered", "not-delivered")
-            or not text_pattern(evidence, EVIDENCE) or not duration(duplicates)
+            or not text_pattern(row["evidence"], EVIDENCE)
+            or not all(duration(value) for value in (sent, watched, row["duplicates"]))
             or (outcome == "queued-and-delivered" and phase != "interruption")):
         raise InputError("invalid HaLow delivery observation")
     if outcome == "not-delivered":
-        if elapsed is not None or duplicates:
+        if elapsed is not None or row["duplicates"]:
             raise InputError("undelivered event cannot have timing or duplicates")
-        return outcome
-    if not duration(elapsed):
-        raise InputError("delivered event requires elapsed milliseconds")
-    if phase != "interruption" and elapsed > limits[f"{phase}_ms"]:
-        return "late"
-    return outcome
+        arrival = None
+    else:
+        if not duration(elapsed) or not duration(sent + elapsed):
+            raise InputError("delivered event requires elapsed milliseconds")
+        arrival = sent + elapsed
+    if window is None or (arrival is not None and arrival > watched):
+        return "timing-unproven", None
 
+    cut, restored = window
+    if phase == "baseline":
+        deadline = sent + limits["baseline_ms"]
+        proven = sent < cut and deadline <= watched <= cut and (arrival is None or arrival < cut)
+    elif phase == "interruption":
+        deadline = restored + limits["queued_watch_ms"]
+        proven = cut <= sent < restored and watched >= deadline
+        if arrival is not None:
+            proven = proven and (arrival >= restored) == (outcome == "queued-and-delivered")
+    else:
+        deadline = sent + limits["recovered_ms"]
+        proven = sent >= restored and watched >= deadline
+    if not proven:
+        return "timing-unproven", None
+    if arrival is not None and arrival > deadline:
+        return "late", arrival
+    return outcome, arrival
 
 def summarize(path, digest, plan, rows):
     _, results = read_json(path)
@@ -136,37 +159,47 @@ def summarize(path, digest, plan, rows):
         raise InputError("HaLow results differ from the approved comparison")
     runs = results["runs"]
     object_fields(runs, set(MODES), "HaLow run roster")
+    windows = {mode: run_window(runs[mode], plan) for mode in MODES}
     expected = set(rows)
     observed = {}
     totals = {(mode, phase): Counter() for mode, phase in product(MODES, PHASES)}
     for row in bounded_list(results["observations"], MAX_ROWS, "HaLow observation"):
-        object_fields(row, {*ROW_FIELDS, "outcome", "elapsed_ms", "duplicates", "evidence"}, "HaLow observation")
+        object_fields(row, {*ROW_FIELDS, *EVENT_EVIDENCE}, "HaLow observation")
         key = tuple(row[field] for field in ROW_FIELDS)
         if (not all(isinstance(part, str) for part in key[:-1]) or type(key[-1]) is not int
                 or key not in expected or key in observed):
             raise InputError("HaLow observation is duplicate or outside the approved workload")
         observed[key] = row
 
+    first_arrivals = dict.fromkeys(MODES)
     for mode, phase, *event in rows:
         counts = totals[mode, phase]
         counts["expected"] += 1
         row = observed.get((mode, phase, *event))
-        outcome = "missing" if row is None else observe(row, phase, plan["limits"])
+        if row is None:
+            counts["missing"] += 1
+            continue
+        _, window = windows[mode]
+        outcome, arrival = observe(row, phase, plan["limits"], window)
         counts[outcome] += 1
-        if row is not None and outcome not in ("missing", "not-delivered"):
+        if arrival is not None:
             counts["duplicates"] += row["duplicates"]
             counts["maximum_elapsed_ms"] = max(counts["maximum_elapsed_ms"], row["elapsed_ms"])
             counts["over_duplicate_limit"] += row["duplicates"] > plan["limits"]["duplicates"]
+            if phase == "recovered":
+                offset = arrival - window[1]
+                previous = first_arrivals[mode]
+                first_arrivals[mode] = offset if previous is None else min(previous, offset)
 
     modes = {}
     for mode in MODES:
         phases = {phase: dict(totals[mode, phase]) for phase in PHASES}
-        comparable = valid_run(runs[mode], plan)
-        first_fresh = runs[mode]["first_fresh_after_restore_ms"]
-        recovered = totals[mode, "recovered"]
-        recovered_any = bool(recovered["delivered"] or recovered["late"])
-        complete = (comparable and recovered_any == (first_fresh is not None)
-                    and all(not totals[mode, phase]["missing"] for phase in PHASES))
+        comparable, _ = windows[mode]
+        first_fresh = first_arrivals[mode]
+        complete = comparable and all(
+            not (totals[mode, phase]["missing"] or totals[mode, phase]["timing-unproven"])
+            for phase in PHASES
+        )
         timely_recovery = first_fresh is not None and first_fresh <= plan["limits"]["first_fresh_after_restore_ms"]
         required_delivery = all(totals[mode, phase]["delivered"] == totals[mode, phase]["expected"]
                                 for phase in ("baseline", "recovered"))

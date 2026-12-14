@@ -31,7 +31,8 @@ class HaLowComparisonTests(unittest.TestCase):
             ],
             "trials": 2,
             "limits": {"baseline_ms": 100, "recovered_ms": 100, "interruption_ms": 2000,
-                       "interruption_tolerance_ms": 10, "first_fresh_after_restore_ms": 150, "duplicates": 0},
+                       "interruption_tolerance_ms": 10, "queued_watch_ms": 1000,
+                       "first_fresh_after_restore_ms": 150, "duplicates": 0},
         }
         raw = json.dumps(self.plan).encode()
         self.plan_file.write_bytes(raw)
@@ -46,13 +47,17 @@ class HaLowComparisonTests(unittest.TestCase):
         for mode in MODES:
             self.results["runs"][mode] = {
                 "bench_sha256": BENCH, "no_uplink": True, "no_cellular": True, "path_verified": True,
-                "comparable": True, "interruption_ms": 2005, "first_fresh_after_restore_ms": 140,
+                "comparable": True, "interruption_started_ms": 3000, "interruption_ms": 2005,
                 "evidence": "ev-8110",
             }
+        timing = {
+            "baseline": {"sent_ms": 1000, "watch_until_ms": 3000, "elapsed_ms": 95},
+            "interruption": {"sent_ms": 4500, "watch_until_ms": 6500, "elapsed_ms": 900},
+            "recovered": {"sent_ms": 5050, "watch_until_ms": 5300, "elapsed_ms": 95},
+        }
         for row in self.results["observations"]:
-            row.update(outcome="delivered", elapsed_ms=95, duplicates=0, evidence="ev-8111")
-            if row["phase"] == "interruption":
-                row.update(outcome="queued-and-delivered", elapsed_ms=900)
+            outcome = "queued-and-delivered" if row["phase"] == "interruption" else "delivered"
+            row.update(outcome=outcome, duplicates=0, evidence="ev-8111", **timing[row["phase"]])
 
     def invoke(self, *args):
         return subprocess.run(
@@ -65,12 +70,19 @@ class HaLowComparisonTests(unittest.TestCase):
         return self.invoke("--results", str(self.results_file), "--approved-plan-sha256", self.digest)
 
     def test_comparable_runs_count_every_phase_and_keep_evidence_private(self):
+        interruptions = [row for row in self.results["observations"]
+                         if row["mode"] == "unicast-fan-out" and row["phase"] == "interruption"]
+        interruptions[0].update(outcome="delivered", elapsed_ms=504)
+        interruptions[1]["elapsed_ms"] = 505
         result = self.review()
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         self.assertTrue(summary["comparison_complete"])
         self.assertTrue(summary["inter_node_unicast_demonstrated"])
-        self.assertEqual(summary["modes"]["unicast-fan-out"]["phases"]["interruption"]["queued-and-delivered"], 8)
+        fanout = summary["modes"]["unicast-fan-out"]
+        self.assertEqual(fanout["phases"]["interruption"]["delivered"], 1)
+        self.assertEqual(fanout["phases"]["interruption"]["queued-and-delivered"], 7)
+        self.assertEqual(fanout["first_fresh_after_restore_ms"], 140)
         for private in (BENCH, self.plan["run_id"], self.digest, "android-01", "node-01", "ev-8110", "ev-8111", str(self.results_file)):
             self.assertNotIn(private, result.stdout + result.stderr)
 
@@ -96,6 +108,52 @@ class HaLowComparisonTests(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertFalse(summary["inter_node_unicast_demonstrated"])
         self.assertTrue(all(not run["complete"] for run in summary["modes"].values()))
+
+    def test_phase_evidence_requires_a_full_watch_and_cannot_mislabel_queued_delivery(self):
+        cases = (
+            ("baseline", {"sent_ms": 2999, "elapsed_ms": 2}),
+            ("interruption", {"elapsed_ms": 504}),
+            ("interruption", {"outcome": "delivered", "elapsed_ms": 505}),
+            ("interruption", {"outcome": "not-delivered", "elapsed_ms": None, "watch_until_ms": 6004}),
+            ("recovered", {"sent_ms": 5004}),
+            ("recovered", {"elapsed_ms": 260}),
+            ("recovered", {"watch_until_ms": 5149}),
+        )
+        rows = self.results["observations"]
+        for phase, changes in cases:
+            with self.subTest(phase=phase, changes=changes):
+                index = next(i for i, row in enumerate(rows)
+                             if row["mode"] == "unicast-fan-out" and row["phase"] == phase)
+                original = rows[index]
+                rows[index] = original | changes
+                result = self.review()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                summary = json.loads(result.stdout)
+                fanout = summary["modes"]["unicast-fan-out"]
+                self.assertFalse(fanout["complete"])
+                self.assertEqual(fanout["phases"][phase]["timing-unproven"], 1)
+                self.assertFalse(summary["inter_node_unicast_demonstrated"])
+                rows[index] = original
+
+    def test_complete_recovery_failure_and_timely_recovery_use_observed_arrivals(self):
+        rows = self.results["observations"]
+        for row in rows:
+            if row["mode"] == "unicast-fan-out" and row["phase"] == "recovered":
+                row.update(sent_ms=5200, elapsed_ms=95)
+        result = self.review()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["inter_node_unicast_demonstrated"])
+        self.assertEqual(summary["modes"]["unicast-fan-out"]["first_fresh_after_restore_ms"], 290)
+        for row in rows:
+            if row["mode"] == "unicast-fan-out" and row["phase"] == "recovered":
+                row.update(outcome="not-delivered", elapsed_ms=None)
+        result = self.review()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["comparison_complete"])
+        self.assertFalse(summary["inter_node_unicast_demonstrated"])
+        self.assertIsNone(summary["modes"]["unicast-fan-out"]["first_fresh_after_restore_ms"])
 
     def test_plan_drift_or_duplicate_rows_fail(self):
         self.results["observations"].append(self.results["observations"][0])
