@@ -363,7 +363,8 @@ application's correspondent verification for the new device.
 
 ### Authorize a witnessed replacement
 
-Publish the lost device's revocation through the configured status publisher
+Use the private enrollment records to identify all reserved slots for the
+lost device. Publish their revocation through the configured status publisher
 and confirm withdrawal in the selected consumers. Witness the new device
 with fresh local keys, then add both replacement options to the existing
 offer command.
@@ -376,12 +377,14 @@ prudent-enrollmentd offer --admin-socket "$admin_socket" \
 ```
 
 Use the same Site, deployment and bucket for this operation. The Site needs
-a current signed revocation for the exact retained reservation. It refuses a
-second successor to the old slot and retains both reservations across
+one current signed bucket publication withdrawing every reserved slot for
+the old device in that deployment. It refuses a second successor even when
+the request names another slot for the same device. All reservations survive
 restart. Existing pre-release zero-length reservations require fresh
 provisioning in a fresh bucket namespace. Keep the prior status publication
-available for its existing credentials. Repeat correspondent verification
-on each application endpoint. [Scoped replacement contract](scoped-identity-wire.md#witnessed-device-replacement-at-one-site)
+available for its existing credentials. If the device also enrolled under
+other buckets or deployments, withdraw it there through their own authorities.
+Repeat correspondent verification on each application endpoint. [Scoped replacement contract](scoped-identity-wire.md#witnessed-device-replacement-at-one-site)
 
 ### Stage a DID document companion
 

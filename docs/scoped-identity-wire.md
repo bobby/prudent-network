@@ -323,10 +323,11 @@ witnessed procedure.
 The stock Site operator can authorize replacement of a lost device in the
 current issuer, deployment and status bucket after independently witnessing
 fresh device keys. The operator identifies the exact prior device
-thumbprint and its assigned slot. Only an authenticated, current status
-observation showing that slot revoked can authorize its replacement.
-The Site checks the original audience and full device thumbprint against
-its private enrollment reservation and allows one distinct successor slot.
+thumbprint and one assigned slot. The Site checks the original audience and
+full device thumbprint against its private enrollment reservations. It
+requires one authenticated, current bucket view showing revocation of every
+slot reserved for that device in the selected audience. It allows one
+distinct successor for the device, regardless of which prior slot was named.
 Subsequent offers in that namespace and audience refuse the replaced keys.
 The new device uses the normal witnessed enrollment proof for fresh keys.
 The reservation does not reestablish application contact trust or move keys.
@@ -344,8 +345,7 @@ details are added to the offer, public log entry, or Member VC.
 
 Hold the protected slot records and independent state fingerprint through
 restart and restore. A reservation can remain after unsuccessful delivery.
-Do not recycle the slot or authorize a second successor for the same
-predecessor. A Site authorizes resolution using its witnessed enrollment
+Do not recycle a slot or authorize a second successor for the same device. A Site authorizes resolution using its witnessed enrollment
 process and retains the audit trail. This operator flow covers same-Site
 replacement in a single status bucket; separate application reverification
 and receiver withdrawal apply to the pilot.

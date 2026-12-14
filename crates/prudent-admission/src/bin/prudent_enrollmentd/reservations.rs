@@ -55,13 +55,13 @@ pub(super) struct SlotReservations {
     path: PathBuf,
     records: BTreeMap<u32, Reservation>,
     replaced: BTreeMap<u32, u32>,
-    devices: BTreeMap<DeviceKey, DeviceState>,
+    devices: BTreeMap<DeviceKey, DeviceReservations>,
 }
 
-#[derive(Clone, Copy)]
-enum DeviceState {
-    Reserved,
-    Replaced,
+#[derive(Default)]
+struct DeviceReservations {
+    slots: Vec<u32>,
+    replaced: bool,
 }
 
 impl SlotReservations {
@@ -73,7 +73,7 @@ impl SlotReservations {
         }
         let mut records = BTreeMap::new();
         let mut replaced = BTreeMap::new();
-        let mut devices = BTreeMap::new();
+        let mut devices: BTreeMap<DeviceKey, DeviceReservations> = BTreeMap::new();
         for (count, entry) in fs::read_dir(path)?.enumerate() {
             if count >= capacity as usize {
                 return Err(invalid());
@@ -98,7 +98,9 @@ impl SlotReservations {
             records.insert(slot, record);
             devices
                 .entry(record.device_key())
-                .or_insert(DeviceState::Reserved);
+                .or_default()
+                .slots
+                .push(slot);
         }
         for (slot, record) in &records {
             if let Some(prior) = record.predecessor {
@@ -110,7 +112,11 @@ impl SlotReservations {
                 {
                     return Err(invalid());
                 }
-                devices.insert(old.device_key(), DeviceState::Replaced);
+                let prior_device = devices.get_mut(&old.device_key()).ok_or_else(invalid)?;
+                if prior_device.replaced {
+                    return Err(invalid());
+                }
+                prior_device.replaced = true;
             }
         }
         // Every successor has one predecessor and every predecessor at most
@@ -146,10 +152,15 @@ impl SlotReservations {
     }
 
     pub fn is_replaced_device(&self, audience: AdmissionAudience, device: [u8; 32]) -> bool {
-        matches!(
-            self.devices.get(&(*audience.as_bytes(), device)),
-            Some(DeviceState::Replaced)
-        )
+        self.devices
+            .get(&(*audience.as_bytes(), device))
+            .is_some_and(|record| record.replaced)
+    }
+
+    pub fn device_slots(&self, audience: AdmissionAudience, device: [u8; 32]) -> Option<&[u32]> {
+        self.devices
+            .get(&(*audience.as_bytes(), device))
+            .map(|record| record.slots.as_slice())
     }
 
     pub fn reserve(&mut self, slot: u32, record: Reservation) -> io::Result<()> {
@@ -172,6 +183,10 @@ impl SlotReservations {
             })
             .transpose()?;
 
+        if previous.is_some_and(|(_, old)| self.is_replaced_device(old.audience, old.device)) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+
         // Stage in the private parent so an interrupted write cannot leave
         // a partial entry in the live namespace.
         let parent = self.path.parent().ok_or_else(invalid)?;
@@ -184,10 +199,12 @@ impl SlotReservations {
         self.records.insert(slot, record);
         self.devices
             .entry(record.device_key())
-            .or_insert(DeviceState::Reserved);
+            .or_default()
+            .slots
+            .push(slot);
         if let Some((prior, old)) = previous {
             self.replaced.insert(prior, slot);
-            self.devices.insert(old.device_key(), DeviceState::Replaced);
+            self.devices.entry(old.device_key()).or_default().replaced = true;
         }
         File::open(&self.path)?.sync_all()
     }

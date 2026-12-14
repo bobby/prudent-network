@@ -1045,28 +1045,34 @@ log_verifier_key = "{key}"
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate.json").exists());
 
+    let second_offer = run_offer(root, &device_hex, 1, "second-offer.json");
+    assert!(
+        second_offer.status.success(),
+        "a fresh witnessed offer for the same device uses another slot"
+    );
     let (new_keys, new_device_keys) = derive_keyset_from_seed([0xCD; 32]);
     let new_device = hex::encode(new_keys.thumbprint().as_bytes());
-    let replacement = |old_device: &str, successor: &str, slot: u32, output: &str| {
-        Command::new(BIN)
-            .args(["offer", "--admin-socket"])
-            .arg(root.join("private/admin.sock"))
-            .args([
-                "--witnessed-device",
-                successor,
-                "--status-index",
-                &slot.to_string(),
-                "--replaces-device",
-                old_device,
-                "--replaces-status-index",
-                "3",
-            ])
-            .arg("--out")
-            .arg(root.join("private").join(output))
-            .output()
-            .expect("replacement operator command")
-    };
-    let still_active = replacement(&device_hex, &new_device, 4, "replacement.json");
+    let replacement =
+        |old_device: &str, old_slot: u32, successor: &str, slot: u32, output: &str| {
+            Command::new(BIN)
+                .args(["offer", "--admin-socket"])
+                .arg(root.join("private/admin.sock"))
+                .args([
+                    "--witnessed-device",
+                    successor,
+                    "--status-index",
+                    &slot.to_string(),
+                    "--replaces-device",
+                    old_device,
+                    "--replaces-status-index",
+                    &old_slot.to_string(),
+                ])
+                .arg("--out")
+                .arg(root.join("private").join(output))
+                .output()
+                .expect("replacement operator command")
+        };
+    let still_active = replacement(&device_hex, 3, &new_device, 4, "replacement.json");
     assert!(!still_active.status.success());
     assert!(String::from_utf8_lossy(&still_active.stderr).contains("HTTP 409"));
     assert!(!root.join("private/replacement.json").exists());
@@ -1079,15 +1085,44 @@ log_verifier_key = "{key}"
         0b0011_0000,
         false,
     );
-    let wrong_predecessor = replacement(&"e3".repeat(32), &new_device, 4, "replacement.json");
+    let wrong_predecessor = replacement(&"e3".repeat(32), 3, &new_device, 4, "replacement.json");
     assert!(!wrong_predecessor.status.success());
     assert!(String::from_utf8_lossy(&wrong_predecessor.stderr).contains("HTTP 409"));
     assert!(!root.join("private/replacement.json").exists());
-    let authorized = replacement(&device_hex, &new_device, 4, "replacement.json");
+    let partial_withdrawal = replacement(&device_hex, 3, &new_device, 4, "replacement.json");
+    assert!(!partial_withdrawal.status.success());
+    assert!(String::from_utf8_lossy(&partial_withdrawal.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/replacement.json").exists());
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        3,
+        0b0111_0000,
+        false,
+    );
+    let authorized = replacement(&device_hex, 3, &new_device, 4, "replacement.json");
     assert!(
         authorized.status.success(),
         "{}",
         String::from_utf8_lossy(&authorized.stderr)
+    );
+    let earlier_offer: CredentialOffer =
+        serde_json::from_slice(&fs::read(root.join("private/second-offer.json")).unwrap()).unwrap();
+    let earlier_code = earlier_offer.grants.pre_authorized_code.pre_authorized_code;
+    let earlier_token = wallet
+        .post("http://localhost/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!(
+            "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={earlier_code}&tx_code=174091"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(earlier_token.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&earlier_token.bytes().await.unwrap()).unwrap(),
+        json!({"error": "invalid_grant"})
     );
     let offer = fs::read(root.join("private/replacement.json")).unwrap();
     // The private predecessor link is not sent in the wallet offer.
@@ -1226,8 +1261,13 @@ log_verifier_key = "{key}"
     let restarted = start(root).await;
     let (third_keys, third_secret) = derive_keyset_from_seed([0xCE; 32]);
     let third_device = hex::encode(third_keys.thumbprint().as_bytes());
-    let duplicate_replacement =
-        replacement(&device_hex, &third_device, 5, "duplicate-replacement.json");
+    let duplicate_replacement = replacement(
+        &device_hex,
+        1,
+        &third_device,
+        5,
+        "duplicate-replacement.json",
+    );
     assert!(!duplicate_replacement.status.success());
     assert!(String::from_utf8_lossy(&duplicate_replacement.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate-replacement.json").exists());
@@ -1387,8 +1427,8 @@ log_verifier_key = "{key}"
         &status_path,
         &did,
         &issuer_keys.ed25519,
-        3,
-        0b0011_1000,
+        4,
+        0b0111_1000,
         true,
     );
     let rejected = prove(&token, &fourth_secret).send().await.unwrap();

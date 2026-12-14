@@ -17,7 +17,7 @@ use prudent_core::credentials::{
     AdmissionAudience, DeviceAddition, DidUri, MemberVC, StatusListRef,
 };
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
-use prudent_core::oid4vci;
+use prudent_core::{oid4vci, status_list::MAX_BUCKET_SIZE};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
@@ -201,7 +201,6 @@ pub struct OID4VCIIssuer {
 enum SlotUse {
     Allocate,
     Issue,
-    Replace,
 }
 
 fn check_enrollment_status(
@@ -212,28 +211,44 @@ fn check_enrollment_status(
     usage: SlotUse,
     max_age_ms: u64,
 ) -> Result<u64, OID4VCIError> {
-    let read_time = time.interval()?;
-    let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(
-        |error| match error {
-            StatusCheckError::Time(error) => OID4VCIError::Clock(error),
-            _ => OID4VCIError::StatusUnavailable,
-        },
-    )?;
+    let bucket = current_enrollment_bucket(provider, issuer, reference, time)?;
     if matches!(usage, SlotUse::Allocate) && bucket.frozen {
         return Err(OID4VCIError::StatusBucketFrozen);
     }
+    let deadline = enrollment_bucket_deadline(&bucket, time, max_age_ms)?;
+    if bucket
+        .into_withdrawals()
+        .has_revocation(reference.bucket_index)
+        .map_err(|_| OID4VCIError::StatusUnavailable)?
+    {
+        return Err(OID4VCIError::StatusSlotRevoked);
+    }
+    Ok(deadline)
+}
+
+fn current_enrollment_bucket(
+    provider: &dyn StatusBucketProvider,
+    issuer: &DidUri,
+    reference: &StatusListRef,
+    time: &DecisionTime,
+) -> Result<CheckedStatusBucket, OID4VCIError> {
+    let read_time = time.interval()?;
+    CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(|error| {
+        match error {
+            StatusCheckError::Time(error) => OID4VCIError::Clock(error),
+            _ => OID4VCIError::StatusUnavailable,
+        }
+    })
+}
+
+fn enrollment_bucket_deadline(
+    bucket: &CheckedStatusBucket,
+    time: &DecisionTime,
+    max_age_ms: u64,
+) -> Result<u64, OID4VCIError> {
     let deadline = bucket.deadline_with_max_age(max_age_ms);
     if deadline < bucket.valid_until && time.interval()?.latest_ms() >= deadline {
         return Err(OID4VCIError::StatusUnavailable);
-    }
-    let revoked = bucket
-        .into_withdrawals()
-        .has_revocation(reference.bucket_index)
-        .map_err(|_| OID4VCIError::StatusUnavailable)?;
-    match (usage, revoked) {
-        (SlotUse::Replace, false) => return Err(OID4VCIError::PredecessorNotRevoked),
-        (SlotUse::Issue | SlotUse::Allocate, true) => return Err(OID4VCIError::StatusSlotRevoked),
-        _ => {}
     }
     Ok(deadline)
 }
@@ -390,14 +405,37 @@ impl OID4VCIIssuer {
         Ok(())
     }
 
-    /// Authorize replacement only after fresh authenticated evidence
-    /// marks the exact preceding status reference revoked.
+    /// Require a single fresh authenticated bucket view that withdraws every
+    /// reserved slot for the old device in that bucket. The operator's
+    /// reservation store selects the complete device slot list.
     pub fn check_replacement_status(
         &self,
         previous: &StatusListRef,
+        reserved_slots: &[u32],
         time: &DecisionTime,
     ) -> Result<(), OID4VCIError> {
-        self.status_deadline(previous, time, SlotUse::Replace)?;
+        if reserved_slots.len() > MAX_BUCKET_SIZE as usize
+            || !reserved_slots.contains(&previous.bucket_index)
+        {
+            return Err(OID4VCIError::StatusUnavailable);
+        }
+        let provider = self
+            .status_provider
+            .as_ref()
+            .ok_or(OID4VCIError::StatusUnavailable)?;
+        let bucket =
+            current_enrollment_bucket(provider.as_ref(), &self.issuer_did, previous, time)?;
+        let deadline = enrollment_bucket_deadline(&bucket, time, self.status_max_age_ms)?;
+        let withdrawals = bucket.into_withdrawals();
+        for slot in reserved_slots {
+            if !withdrawals
+                .has_revocation(*slot)
+                .map_err(|_| OID4VCIError::StatusUnavailable)?
+            {
+                return Err(OID4VCIError::PredecessorNotRevoked);
+            }
+        }
+        time.check_interval_until(deadline)?;
         Ok(())
     }
 
@@ -416,9 +454,7 @@ impl OID4VCIIssuer {
                 usage,
                 self.status_max_age_ms,
             ),
-            None if self.status_max_age_ms < u64::MAX || matches!(usage, SlotUse::Replace) => {
-                Err(OID4VCIError::StatusUnavailable)
-            }
+            None if self.status_max_age_ms < u64::MAX => Err(OID4VCIError::StatusUnavailable),
             None => Ok(u64::MAX),
         }
     }

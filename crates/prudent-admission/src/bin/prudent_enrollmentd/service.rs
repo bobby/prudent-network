@@ -487,13 +487,17 @@ impl OfferPolicy {
             if reserved.audience != self.audience
                 || reserved.device != prior.device
                 || reservations.contains_device(self.audience, request.device)
+                || reservations.is_replaced_device(self.audience, prior.device)
             {
                 return Err(StatusCode::CONFLICT);
             }
             let old = StatusListRef::new(&self.status_url, self.status_bucket, prior.status_index)
                 .map_err(|_| invalid)?;
+            let device_slots = reservations
+                .device_slots(self.audience, prior.device)
+                .ok_or(unavailable)?;
             self.issuer
-                .check_replacement_status(&old, &time)
+                .check_replacement_status(&old, device_slots, &time)
                 .map_err(offer_status)?;
             Some(prior.status_index)
         } else {

@@ -22,7 +22,7 @@ pub enum OID4VCIError {
     CredentialWindowNotStarted,
     #[error("the selected status slot is revoked")]
     StatusSlotRevoked,
-    #[error("the preceding device's status slot is not revoked")]
+    #[error("a reserved status slot for the preceding device is still active")]
     PredecessorNotRevoked,
     #[error("device addition does not match the approved device, slot or issuing authority")]
     DeviceAdditionScope,
