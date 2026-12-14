@@ -82,12 +82,14 @@ type EnrollmentInclusion struct {
 // authenticate the checkpoint independently of the inclusion response.
 type EnrollmentLog func(logID [32]byte, digest [64]byte, anchor transparency.Anchor, nowSeconds uint64) (EnrollmentInclusion, error)
 
-// EnrollmentStatus supplies the latest authenticated observation for a Site
-// and exact reference. The time argument is the earliest possible UTC time.
-// The caller owns monotonic retention of observations and can use StatusHistory
-// for a durable source. Calls are serialized by the issuer. The source must
-// avoid calling back into the issuer.
+// EnrollmentStatus supplies authenticated status for an exact clock sample.
 type EnrollmentStatus func(site string, ref StatusReference, nowMS uint64) (StatusObservation, error)
+
+// IntervalEnrollmentStatus supplies the latest authenticated observation for
+// a Site and exact reference. A source that records observations must check
+// both bounds before committing. Calls are serialized by the issuer and the
+// source must avoid calling back into it.
+type IntervalEnrollmentStatus func(site string, ref StatusReference, now roughtime.Interval) (StatusObservation, error)
 
 type enrollmentOffer struct {
 	approval EnrollmentApproval
@@ -118,7 +120,7 @@ type EnrollmentIssuer struct {
 	logID     [32]byte
 	clock     func() (roughtime.Interval, error)
 	submit    EnrollmentLog
-	status    EnrollmentStatus
+	status    IntervalEnrollmentStatus
 	capacity  int
 	timeFloor roughtime.Interval
 	mu        sync.Mutex
@@ -136,14 +138,20 @@ func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
 			return roughtime.Interval{EarliestMS: now, LatestMS: now}, err
 		}
 	}
-	return NewEnrollmentIssuerWithInterval(site, keys, logID, capacity, intervalClock, status, submit)
+	var intervalStatus IntervalEnrollmentStatus
+	if status != nil {
+		intervalStatus = func(issuer string, ref StatusReference, now roughtime.Interval) (StatusObservation, error) {
+			return status(issuer, ref, now.EarliestMS)
+		}
+	}
+	return NewEnrollmentIssuerWithInterval(site, keys, logID, capacity, intervalClock, intervalStatus, submit)
 }
 
 // NewEnrollmentIssuerWithInterval requires a caller-validated UTC interval.
 // Both bounds must be nondecreasing. The source must return an error when it
 // cannot establish the bounds, and must avoid calling back into the issuer.
 func NewEnrollmentIssuerWithInterval(site string, keys KeySet, logID [32]byte, capacity int,
-	clock func() (roughtime.Interval, error), status EnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
+	clock func() (roughtime.Interval, error), status IntervalEnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
 	if capacity < 1 || capacity > maxEnrollmentState {
 		return nil, ErrEnrollmentCapacity
 	}
@@ -168,7 +176,7 @@ func (s *EnrollmentIssuer) nowLocked() (roughtime.Interval, error) {
 
 // statusLocked returns the sampled decision interval and signed expiry.
 func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now roughtime.Interval, allocating bool) (roughtime.Interval, uint64, error) {
-	observation, err := s.status(s.site, ref, now.EarliestMS)
+	observation, err := s.status(s.site, ref, now)
 	if err != nil {
 		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, err)
 	}

@@ -27,6 +27,14 @@ Recheck the deadline and current reservation before consuming the token
 and returning the complete detached credential. Offers and tokens are
 local to one issuer instance and expire or are discarded on restart.
 
+The bounded-clock issuer passes both UTC bounds to the status source. A
+durable source uses `ObserveAtInterval` to validate the full signed status
+window before replacing the retained publication. `CurrentObservationAtInterval`
+checks the signed expiry without updating the history. An unusable update
+preserves the previous history and does not consume the witnessed offer.
+The issuer samples the clock again after the lookup and before releasing
+authority.
+
 Rust and Go both reproduce the locked token JSON and complete logged
 credential CBOR, using the existing canonical COSE and receipt profile.
 The reference uses typed issuer operations. HTTPS wallet interoperability,
