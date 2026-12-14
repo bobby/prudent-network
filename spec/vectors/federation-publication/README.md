@@ -3,8 +3,9 @@
 The Rust-produced Admission carrier supplies the exact hybrid-signed member,
 three links, and Federation Group. The Go producer binds those signed claims to
 one C2SP checkpoint using the pinned Go transparency log implementation. It also
-signs the Capability Delta, the baseline, renewed, and revoked status lists,
-and produces the populated and empty Site bundles.
+signs the Capability Delta, a replacement intermediate link, and the baseline,
+renewed, and revoked status lists. It produces the populated, replacement, and
+empty Site bundles.
 Every key, DID, and credential in the corpus is synthetic.
 
 Rust and Go authenticate the same checkpoint note against the same independently
@@ -25,7 +26,10 @@ extend the authorization deadline and that the deadline is exclusive.
 Independent sequences exercise revocation of the member, each of the three
 links, the Group, and the Delta. Each sequence first admits the path, then
 rejects the newly revoked dependency before pulling any publication, then
-rejects the prior clear status as a rollback.
+rejects the prior clear status as a rollback. The intermediate Site then
+publishes a newly signed link using a fresh slot in the same status bucket.
+The replacement restores the path and can be used during a partial outage.
+The old link remains revoked.
 
 Regenerate from a clean checkout with:
 

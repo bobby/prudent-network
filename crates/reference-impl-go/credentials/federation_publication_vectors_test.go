@@ -23,17 +23,19 @@ type federationDecisionCorpus struct {
 	Issuer           string   `json:"issuer"`
 	GrantedScopes    []string `json:"granted_scopes"`
 	Steps            []struct {
-		Name        string `json:"name"`
-		OffsetMS    uint64 `json:"offset_ms"`
-		Unavailable []int  `json:"unavailable"`
-		Omitted     []int  `json:"omitted"`
-		Want        string `json:"want"`
-		Pulls       []int  `json:"pulls"`
-		Reset       bool   `json:"reset"`
-		Delta       bool   `json:"delta"`
-		Renewed     bool   `json:"renewed"`
-		Revoked     []int  `json:"revoked"`
-		Clear       []int  `json:"clear"`
+		Name                 string `json:"name"`
+		OffsetMS             uint64 `json:"offset_ms"`
+		Unavailable          []int  `json:"unavailable"`
+		Omitted              []int  `json:"omitted"`
+		Want                 string `json:"want"`
+		Pulls                []int  `json:"pulls"`
+		Reset                bool   `json:"reset"`
+		Delta                bool   `json:"delta"`
+		Renewed              bool   `json:"renewed"`
+		Revoked              []int  `json:"revoked"`
+		Clear                []int  `json:"clear"`
+		ReplacementPublished bool   `json:"replacement_published"`
+		Replacement          bool   `json:"replacement"`
 	} `json:"decisions"`
 }
 
@@ -78,6 +80,17 @@ func TestFederationPublicationCorpus(t *testing.T) {
 		published[i] = read(fmt.Sprintf("published-%d.cbor", i))
 		empty[i] = read(fmt.Sprintf("empty-%d.cbor", i))
 	}
+	replacementPublication := read("replacement-publication.cbor")
+	replacement, err := DecodePresentation(presentation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement.Chain[1] = read("replacement-link.cbor")
+	replacementPresentation, err := replacement.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replacementPublished bool
 	var mu sync.Mutex
 	var unavailable, omitted, pulls []int
 	resolver := newLoopbackDIDResolver(t, hosts, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +113,8 @@ func TestFederationPublicationCorpus(t *testing.T) {
 			}
 			if slices.Contains(omitted, site) {
 				w.Write(empty[site])
+			} else if site == 1 && replacementPublished {
+				w.Write(replacementPublication)
 			} else {
 				w.Write(published[site])
 			}
@@ -199,6 +214,7 @@ func TestFederationPublicationCorpus(t *testing.T) {
 			}
 			mu.Lock()
 			unavailable, omitted, pulls = step.Unavailable, step.Omitted, nil
+			replacementPublished = step.ReplacementPublished
 			mu.Unlock()
 			clock := func() (uint64, error) { return script.NowMS + step.OffsetMS, nil }
 			var deltas [][]byte
@@ -207,7 +223,11 @@ func TestFederationPublicationCorpus(t *testing.T) {
 				deltas = [][]byte{delta}
 				scopes = []string{"mesh.peer"}
 			}
-			result, err := verifier.VerifyWithCachedPublication(t.Context(), presentation, deltas, sources, cache, clock)
+			candidate := presentation
+			if step.Replacement {
+				candidate = replacementPresentation
+			}
+			result, err := verifier.VerifyWithCachedPublication(t.Context(), candidate, deltas, sources, cache, clock)
 			if !errors.Is(err, want) || (isRevoked && !strings.HasPrefix(err.Error(), revoked)) {
 				t.Fatalf("decision %q: %v", step.Want, err)
 			}

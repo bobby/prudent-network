@@ -15,6 +15,7 @@ import (
 )
 
 const publicationCorpus = "../../../spec/vectors/federation-publication"
+const replacementPublicationOffsetMS = 2_002
 
 var regeneratePublicationCorpus = flag.Bool("regenerate-federation-publication", false, "write shared federation publication fixtures")
 
@@ -81,16 +82,25 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 	if err != nil {
 		t.Fatal(err)
 	}
-	ed, ml, _ := fixtureKeys(t, 0x96)
-	deltaEnvelope, err := cose.Sign(cose.Hybrid44, payload, "capability-delta", nil, ed, ml)
+	deltaCarrier := signPublicationArtifact(t, payload, "capability-delta", 0x96)
+
+	intermediate, err := decodeLoggedHybrid44(rust.Chain[1], maxCarrierCredential)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deltaWire, err := deltaEnvelope.Encode()
+	replacement, err := DecodeXSiteClaim(intermediate.envelope.Payload)
 	if err != nil {
 		t.Fatal(err)
 	}
-	deltaCarrier := loggedFixtureBytes(loggedEnvelope{wire: deltaWire, size: 1})
+	replacement.ID = [16]byte{0x63}
+	replacement.ValidFrom = now + replacementPublicationOffsetMS
+	// The revoked slot remains set in the same signed bucket.
+	replacement.Status.Index = (replacement.Status.Index + 1) % 8
+	payload, err = replacement.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacementCarrier := signPublicationArtifact(t, payload, "x-site-trust", 0x92)
 	artifacts := []artifact{
 		{rust.Member, "member-vc", "did:web:d.example", 0x96},
 		{rust.Chain[0], "x-site-trust", "did:web:a.example", 0x91},
@@ -159,6 +169,7 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 		entries = append(entries, loggedTestArtifact{item.wire, item.purpose, keyset})
 	}
 
+	entries = append(entries, loggedTestArtifact{replacementCarrier, "x-site-trust", keys[replacement.Issuer]})
 	logged, _, receipt, key, note := signedLoggedTestCorpus(t, now, entries)
 	floor := receipt.HeadFloor()
 	floorWire, err := json.MarshalIndent(federationPublicationFloor{
@@ -172,6 +183,15 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 	write("checkpoint.note", note)
 	write("checkpoint-verifier-key.txt", []byte(key+"\n"))
 	write("delta.cbor", logged[5].encode())
+	replacementWire := write("replacement-link.cbor", logged[6].encode())
+	replacementBundle := XSiteTrustBundle{
+		Issuer: replacement.Issuer, PublishedMS: replacement.ValidFrom, TCs: [][]byte{replacementWire},
+	}
+	replacementPublication, err := replacementBundle.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write("replacement-publication.cbor", replacementPublication)
 	presentation := Presentation{
 		Member: write("member.cbor", logged[0].encode()),
 		Groups: [][]byte{write("group.cbor", logged[4].encode())},
@@ -197,6 +217,20 @@ func regenerateFederationPublicationCorpus(t *testing.T, now, statusValidityMS u
 		t.Fatal(err)
 	}
 	return wire, keys
+}
+
+func signPublicationArtifact(t *testing.T, payload []byte, purpose string, seed byte) []byte {
+	t.Helper()
+	ed, ml, _ := fixtureKeys(t, seed)
+	envelope, err := cose.Sign(cose.Hybrid44, payload, purpose, nil, ed, ml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire, err := envelope.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loggedFixtureBytes(loggedEnvelope{wire: wire, size: 1})
 }
 
 func publicationStatusReference(t *testing.T, purpose string, payload []byte) StatusReference {

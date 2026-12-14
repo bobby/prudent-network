@@ -59,6 +59,10 @@ struct Decision {
     revoked: Vec<usize>,
     #[serde(default)]
     clear: Vec<usize>,
+    #[serde(default)]
+    replacement_published: bool,
+    #[serde(default)]
+    replacement: bool,
 }
 
 #[derive(Deserialize)]
@@ -76,12 +80,14 @@ struct NetworkStep {
     unavailable: Vec<usize>,
     omitted: Vec<usize>,
     pulls: Vec<usize>,
+    replacement_published: bool,
 }
 
 struct FixturePublicationSource {
     issuers: [DidUri; 3],
     published: [XSiteTrustBundle; 3],
     empty: [XSiteTrustBundle; 3],
+    replacement: XSiteTrustBundle,
     step: Arc<Mutex<NetworkStep>>,
 }
 
@@ -99,6 +105,8 @@ impl BundleFetcher for FixturePublicationSource {
         }
         let bundle = if step.omitted.contains(&site) {
             &self.empty[site]
+        } else if site == 1 && step.replacement_published {
+            &self.replacement
         } else {
             &self.published[site]
         };
@@ -220,6 +228,7 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
             ],
             published: std::array::from_fn(|i| bundle(&format!("published-{i}.cbor"))),
             empty: std::array::from_fn(|i| bundle(&format!("empty-{i}.cbor"))),
+            replacement: bundle("replacement-publication.cbor"),
             step: step.clone(),
         };
         PublicationCache::new(fetcher, corpus.publication_age_ms).unwrap()
@@ -227,6 +236,7 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
     let mut cache = build_cache();
     let mut deadline = corpus.now_ms + corpus.status_validity_ms;
     let delta = logged("delta.cbor");
+    let replacement_link = ChainLink::new(logged("replacement-link.cbor"));
     for decision in corpus.decisions {
         if decision.reset {
             (source, verifier) = build_verifier();
@@ -243,11 +253,15 @@ async fn rust_matches_the_shared_federation_publication_corpus() {
             unavailable: decision.unavailable,
             omitted: decision.omitted,
             pulls: Vec::new(),
+            replacement_published: decision.replacement_published,
         };
         let mut input = input.clone();
         input.time = FixedClock::new(corpus.now_ms + decision.offset_ms).decision();
         if decision.delta {
             input.evidence.active_deltas.push(delta.clone());
+        }
+        if decision.replacement {
+            input.evidence.chain[1] = replacement_link.clone();
         }
         let actual = verifier.verify_with_cached_publication(input, &cache).await;
         match (&actual, decision.want.as_str()) {

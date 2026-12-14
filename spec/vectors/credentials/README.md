@@ -1,3 +1,25 @@
+# Primary credential conformance
+
+Rust and Go reproduce the signed bytes of the 40 positive claims and check
+all 12 negative claims. The Rust conformance suite compares the registered
+fixture paths with the CBOR files in both directories. Add new claims to both
+suites when extending this corpus.
+
+| Claim | Positive | Locked rejection cases |
+| --- | ---: | --- |
+| Member VC | 10 | Stripped signature, expired interval, mismatched thumbprint, missing bucket number |
+| Cross-Site Trust | 10 | Stripped signature, scope beyond its parent, missing bucket number |
+| Federation Group | 5 | Expired interval, missing status reference, missing bucket number |
+| Capability Delta | 5 | Missing status reference, missing bucket number |
+| Re-Affirmation Credential | 5 | Covered by the separate reaffirmation corpus |
+| Offline Credential Offer | 5 | Replay and supervised restoration exercised below |
+
+The Admission integration suite checks the exact expired Member and Group
+fixtures through the production verifier and the exact out-of-scope link
+through the production chain walker. The
+[shared federation publication corpus](../federation-publication/README.md)
+covers authorization, outage, capability changes, status renewal and expiry,
+revocation, and restoration with a replacement link.
 
 ## Durable offline offer claim
 
