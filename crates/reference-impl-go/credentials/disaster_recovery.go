@@ -21,12 +21,18 @@ type DisasterLogFloor struct {
 // authorization or accepting state from a different Site or round.
 func VerifyDisasterLogPrefix(records [][]byte, site string, keys KeySet, round [8]byte,
 	floor DisasterLogFloor) (DisasterLogFloor, error) {
+	if _, err := verifyDisasterRoundLog(records, site, keys, round); err != nil {
+		return DisasterLogFloor{}, err
+	}
+	return checkDisasterFingerprint(records, site, keys, round, floor)
+}
+
+// Call only on original signed records already authenticated as a round.
+func checkDisasterFingerprint(records [][]byte, site string, keys KeySet, round [8]byte,
+	floor DisasterLogFloor) (DisasterLogFloor, error) {
 	count := uint64(len(records))
 	if floor.Count > count || (floor.Count == 0 && floor != (DisasterLogFloor{})) {
 		return DisasterLogFloor{}, ErrDisasterLogFloor
-	}
-	if _, err := verifyDisasterRoundLog(records, site, keys, round); err != nil {
-		return DisasterLogFloor{}, err
 	}
 	if count == 0 {
 		return DisasterLogFloor{}, nil

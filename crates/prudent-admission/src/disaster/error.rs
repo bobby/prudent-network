@@ -54,7 +54,6 @@ pub enum DisasterIssuerError {
     #[error("disaster log database does not match its configuration or schema")]
     LogFormat,
 
-    #[cfg(feature = "durable-status")]
     #[error("disaster log does not contain the exact retained prefix")]
     LogFloor,
 

@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::credentials::DidUri;
 use prudent_core::disaster::{
@@ -18,6 +19,7 @@ use prudent_core::identity::{KeySetBytes, SecretKeyBundle};
 
 use super::error::DisasterIssuerError;
 use super::log::DisasterLog;
+use super::recovery::{DisasterLogFingerprint, DisasterLogFloor, RetainedDisasterRound};
 
 /// Assemble the closed disaster log into a hybrid-signed
 /// [`DisasterBatch`].
@@ -102,6 +104,62 @@ pub fn verify_logged_batch(
         cache,
         now_secs,
     )?;
+    verify_batch_records(logged, site)
+}
+
+/// Reconcile a logged round against the original, independently retained
+/// prefix. Return the verified batch and the full history floor to retain.
+/// The original checkpoint deadline bounds the entire decision interval.
+pub fn reconcile_logged_batch(
+    logged: &prudent_core::transparency::LoggedEnvelope44,
+    site: &crate::verifier::TrustedRoot,
+    retained: RetainedDisasterRound,
+    log: crate::transparency::LogId,
+    cache: &dyn crate::transparency::STHCache,
+    time: DecisionTime,
+) -> Result<(DisasterBatch, DisasterLogFloor), DisasterIssuerError> {
+    retained.floor.validate()?;
+    if retained.floor.record_count == 0 {
+        return Err(DisasterIssuerError::LogFloor);
+    }
+    let now = time.interval()?;
+    let deadline = crate::transparency::content::logged_hybrid44_deadline(
+        logged,
+        prudent_core::codec::CosePurpose::DisasterBatch,
+        &site.root_pubkeys,
+        log,
+        cache,
+        now.earliest_ms() / 1_000,
+    )?;
+    time.check_interval_until(deadline)?;
+    let batch = verify_batch_records(logged, site)?;
+    if batch.round_id != retained.round_id || batch.log_entries.len() < retained.floor.record_count
+    {
+        return Err(DisasterIssuerError::LogFloor);
+    }
+    let thumbprint = *site
+        .root_pubkeys
+        .thumbprint()
+        .map_err(prudent_core::disaster::DisasterError::SubjectKeyset)?
+        .as_bytes();
+    let mut fingerprint = DisasterLogFingerprint::new(&site.site, thumbprint, batch.round_id);
+    for record in &batch.log_entries {
+        fingerprint.append(record.as_bytes());
+        fingerprint.check_at(retained.floor)?;
+    }
+    let now = time.check_interval_until(deadline)?;
+    if now.earliest_ms() < batch.round_closed_at {
+        return Err(DisasterIssuerError::Audit(
+            "signed round close is in the future",
+        ));
+    }
+    Ok((batch, fingerprint.floor()))
+}
+
+fn verify_batch_records(
+    logged: &prudent_core::transparency::LoggedEnvelope44,
+    site: &crate::verifier::TrustedRoot,
+) -> Result<DisasterBatch, DisasterIssuerError> {
     let batch = DisasterBatch::decode_from_envelope(&logged.envelope)?;
     if batch.site_did != site.site || batch.round_opened_at > batch.round_closed_at {
         return Err(DisasterIssuerError::Audit(

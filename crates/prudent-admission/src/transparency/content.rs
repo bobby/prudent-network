@@ -191,14 +191,24 @@ pub fn verify_logged_hybrid44(
     cache: &dyn super::STHCache,
     now_secs: u64,
 ) -> Result<(), ContentLogError> {
+    logged_hybrid44_deadline(logged, purpose, issuer, log, cache, now_secs).map(|_| ())
+}
+
+pub(crate) fn logged_hybrid44_deadline(
+    logged: &prudent_core::transparency::LoggedEnvelope44,
+    purpose: prudent_core::codec::CosePurpose,
+    issuer: &prudent_core::identity::KeySetBytes,
+    log: LogId,
+    cache: &dyn super::STHCache,
+    now_secs: u64,
+) -> Result<u64, ContentLogError> {
     use prudent_core::transparency::{LoggedEnvelope44, MAX_LOGGED_ENVELOPE_BYTES};
     let logged = LoggedEnvelope44::decode_with_limit(&logged.encode()?, MAX_LOGGED_ENVELOPE_BYTES)?;
     logged
         .envelope
         .verify_bytes(purpose, &issuer.ed25519, &issuer.mldsa)?;
     let leaf = logged.expected_leaf(purpose, issuer, &log.0)?;
-    verify_receipt_at(cache, log, &leaf, &logged.receipt.inclusion, now_secs)?;
-    Ok(())
+    verify_receipt_at(cache, log, &leaf, &logged.receipt.inclusion, now_secs)
 }
 
 /// Authenticate the receipt's checkpoint through the configured cache, then

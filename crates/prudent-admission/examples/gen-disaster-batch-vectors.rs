@@ -39,6 +39,8 @@ fn sign_batch(batch: &DisasterBatch, root: &SecretKeyBundle) -> HybridEnvelope44
 }
 
 fn round(entries: Vec<DisasterLogEntry>, root: &SecretKeyBundle) -> DisasterBatch {
+    let round_opened_at = entries.first().unwrap().timestamp;
+    let round_closed_at = entries.last().unwrap().timestamp;
     let mut head = DisasterLogEntry::genesis_prev_hash();
     let mut records = Vec::new();
     for (seq, mut entry) in entries.into_iter().enumerate() {
@@ -51,8 +53,8 @@ fn round(entries: Vec<DisasterLogEntry>, root: &SecretKeyBundle) -> DisasterBatc
     DisasterBatch {
         site_did: DidUri::new("did:web:site.example").unwrap(),
         round_id: [0xAA; 8],
-        round_opened_at: NOW - 100,
-        round_closed_at: NOW + 100,
+        round_opened_at,
+        round_closed_at,
         log_entries: records,
         log_head_hash: head,
     }
@@ -90,7 +92,7 @@ fn main() {
         &root,
     );
     #[cfg(all(feature = "durable-status", unix))]
-    emit_prefix_floors(&dir, &good, &KeySetBytes::from(&keys));
+    let floors = emit_prefix_floors(&dir, &good, &KeySetBytes::from(&keys));
     let log = InMemoryDisasterLog::new();
     for record in &good.log_entries {
         log.append_with_links(&mut |_, _, _| {
@@ -120,6 +122,10 @@ fn main() {
     let (_, signed) = sign_entry(entry, &root.ed25519).unwrap();
     unlinked.log_entries[2] = DisasterLogRecord::from_envelope(&signed).unwrap();
 
+    let mut competing_open = opening.entry().clone();
+    competing_open.timestamp -= 1;
+    let competing = round(vec![competing_open, issue.clone(), close.clone()], &root);
+
     let mut unchecked = issue.decode_issuance().unwrap();
     unchecked.site_root_sig = None;
     let unsigned = round(
@@ -140,6 +146,7 @@ fn main() {
         ("duplicate-issuance", sign_batch(&duplicate, &root)),
         ("broken-link", sign_batch(&unlinked, &root)),
         ("missing-countersignature", sign_batch(&unsigned, &root)),
+        ("competing-round", sign_batch(&competing, &root)),
     ];
     let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
     let key_name = KeyName::new(LOG_KEY_NAME.to_owned()).unwrap();
@@ -190,7 +197,20 @@ fn main() {
     for (i, (name, mut item)) in logged.into_iter().enumerate() {
         item.receipt = submitter.proof_at_latest(i as u64).unwrap();
         let result = verify_logged_batch(&item, &trusted, pin.id(), &cache, NOW / 1000);
+        #[cfg(all(feature = "durable-status", unix))]
+        if matches!(name, "round" | "competing-round") {
+            check_reconciliation(
+                name,
+                &item,
+                &trusted,
+                pin.id(),
+                &cache,
+                good.round_id,
+                &floors,
+            );
+        }
         match name {
+            "competing-round" => assert_eq!(result.unwrap(), competing),
             "round" => {
                 assert_eq!(result.unwrap(), good);
                 let mut bad_receipt = item.clone();
@@ -222,7 +242,11 @@ fn main() {
 }
 
 #[cfg(all(feature = "durable-status", unix))]
-fn emit_prefix_floors(dir: &Path, batch: &DisasterBatch, keys: &KeySetBytes) {
+fn emit_prefix_floors(
+    dir: &Path,
+    batch: &DisasterBatch,
+    keys: &KeySetBytes,
+) -> Vec<prudent_admission::disaster::DisasterLogFloor> {
     use prudent_admission::disaster::{DisasterLogFloor, SqliteDisasterLog};
 
     let protected = tempfile::tempdir().unwrap();
@@ -245,7 +269,7 @@ fn emit_prefix_floors(dir: &Path, batch: &DisasterBatch, keys: &KeySetBytes) {
         floors.push(store.recovery_floor().unwrap());
     }
     let mut text = String::new();
-    for floor in floors {
+    for floor in &floors {
         use std::fmt::Write as _;
 
         write!(&mut text, "{} ", floor.record_count).unwrap();
@@ -255,4 +279,67 @@ fn emit_prefix_floors(dir: &Path, batch: &DisasterBatch, keys: &KeySetBytes) {
         text.push('\n');
     }
     fs::write(dir.join("recovery-floors.txt"), text).unwrap();
+    floors
+}
+
+#[cfg(all(feature = "durable-status", unix))]
+fn check_reconciliation(
+    name: &str,
+    item: &prudent_core::transparency::LoggedEnvelope44,
+    trusted: &TrustedRoot,
+    log: prudent_admission::transparency::LogId,
+    cache: &MemorySTHCache,
+    round_id: [u8; 8],
+    floors: &[prudent_admission::disaster::DisasterLogFloor],
+) {
+    use prudent_admission::disaster::{reconcile_logged_batch, RetainedDisasterRound};
+    use prudent_core::clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct FixedInterval(TimeInterval);
+    impl IntervalClock for FixedInterval {
+        fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+            Ok(self.0)
+        }
+    }
+    let reconcile = |round_id, floor, earliest, latest| {
+        let bounds = TimeInterval::new(earliest, latest).unwrap();
+        reconcile_logged_batch(
+            item,
+            trusted,
+            RetainedDisasterRound { round_id, floor },
+            log,
+            cache,
+            DecisionTime::from_interval_clock(Arc::new(FixedInterval(bounds))),
+        )
+    };
+    let result = reconcile(round_id, floors[1], NOW + 100, NOW + 200);
+    if name == "competing-round" {
+        assert!(matches!(result, Err(DisasterIssuerError::LogFloor)));
+        return;
+    }
+    assert_eq!(result.unwrap().1, floors[3]);
+    assert_eq!(
+        reconcile(round_id, floors[3], NOW + 100, NOW + 200)
+            .unwrap()
+            .1,
+        floors[3]
+    );
+    assert!(matches!(
+        reconcile(round_id, floors[0], NOW + 100, NOW + 200),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+    assert!(matches!(
+        reconcile([0xBB; 8], floors[1], NOW + 100, NOW + 200),
+        Err(DisasterIssuerError::LogFloor)
+    ));
+    assert!(matches!(
+        reconcile(round_id, floors[1], NOW + 99, NOW + 200),
+        Err(DisasterIssuerError::Audit(_))
+    ));
+    assert!(matches!(
+        reconcile(round_id, floors[1], NOW + 100, NOW + 86_400_000),
+        Err(DisasterIssuerError::Time(DecisionTimeError::Expired { .. }))
+    ));
 }

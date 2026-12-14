@@ -22,6 +22,17 @@ initial provisioning. A floor can only detect loss or replacement through the
 last independently recorded prefix. The operating procedure must retain new
 floors outside the database backup to extend that protection.
 
+When reconciling a received batch, the auditor selects the expected round
+and a nonempty retained prefix for the pinned Site. Both the private
+inclusion receipt and the full signed round must verify. The batch must
+contain the same original signed records through the retained count, even
+when a different history also has a valid receipt. The round's close must
+have occurred at the earliest bound of the decision interval, and the
+original checkpoint deadline must follow the latest bound. The caller can
+retain the returned full floor after success. An exact replay yields the
+same floor. A conflict leaves the retained floor in force and requires
+operator review before changing it.
+
 The log holds private membership information. Operators keep it on the
 protected local filesystem and share complete records only with authorized
 auditors. Clock continuity, Site authorization to activate a disaster round and

@@ -885,6 +885,12 @@ DisasterBatch = {
 
 The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate the original entry signatures and the hash chain. A batch starts with one open record and ends with one close record, both with empty payloads. The timestamps must be nondecreasing. Each intervening entry must contain a canonical, Site-countersigned authorization with a unique issuance ID, the same Site and round, and a record timestamp within the authorization window. Officer changes require a separate round until roster history can be authenticated. Audit inclusion leaves credential validity and issuance authority subject to the original authorization checks. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
 
+An auditor reconciling against retained records pins the expected Site,
+round, and nonempty prefix fingerprint. A validly logged competing history
+fails reconciliation if its original signed records differ within that
+prefix. Both bounds of the decision interval must support the completed
+round and the freshness of the checkpoint that authenticates it.
+
 ### 8.5 What we explicitly do not promise
 
 **No coordinated partition-mode root rotation.** If a Site root is compromised during partition, the federation accepts the loss until recovery; the transparency log provides the audit trail. This is a known limitation, documented honestly.

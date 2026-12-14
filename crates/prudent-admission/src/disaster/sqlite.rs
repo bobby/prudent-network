@@ -11,7 +11,6 @@ use prudent_core::{
     },
 };
 use rusqlite::{params, Connection, TransactionBehavior};
-use sha2::{Digest, Sha256};
 
 use crate::verifier::{
     status_history::{blob, durability, initialize_database, open_database, sync_new_database},
@@ -21,37 +20,13 @@ use crate::verifier::{
 use super::{
     batch::verify_logged_issuance,
     log::{BuildLogEntry, RoundLog, SignedLogEntry},
+    recovery::{DisasterLogFingerprint, DisasterLogFloor},
     DisasterIssuerError, DisasterLog,
 };
 
 const SCHEMA: &str = include_str!("../../../../spec/local/disaster-log.sql");
 const APP_ID: i64 = 0x5044_5231;
 const MAX_RECORD_BYTES: usize = MAX_DISASTER_LOG_ENTRY_PAYLOAD + 256;
-
-/// Independently retained identity of an exact signed log prefix.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DisasterLogFloor {
-    pub record_count: usize,
-    pub fingerprint: [u8; 32],
-}
-
-impl DisasterLogFloor {
-    /// The floor for a newly provisioned round.
-    pub const EMPTY: Self = Self {
-        record_count: 0,
-        fingerprint: [0; 32],
-    };
-
-    fn for_prefix(count: usize, digest: &Sha256) -> Self {
-        if count == 0 {
-            return Self::EMPTY;
-        }
-        Self {
-            record_count: count,
-            fingerprint: digest.clone().finalize().into(),
-        }
-    }
-}
 
 struct Store {
     connection: Connection,
@@ -127,8 +102,8 @@ impl SqliteDisasterLog {
         if site != pin.root.site.as_str() || thumbprint != pin.thumbprint || round != round_id {
             return Err(DisasterIssuerError::LogFormat);
         }
-        let (state, digest) = pin.read_round(&tx, floor)?;
-        let floor = DisasterLogFloor::for_prefix(state.entries.len(), &digest);
+        let (_, fingerprint) = pin.read_round(&tx, floor)?;
+        let floor = fingerprint.floor();
         tx.commit()?;
         Ok(Self {
             pin,
@@ -160,8 +135,8 @@ impl SqliteDisasterLog {
         let tx = store
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
-        let (state, digest) = self.pin.read_round(&tx, floor)?;
-        let floor = DisasterLogFloor::for_prefix(state.entries.len(), &digest);
+        let (state, fingerprint) = self.pin.read_round(&tx, floor)?;
+        let floor = fingerprint.floor();
         tx.commit()?;
         store.floor = floor;
         Ok(result(state, floor))
@@ -188,7 +163,7 @@ impl DisasterLog for SqliteDisasterLog {
         let tx = store
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mut state, mut digest) = self.pin.read_round(&tx, floor)?;
+        let (mut state, mut fingerprint) = self.pin.read_round(&tx, floor)?;
         let (entry, envelope) = state.build(builder)?;
         let record = DisasterLogRecord::from_envelope(&envelope)?;
         if record.entry() != &entry {
@@ -200,12 +175,12 @@ impl DisasterLog for SqliteDisasterLog {
             "INSERT INTO prudent_disaster_records (sequence, envelope) VALUES (?1, ?2)",
             params![seq as i64, record.as_bytes()],
         )?;
-        hash_record(&mut digest, record.as_bytes());
+        fingerprint.append(record.as_bytes());
         if let Err(error) = tx.commit() {
             store.poisoned = true;
             return Err(error.into());
         }
-        store.floor = DisasterLogFloor::for_prefix(state.entries.len(), &digest);
+        store.floor = fingerprint.floor();
         Ok(seq)
     }
 
@@ -235,17 +210,10 @@ impl RoundPin {
         &self,
         conn: &Connection,
         floor: DisasterLogFloor,
-    ) -> Result<(RoundLog, Sha256), DisasterIssuerError> {
-        if floor.record_count > MAX_LOG_ENTRIES_PER_BATCH
-            || (floor.record_count == 0 && floor != DisasterLogFloor::EMPTY)
-        {
-            return Err(DisasterIssuerError::LogFloor);
-        }
-        let mut digest = Sha256::new();
-        digest.update(b"prudent-disaster-log-recovery-v1\0");
-        digest.update(self.thumbprint);
-        digest.update(self.round_id);
-        hash_record(&mut digest, self.root.site.as_str().as_bytes());
+    ) -> Result<(RoundLog, DisasterLogFingerprint), DisasterIssuerError> {
+        floor.validate()?;
+        let mut fingerprint =
+            DisasterLogFingerprint::new(&self.root.site, self.thumbprint, self.round_id);
         let mut state = RoundLog::default();
 
         let mut statement = conn.prepare(
@@ -263,17 +231,13 @@ impl RoundPin {
             }
             self.verify_record(&state, &record)?;
             state.push((record.entry().clone(), record.envelope().clone()))?;
-            hash_record(&mut digest, &bytes);
-            if state.entries.len() == floor.record_count
-                && DisasterLogFloor::for_prefix(state.entries.len(), &digest) != floor
-            {
-                return Err(DisasterIssuerError::LogFloor);
-            }
+            fingerprint.append(&bytes);
+            fingerprint.check_at(floor)?;
         }
         if state.entries.len() < floor.record_count {
             return Err(DisasterIssuerError::LogFloor);
         }
-        Ok((state, digest))
+        Ok((state, fingerprint))
     }
 
     fn verify_record(
@@ -313,11 +277,6 @@ impl RoundPin {
         }
         Ok(())
     }
-}
-
-fn hash_record(digest: &mut Sha256, bytes: &[u8]) {
-    digest.update((bytes.len() as u64).to_be_bytes());
-    digest.update(bytes);
 }
 
 fn validate_schema(conn: &Connection) -> Result<(), DisasterIssuerError> {

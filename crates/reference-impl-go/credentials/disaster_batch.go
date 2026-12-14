@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -116,6 +117,39 @@ func VerifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log Creden
 		return DisasterBatch{}, err
 	}
 	return batch, nil
+}
+
+// RetainedDisasterRound names the original round and its independently saved prefix.
+type RetainedDisasterRound struct {
+	Round [8]byte
+	Floor DisasterLogFloor
+}
+
+// ReconcileLoggedDisasterBatch also requires the exact retained round and
+// prefix. The verified checkpoint must remain current at both time bounds.
+func ReconcileLoggedDisasterBatch(wire []byte, site string, keys KeySet, retained RetainedDisasterRound,
+	log CredentialLogPin, receipt transparency.CheckpointReceipt, now roughtime.Interval) (DisasterBatch, DisasterLogFloor, error) {
+	if retained.Floor.Count == 0 {
+		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterLogFloor
+	}
+	if now.EarliestMS > now.LatestMS || !receipt.ValidAt(now.LatestMS) {
+		return DisasterBatch{}, DisasterLogFloor{}, ErrTime
+	}
+	batch, err := VerifyLoggedDisasterBatch(wire, site, keys, log, receipt, now.EarliestMS)
+	if err != nil {
+		return DisasterBatch{}, DisasterLogFloor{}, err
+	}
+	if batch.Round != retained.Round {
+		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterLogFloor
+	}
+	floor, err := checkDisasterFingerprint(batch.records, site, keys, batch.Round, retained.Floor)
+	if err != nil {
+		return DisasterBatch{}, DisasterLogFloor{}, err
+	}
+	if now.EarliestMS < batch.Closed {
+		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterBatch
+	}
+	return batch, floor, nil
 }
 
 func (batch *DisasterBatch) verifyEntries(keys KeySet) error {

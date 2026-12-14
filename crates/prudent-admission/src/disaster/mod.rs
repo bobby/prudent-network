@@ -48,15 +48,17 @@ pub mod batch;
 pub mod error;
 pub mod issuer;
 pub mod log;
+mod recovery;
 #[cfg(feature = "durable-status")]
 mod sqlite;
 pub mod verify;
 
-pub use batch::{build_batch, verify_logged_batch};
+pub use batch::{build_batch, reconcile_logged_batch, verify_logged_batch};
 pub use error::DisasterIssuerError;
 pub use issuer::DisasterIssuer;
 pub use log::{DisasterLog, InMemoryDisasterLog};
+pub use recovery::{DisasterLogFloor, RetainedDisasterRound};
 pub use verify::VerifiedDisasterClaim;
 
 #[cfg(feature = "durable-status")]
-pub use sqlite::{DisasterLogFloor, SqliteDisasterLog};
+pub use sqlite::SqliteDisasterLog;

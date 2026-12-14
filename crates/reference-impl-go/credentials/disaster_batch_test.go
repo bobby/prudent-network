@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
@@ -78,7 +79,7 @@ func TestIndependentDisasterBatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	names := []string{"round", "wrong-head", "duplicate-issuance", "broken-link", "missing-countersignature"}
+	names := []string{"round", "wrong-head", "duplicate-issuance", "broken-link", "missing-countersignature", "competing-round"}
 	var hashes []tlog.Hash
 	reader := tlog.HashReaderFunc(func(indices []int64) ([]tlog.Hash, error) {
 		values := make([]tlog.Hash, len(indices))
@@ -149,6 +150,10 @@ func TestIndependentDisasterBatch(t *testing.T) {
 		}
 		verified, err := VerifyLoggedDisasterBatch(wire, site, rootKeys, policy, checkpoint.Receipt(), now)
 		switch name {
+		case "competing-round":
+			if err != nil || verified.Round != roundID {
+				t.Fatalf("competing batch should authenticate as a standalone receipt: %v", err)
+			}
 		case "round":
 			wantID := [16]byte(bytes.Repeat([]byte{0x55}, 16))
 			if err != nil || verified.Round != roundID || len(verified.IssuanceIDs) != 1 || verified.IssuanceIDs[0] != wantID {
@@ -158,6 +163,39 @@ func TestIndependentDisasterBatch(t *testing.T) {
 			if !errors.Is(err, ErrDisasterBatch) {
 				t.Fatalf("%s: got %v, want %v", name, err, ErrDisasterBatch)
 			}
+		}
+	}
+	floors := readDisasterRecoveryFloors(t)
+	reconcile := func(name string, round [8]byte, floor DisasterLogFloor, earliest, latest uint64) (DisasterLogFloor, error) {
+		t.Helper()
+		_, current, err := ReconcileLoggedDisasterBatch(
+			read("disaster-batch", name+".cbor"), site, rootKeys,
+			RetainedDisasterRound{Round: round, Floor: floor},
+			policy, checkpoint.Receipt(),
+			roughtime.Interval{EarliestMS: earliest, LatestMS: latest},
+		)
+		return current, err
+	}
+	for _, floor := range []DisasterLogFloor{floors[1], floors[3]} {
+		if final, err := reconcile("round", roundID, floor, now+100, now+200); err != nil || final != floors[3] {
+			t.Fatalf("authentic continuation or replay: floor %d, err %v", final.Count, err)
+		}
+	}
+	for _, c := range []struct {
+		name   string
+		round  [8]byte
+		floor  DisasterLogFloor
+		bounds [2]uint64
+		want   error
+	}{
+		{"competing-round", roundID, floors[1], [2]uint64{now + 100, now + 200}, ErrDisasterLogFloor},
+		{"round", [8]byte{0xBB}, floors[1], [2]uint64{now + 100, now + 200}, ErrDisasterLogFloor},
+		{"round", roundID, floors[0], [2]uint64{now + 100, now + 200}, ErrDisasterLogFloor},
+		{"round", roundID, floors[1], [2]uint64{now + 99, now + 200}, ErrDisasterBatch},
+		{"round", roundID, floors[1], [2]uint64{now + 100, now + 86_400_000}, ErrTime},
+	} {
+		if _, err := reconcile(c.name, c.round, c.floor, c.bounds[0], c.bounds[1]); !errors.Is(err, c.want) {
+			t.Fatalf("%s reconciliation with bounds %v: got %v, want %v", c.name, c.bounds, err, c.want)
 		}
 	}
 	if _, err := VerifyLoggedDisasterBatch(
