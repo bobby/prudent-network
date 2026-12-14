@@ -170,15 +170,17 @@ jobs:
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
-      - name: Verify and regenerate the Site discovery, root pin, and status index fixtures
+      - name: Verify and regenerate the Site discovery, root pin, and status fixtures
         run: |
           cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
           cargo test --locked -p prudent-admission --test did_document_signature_vectors
           cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
+          cargo test --locked -p prudent-admission --test admission_snapshot_vectors
           cargo test --locked -p prudent-mesh --test site_root_pin_vectors
           go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
-            -run '^Test(XSiteTrustBundle|DIDDocumentSignature|SiteRootPin|StatusSnapshot)Vectors$' \
-            -args -regenerate-trust-bundle -regenerate-did-companion -regenerate-site-root-pin -regenerate-status-index
+            -run '^Test(XSiteTrustBundle|DIDDocumentSignature|SiteRootPin|StatusSnapshot|AdmissionSnapshot)Vectors$' \
+            -args -regenerate-trust-bundle -regenerate-did-companion -regenerate-site-root-pin \
+            -regenerate-status-index -regenerate-admission-snapshot
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:
@@ -219,6 +221,17 @@ jobs:
               exit 1
             fi
           done
+      - name: Independent CDDL validates local admission snapshots
+        working-directory: dev/cddl-oracle
+        run: |
+          schema=../../spec/cddl/admission/admission-snapshot.cddl
+          corpus=../../spec/vectors/admission-snapshot
+          for name in empty revoked ambiguous-url; do
+            bundle exec cddl "$schema" validate "$corpus/$name.cbor"
+          done
+          if bundle exec cddl "$schema" validate "$corpus/negative/extra-entry-field.cbor"; then
+            exit 1
+          fi
       - name: Independent CDDL validates Site root transition claims
         working-directory: dev/cddl-oracle
         run: |
