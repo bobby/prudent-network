@@ -398,26 +398,16 @@ mod tests {
     }
 
     #[cfg(not(madsim))]
-    #[tokio::test]
-    async fn fetches_only_bounded_site_documents_and_current_bundle_publications() {
-        use crate::discovery::{BundleFetcher, DiscoveryError, HttpsBundleFetcher};
-        use prudent_core::credentials::{DidUri, XSiteTrustBundle};
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn local_site_tls(
+        host: &str,
+    ) -> (
+        DidResolver,
+        tokio::net::TcpListener,
+        tokio_rustls::TlsAcceptor,
+    ) {
         use tokio::net::TcpListener;
 
-        const HOST: &str = "site-a.example";
-        const DID: &str = "did:web:site-a.example";
-        const DID_PATH: &[u8] = b"GET /.well-known/did.json HTTP/1.1";
-        const BUNDLE_PATH: &[u8] = b"GET /trust.cbor HTTP/1.1";
-        const VALID_BODY: &[u8] =
-            include_bytes!("../../../../spec/vectors/did-document-signature/did.json");
-        const PUBLISHED: &[u8] =
-            include_bytes!("../../../../spec/vectors/x-site-trust-bundle/issued-link.cbor");
-        const EMPTY: &[u8] =
-            include_bytes!("../../../../spec/vectors/x-site-trust-bundle/empty.cbor");
-        const LINK: &[u8] =
-            include_bytes!("../../../../spec/vectors/credentials/positive/x-site-tc-001.cbor");
-        let key = rcgen::generate_simple_self_signed(vec![HOST.to_owned()]).unwrap();
+        let key = rcgen::generate_simple_self_signed(vec![host.to_owned()]).unwrap();
         let pin = reqwest::Certificate::from_der(key.cert.der()).unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::aws_lc_rs::default_provider(),
@@ -433,16 +423,68 @@ mod tests {
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let mut resolver = DidResolver::new().unwrap();
+        resolver.client = DidResolver::client_builder(DEFAULT_FETCH_TIMEOUT)
+            .no_proxy()
+            .resolve(host, address)
+            .tls_certs_only([pin])
+            .build()
+            .unwrap();
+        (resolver, listener, acceptor)
+    }
 
-        let body_response = |body: &[u8]| {
-            let mut response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            )
-            .into_bytes();
-            response.extend_from_slice(body);
-            response
-        };
+    #[cfg(not(madsim))]
+    fn http_response(body: &[u8]) -> Vec<u8> {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    #[cfg(not(madsim))]
+    async fn serve_response(
+        listener: &tokio::net::TcpListener,
+        acceptor: &tokio_rustls::TlsAcceptor,
+        path: &[u8],
+        response: &[u8],
+    ) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut stream = acceptor.accept(tcp).await.unwrap();
+        let mut request = Vec::new();
+        while !request.ends_with(b"\r\n\r\n") {
+            assert!(request.len() < 2048);
+            request.push(stream.read_u8().await.unwrap());
+        }
+        assert!(request.starts_with(path));
+        let _ = stream.write_all(response).await;
+        let _ = stream.shutdown().await;
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn fetches_only_bounded_site_documents_and_current_bundle_publications() {
+        use crate::discovery::{BundleFetcher, DiscoveryError, HttpsBundleFetcher};
+        use prudent_core::credentials::{DidUri, XSiteTrustBundle};
+
+        const HOST: &str = "site-a.example";
+        const DID: &str = "did:web:site-a.example";
+        const DID_PATH: &[u8] = b"GET /.well-known/did.json HTTP/1.1";
+        const BUNDLE_PATH: &[u8] = b"GET /trust.cbor HTTP/1.1";
+        const VALID_BODY: &[u8] =
+            include_bytes!("../../../../spec/vectors/did-document-signature/did.json");
+        const PUBLISHED: &[u8] =
+            include_bytes!("../../../../spec/vectors/x-site-trust-bundle/issued-link.cbor");
+        const EMPTY: &[u8] =
+            include_bytes!("../../../../spec/vectors/x-site-trust-bundle/empty.cbor");
+        const LINK: &[u8] =
+            include_bytes!("../../../../spec/vectors/credentials/positive/x-site-tc-001.cbor");
+        let (resolver, listener, acceptor) = local_site_tls(HOST).await;
+
         let oversized = |limit: usize| {
             let mut response = format!(
                 "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
@@ -461,40 +503,24 @@ mod tests {
             for (path, response) in [
                 (
                     DID_PATH,
-                    body_response(br#"{"id":"did:web:other.example"}"#),
+                    http_response(br#"{"id":"did:web:other.example"}"#),
                 ),
                 (DID_PATH, redirect()),
                 (DID_PATH, oversized(MAX_DID_DOCUMENT_BYTES)),
-                (DID_PATH, body_response(VALID_BODY)),
-                (BUNDLE_PATH, body_response(&wrong.encode_payload())),
+                (DID_PATH, http_response(VALID_BODY)),
+                (BUNDLE_PATH, http_response(&wrong.encode_payload())),
                 (BUNDLE_PATH, redirect()),
                 (
                     BUNDLE_PATH,
                     oversized(prudent_core::credentials::x_site_trust_bundle::MAX_BUNDLE_PAYLOAD),
                 ),
-                (BUNDLE_PATH, body_response(PUBLISHED)),
-                (BUNDLE_PATH, body_response(EMPTY)),
+                (BUNDLE_PATH, http_response(PUBLISHED)),
+                (BUNDLE_PATH, http_response(EMPTY)),
             ] {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let mut stream = acceptor.accept(tcp).await.unwrap();
-                let mut request = Vec::new();
-                while !request.ends_with(b"\r\n\r\n") {
-                    assert!(request.len() < 2048);
-                    request.push(stream.read_u8().await.unwrap());
-                }
-                assert!(request.starts_with(path));
-                let _ = stream.write_all(&response).await;
-                let _ = stream.shutdown().await;
+                serve_response(&listener, &acceptor, path, &response).await;
             }
         });
 
-        let mut resolver = DidResolver::new().unwrap();
-        resolver.client = DidResolver::client_builder(DEFAULT_FETCH_TIMEOUT)
-            .no_proxy()
-            .resolve(HOST, address)
-            .tls_certs_only([pin])
-            .build()
-            .unwrap();
         assert!(matches!(
             resolver.resolve(DID).await,
             Err(ResolverError::DocumentIdMismatch)
@@ -536,6 +562,215 @@ mod tests {
         assert!(fetcher.confirm_published(&did, LINK).await.unwrap());
         assert!(!fetcher.confirm_published(&did, LINK).await.unwrap());
         server.await.unwrap();
+    }
+
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn live_https_publication_enforces_the_configured_admission_audience() {
+        use std::{
+            collections::HashMap,
+            io::Write as _,
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        use flate2::{write::GzEncoder, Compression};
+        use prudent_core::{
+            capability::{Scope, ScopeSet},
+            clock::FixedClock,
+            codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+            credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef},
+            identity::{derive_keyset_from_seed, KeySetBytes},
+            status_list::StatusListBucket,
+            transparency::{AnchorEntropy, CommitmentOpening},
+        };
+
+        use crate::{
+            content_test,
+            discovery::HttpsBundleFetcher,
+            issuer::x_site_tc::{
+                encode_x_site_publication, prepare_x_site_tc, XSiteTCIssuanceInput,
+            },
+            transparency::{LogId, MemorySTHCache},
+            verifier::{
+                ChainLink, InMemoryRawStatusProvider, SignedStatusProvider, StatusHistory,
+                TrustedRoot, Verifier, VerifierError, VerifierInput,
+            },
+        };
+
+        const HOST: &str = "site-a.example";
+        const NOW: u64 = 1_700_500_000_000;
+        const LOG: LogId = LogId([0xA3; 32]);
+        let site = DidUri::new("did:web:site-a.example").unwrap();
+        let peer = DidUri::new("did:web:site-b.example").unwrap();
+        let (site_keys, site_secret) = derive_keyset_from_seed([0x81; 32]);
+        let (peer_keys, peer_secret) = derive_keyset_from_seed([0x82; 32]);
+        let (device_keys, _) = derive_keyset_from_seed([0x83; 32]);
+        let site_keys = KeySetBytes::from(&site_keys);
+        let peer_keys = KeySetBytes::from(&peer_keys);
+        let device_keys = KeySetBytes::from(&device_keys);
+        let audience = AdmissionAudience::new([0x85; 32]).unwrap();
+        let mut other = *audience.as_bytes();
+        other[31] ^= 1;
+        let other_audience = AdmissionAudience::new(other).unwrap();
+        let scopes = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+        let trust_status =
+            StatusListRef::new("https://site-a.example/trust-status.cbor", 0, 0).unwrap();
+        let member_status =
+            StatusListRef::new("https://site-b.example/member-status.cbor", 0, 0).unwrap();
+        let pending = prepare_x_site_tc(
+            XSiteTCIssuanceInput {
+                tc_id: [0x87; 16],
+                issuer_did: site.clone(),
+                subject_did: peer.clone(),
+                subject_root_pubkeys: peer_keys.clone(),
+                recognised_capabilities: scopes.clone(),
+                issuer_parent_caps: scopes.clone(),
+                valid_from: NOW - 1_000,
+                valid_until: NOW + 60_000,
+                status_list_ref: trust_status.clone(),
+            },
+            &site_secret,
+            &audience,
+            LOG,
+            CommitmentOpening::new([0x88; 32]),
+            AnchorEntropy::new([0x89; 32]),
+        )
+        .unwrap();
+        let link = content_test::submit_prepared(pending, LOG);
+        let member = MemberVC {
+            vc_id: [0x8a; 16],
+            issuer: peer.clone(),
+            subject_pubkey_thumbprint: device_keys.thumbprint().unwrap(),
+            subject_keys: device_keys,
+            capabilities: scopes,
+            valid_from: NOW - 1_000,
+            valid_until: NOW + 60_000,
+            status_list_ref: member_status.clone(),
+        };
+        let context = audience.context(CosePurpose::MemberVc);
+        let envelope = HybridEnvelope44::sign(
+            member.encode_payload(),
+            context,
+            &peer_secret.ed25519,
+            &peer_secret.mldsa,
+        )
+        .unwrap();
+        let mut input = VerifierInput::new(
+            content_test::logged(envelope, context, &peer_keys, LOG),
+            Scope::admission("mesh.peer").unwrap(),
+            FixedClock::new(NOW).decision(),
+        );
+        input.evidence.chain.push(ChainLink::new(link));
+        let checkpoints = Arc::new(MemorySTHCache::new());
+        content_test::refresh(&mut input, &checkpoints, NOW / 1_000);
+        let link_bytes = input.evidence.chain[0].envelope.encode().unwrap();
+        let bundle = encode_x_site_publication(
+            &site,
+            &site_keys,
+            &audience,
+            LOG,
+            checkpoints.as_ref(),
+            NOW,
+            &[link_bytes],
+        )
+        .unwrap();
+        let withdrawn = encode_x_site_publication(
+            &site,
+            &site_keys,
+            &audience,
+            LOG,
+            checkpoints.as_ref(),
+            NOW,
+            &[],
+        )
+        .unwrap();
+
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&[0]).unwrap();
+        let bitstring = gzip.finish().unwrap();
+        let raw = InMemoryRawStatusProvider::new();
+        for (issuer, status, secret) in [
+            (&site, trust_status, &site_secret.ed25519),
+            (&peer, member_status, &peer_secret.ed25519),
+        ] {
+            let bucket = StatusListBucket {
+                bucket: status.bucket,
+                bucket_url: status.bucket_url.clone(),
+                issuer_did: issuer.clone(),
+                size: 8,
+                frozen: false,
+                issued_at: NOW,
+                valid_until: NOW + 60_000,
+                generation: 0,
+                bitstring: bitstring.clone(),
+            };
+            raw.insert(
+                &status.bucket_url,
+                Ed25519Envelope::sign(bucket.encode_payload(), CosePurpose::StatusBucket, secret)
+                    .unwrap(),
+            );
+        }
+        let status = Arc::new(SignedStatusProvider::new(
+            raw,
+            StatusHistory::in_memory(HashMap::from([
+                (site.clone(), site_secret.ed25519.verifying_key()),
+                (peer.clone(), peer_secret.ed25519.verifying_key()),
+            ])),
+        ));
+        let verifier = Verifier::new(
+            vec![TrustedRoot {
+                site: site.clone(),
+                root_pubkeys: site_keys,
+            }],
+            status,
+            checkpoints,
+            LOG,
+        );
+        let (resolver, listener, acceptor) = local_site_tls(HOST).await;
+        let fetcher = HttpsBundleFetcher::new(resolver, [site.clone()].into());
+        let document = serde_json::to_vec(&serde_json::json!({
+            "id": site.as_str(),
+            "service": [{
+                "id": "did:web:site-a.example#trust",
+                "type": "XSiteTrustBundle",
+                "serviceEndpoint": "https://site-a.example/trust.cbor",
+            }],
+        }))
+        .unwrap();
+        let served = Arc::new(AtomicUsize::new(0));
+        let server = tokio::spawn({
+            let served = served.clone();
+            async move {
+                for (path, body) in [
+                    (&b"GET /.well-known/did.json HTTP/1.1"[..], document),
+                    (&b"GET /trust.cbor HTTP/1.1"[..], bundle),
+                    (&b"GET /trust.cbor HTTP/1.1"[..], withdrawn),
+                ] {
+                    serve_response(&listener, &acceptor, path, &http_response(&body)).await;
+                    served.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        });
+        assert!(matches!(
+            verifier
+                .with_admission_audience(other_audience)
+                .verify_with_live_publication(input.clone(), &fetcher)
+                .await,
+            Err(VerifierError::ChainSignature { hop: 0 })
+        ));
+        assert_eq!(served.load(Ordering::Relaxed), 0);
+        let verifier = verifier.with_admission_audience(audience);
+        let accepted = verifier
+            .verify_with_live_publication(input.clone(), &fetcher)
+            .await
+            .unwrap();
+        assert_eq!(accepted.claim.issuer, peer);
+        assert!(matches!(
+            verifier.verify_with_live_publication(input, &fetcher).await,
+            Err(VerifierError::ChainPublicationMismatch { hop: 0 })
+        ));
+        server.await.unwrap();
+        assert_eq!(served.load(Ordering::Relaxed), 3);
     }
 
     #[test]
