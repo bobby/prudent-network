@@ -260,6 +260,14 @@ was unavailable, projection stops before requesting checkpoint or federation
 evidence, even if retained status is current. An unrelated unavailable bucket
 does not prevent projection.
 
+For the selected pilot, set `--status-max-age-ms` to the approved retained
+authority age. The limit is measured from the earliest signed issue time
+across the status buckets required by the decision. Every signed expiry
+still applies. Re-fetching the same publication does not restart its age.
+Projection denies an enrollment at the limit and carries the resulting
+earlier deadline into the certificate manifest. Use a separate local
+certificate lifetime cap if the deployment calls for a shorter lifetime.
+
 With HTTPS checkpoint refresh enabled, witnessed Nebula projection checks
 the credentials, statuses and receipt paths before requesting checkpoint
 evidence. It checks the Member receipt and every applicable trust link and

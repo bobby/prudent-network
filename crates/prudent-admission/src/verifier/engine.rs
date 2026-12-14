@@ -11,7 +11,7 @@
 //! post-I/O checks bound results but do not authenticate the clock. Memory policy runs directly under
 //! madsim, exercising the same verification and transition rules.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
@@ -369,6 +369,7 @@ pub struct Verifier {
     policy_context: Arc<()>,
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
+    status_max_age_ms: u64,
     sth_cache: Arc<dyn STHCache>,
     rekor_log_id: LogId,
     #[cfg(feature = "durable-status")]
@@ -569,11 +570,22 @@ impl Verifier {
             policy_context: Arc::new(()),
             trusted_roots,
             status_provider,
+            status_max_age_ms: u64::MAX,
             sth_cache,
             rekor_log_id,
             #[cfg(feature = "durable-status")]
             root_lineage: None,
         }
+    }
+
+    /// Apply a stricter age limit measured from each status bucket's signed
+    /// issue time. Previously authenticated membership belongs to the
+    /// original policy and cannot be reused under this limit.
+    pub fn with_status_max_age(&self, max_age_ms: NonZeroU64) -> Self {
+        let mut verifier = self.clone();
+        verifier.status_max_age_ms = self.status_max_age_ms.min(max_age_ms.get());
+        verifier.policy_context = Arc::new(());
+        verifier
     }
 
     /// Build a Site's admission verifier from its independently retained lineage floor.
@@ -970,7 +982,8 @@ impl Verifier {
             })?;
 
         // Step 6: status bucket check.
-        let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone());
+        let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone())
+            .with_max_age(self.status_max_age_ms);
         let revoked = statuses
             .is_revoked(&claim.issuer, &claim.status_list_ref)
             .map_err(|error| match error {

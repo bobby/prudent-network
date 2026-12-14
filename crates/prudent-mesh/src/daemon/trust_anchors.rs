@@ -886,6 +886,7 @@ pub async fn verify_nebula_enrollment(
     clock: DecisionTimeSource,
     expected: Option<ExpectedHistoryFingerprints>,
     federation_publication_sites: &[prudent_core::credentials::DidUri],
+    status_max_age_ms: Option<std::num::NonZeroU64>,
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
     use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
     use prudent_admission::{discovery::HttpsBundleFetcher, verifier::VerifierError};
@@ -951,6 +952,13 @@ pub async fn verify_nebula_enrollment(
     };
     let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
         .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
+    let limited;
+    let verifier = if let Some(age) = status_max_age_ms {
+        limited = verifier.with_status_max_age(age);
+        &limited
+    } else {
+        verifier.as_ref()
+    };
     verifier
         .verify_enrollment_with_sources(
             input,

@@ -27,6 +27,12 @@ checkpoint publications. Missing, invalid, expired or revoked admission
 evidence denies projection. The command never automatically enables emergency
 issuance or widens the signed deadlines.
 
+The operator can apply a stricter status age with `--status-max-age-ms`.
+The deadline for each required bucket is the earlier of its signed expiry
+and its signed issue time plus the configured age. The shortest dependency
+bounds the projected certificate. Signed observations and their age remain
+separate from source reachability and the issuer's local certificate cap.
+
 For federated enrollment, the operator repeats
 `--federation-publication-site` with the host-only `did:web` of each issuing
 Site, including the local Site if it issued a link. Projection confirms each

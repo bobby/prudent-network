@@ -348,6 +348,9 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
+    /// Maximum age in milliseconds of a required status bucket, measured from signed issue time.
+    #[arg(long, value_name = "MS", value_parser = parse_enrollment_status_age)]
+    status_max_age_ms: Option<std::num::NonZeroU64>,
     /// Host-only Site DID permitted to publish a presented federation link. Repeat for each issuer.
     #[arg(long = "federation-publication-site", value_name = "DID")]
     federation_publication_sites: Vec<String>,
@@ -677,6 +680,15 @@ fn cmd_build_credential_presentation(
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+fn parse_enrollment_status_age(value: &str) -> Result<std::num::NonZeroU64, &'static str> {
+    value
+        .parse::<std::num::NonZeroU64>()
+        .ok()
+        .filter(|age| age.get() <= prudent_core::status_list::MAX_BUCKET_VALIDITY_MS)
+        .ok_or("status age must be between 1 and 86400000 milliseconds")
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
     let NebulaProjection {
         config,
@@ -687,6 +699,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         host_key_authorization,
         out,
         authority_time_socket,
+        status_max_age_ms,
         federation_publication_sites,
         recovery,
     } = request;
@@ -740,6 +753,7 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         clock,
         recovery.expected(),
         &sites,
+        status_max_age_ms,
     ))?;
     let host_key = nebula_host_key::verify(
         &host_key_authorization,

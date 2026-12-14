@@ -77,6 +77,12 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     // Keep the live certificates valid through observer setup and withdrawal
     // on a loaded host, so certificate expiry cannot explain traffic denial.
     let status_deadline = now + if online { 600_000 } else { 180_000 };
+    let online_status_max_age = 480_000;
+    let projection_deadline = if online {
+        now + online_status_max_age
+    } else {
+        status_deadline
+    };
     fs::write(
         root.join("root.cbor"),
         SiteRootPubkey::new(issuer.clone(), (&issuer_keys).into()).encode(),
@@ -326,6 +332,11 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             .arg(proof)
             .arg("--out")
             .arg(manifest_path);
+        if online {
+            command
+                .arg("--status-max-age-ms")
+                .arg(online_status_max_age.to_string());
+        }
         command
     };
     let project =
@@ -448,6 +459,35 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             serde_json::from_slice(&fs::read(timed_out).unwrap()).unwrap();
         let expiry = timed["not_after_ms"].as_u64().unwrap();
         assert!((status_deadline - 999..=status_deadline).contains(&expiry));
+    }
+
+    if !online {
+        let capped_record = records.join("capped.json");
+        let capped_manifest = root.join("capped-manifest.json");
+        let project_with_age = |age: &str| {
+            projection_command(
+                &config,
+                member_keys.thumbprint().0,
+                &deployment,
+                &capped_record,
+                &host_authorization,
+                &capped_manifest,
+            )
+            .args(["--status-max-age-ms", age])
+            .output()
+            .unwrap()
+        };
+        for age in ["0", "86400001", "1"] {
+            let rejected = project_with_age(age);
+            assert!(!rejected.status.success());
+            assert!(!capped_record.exists() && !capped_manifest.exists());
+        }
+        checked(project_with_age("90000"));
+        let capped: serde_json::Value =
+            serde_json::from_slice(&fs::read(&capped_manifest).unwrap()).unwrap();
+        let deadline = capped["not_after_ms"].as_u64().unwrap();
+        assert!((now + 90_000 - 999..=now + 90_000).contains(&deadline));
+        fs::remove_file(capped_record).unwrap();
     }
 
     let result = invoke(member_keys.thumbprint().0);
@@ -636,7 +676,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         hex::encode(claim.subject_keys.x25519)
     );
     let deadline = manifest["not_after_ms"].as_u64().unwrap();
-    assert!((status_deadline - 999..=status_deadline).contains(&deadline));
+    assert!((projection_deadline - 999..=projection_deadline).contains(&deadline));
     assert_eq!(
         fs::metadata(&output).unwrap().permissions().mode() & 0o777,
         0o600

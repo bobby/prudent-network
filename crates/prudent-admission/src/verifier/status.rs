@@ -197,6 +197,7 @@ pub(crate) struct StatusChecks<'a> {
     provider: &'a dyn StatusBucketProvider,
     buckets: HashMap<String, CheckedStatusBucket>,
     time: DecisionTime,
+    max_age_ms: u64,
     valid_until: u64,
     known_refs: Vec<KnownStatusRef>,
 }
@@ -212,6 +213,7 @@ pub(crate) struct CheckedStatusBucket {
     issuer: DidUri,
     number: u32,
     pub(crate) valid_until: u64,
+    issued_at: u64,
     pub(crate) frozen: bool,
     bits: DecompressedBucket,
 }
@@ -257,6 +259,7 @@ impl CheckedStatusBucket {
             issuer: bucket.issuer_did,
             number: bucket.bucket,
             valid_until: bucket.valid_until,
+            issued_at: bucket.issued_at,
             frozen: bucket.frozen,
             bits,
         })
@@ -273,9 +276,15 @@ impl<'a> StatusChecks<'a> {
             provider,
             buckets: HashMap::new(),
             time,
+            max_age_ms: u64::MAX,
             valid_until: u64::MAX,
             known_refs: Vec::new(),
         }
+    }
+
+    pub(crate) fn with_max_age(mut self, max_age_ms: u64) -> Self {
+        self.max_age_ms = max_age_ms;
+        self
     }
 
     pub(crate) fn valid_until(&self) -> u64 {
@@ -332,7 +341,10 @@ impl<'a> StatusChecks<'a> {
             Entry::Vacant(entry) => {
                 let bucket =
                     CheckedStatusBucket::fetch(self.provider, issuer, reference, &self.time, now)?;
-                self.valid_until = self.valid_until.min(bucket.valid_until);
+                self.valid_until = self
+                    .valid_until
+                    .min(bucket.valid_until)
+                    .min(bucket.issued_at.saturating_add(self.max_age_ms));
                 entry.insert(bucket)
             }
         };

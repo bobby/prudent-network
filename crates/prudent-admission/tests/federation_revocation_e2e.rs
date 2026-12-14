@@ -605,6 +605,31 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
 }
 
 #[test]
+fn a_federated_decision_uses_the_oldest_required_signed_status_age() {
+    use std::num::NonZeroU64;
+
+    let max_age = NonZeroU64::new(1_000).unwrap();
+    for (hop, url) in LINK_URLS.into_iter().enumerate() {
+        let world = World::new();
+        let verifier = world.verifier.with_status_max_age(max_age);
+        let mut older = bucket(&world.sites[hop], 32, None);
+        older.issued_at = NOW - 100;
+        older.valid_until = older.issued_at + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS;
+        world.replace_bucket(url, older, hop);
+
+        let decision = verifier.verify(world.input()).unwrap();
+        assert_eq!(decision.valid_until(), NOW + 900);
+
+        let mut boundary = world.input();
+        boundary.time = prudent_core::clock::FixedClock::new(NOW + 900).decision();
+        assert!(matches!(
+            verifier.verify(boundary),
+            Err(VerifierError::DecisionTime(_))
+        ));
+    }
+}
+
+#[test]
 fn revoked_first_intermediate_or_tail_link_denies_an_unchanged_unexpired_member() {
     for hop in 0..3 {
         let world = World::new();
