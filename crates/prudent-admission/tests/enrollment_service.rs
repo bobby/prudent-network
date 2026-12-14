@@ -665,7 +665,38 @@ async fn stock_service_requires_fresh_authenticated_time_after_expiry_and_restar
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expired_time() {
-    use prudent_admission::local_time::{load_operator_time, OPERATOR_TIME_PATH};
+    use prudent_admission::local_time::{load_holdover, load_operator_time, OPERATOR_TIME_PATH};
+    use prudent_core::{
+        clock::{ElapsedClock, IntervalClock},
+        roughtime::RoughtimeHoldover,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    async fn assert_go_time(socket: &Path, unavailable: bool) {
+        let Some(witness) = std::env::var_os("PRUDENT_GO_OPERATOR_TIME_WITNESS") else {
+            return;
+        };
+        let socket = socket.to_path_buf();
+        let observed = tokio::task::spawn_blocking(move || {
+            Command::new(witness)
+                .args(["-test.run=^TestStockOperatorTimePublication$", "-test.v"])
+                .env("PRUDENT_TEST_OPERATOR_TIME_SOCKET", socket)
+                .env(
+                    "PRUDENT_TEST_OPERATOR_TIME_UNAVAILABLE",
+                    if unavailable { "1" } else { "0" },
+                )
+                .output()
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            observed.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&observed.stdout),
+            String::from_utf8_lossy(&observed.stderr)
+        );
+    }
 
     let sources = roughtime::TimeServers::start().await;
     let directory = tempfile::tempdir().expect("private receiver directory");
@@ -674,16 +705,19 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
     fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
     fs::write(&config, sources.config()).unwrap();
     sources.set_available(false);
-    let mut service = Server(
-        Command::new(BIN)
-            .arg("serve-time")
-            .arg("--config")
-            .arg(&config)
-            .arg("--socket")
-            .arg(&socket)
-            .spawn()
-            .expect("start time-only service"),
-    );
+    let start = || {
+        Server(
+            Command::new(BIN)
+                .arg("serve-time")
+                .arg("--config")
+                .arg(&config)
+                .arg("--socket")
+                .arg(&socket)
+                .spawn()
+                .expect("start time-only service"),
+        )
+    };
+    let mut service = start();
     let client = unix_client(&socket);
     let endpoint = format!("http://localhost{OPERATOR_TIME_PATH}");
     let unavailable = tokio::time::timeout(Duration::from_secs(6), async {
@@ -701,6 +735,7 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
     .await
     .expect("time-only service starts without upstream time");
     assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_go_time(&socket, true).await;
     for route in ["offer", "token", "credential"] {
         let response = client
             .post(format!("http://localhost/{route}"))
@@ -720,6 +755,31 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
     })
     .await
     .expect("receiver obtains the first authenticated observation");
+    assert_go_time(&socket, false).await;
+    let live_anchor = load_holdover(&socket)
+        .await
+        .unwrap()
+        .trusted_anchor()
+        .unwrap();
+    #[derive(Debug)]
+    struct BootReading(AtomicU64);
+    impl ElapsedClock for BootReading {
+        fn elapsed_ms(&self) -> Option<u64> {
+            Some(self.0.load(Ordering::SeqCst))
+        }
+    }
+    let elapsed = Arc::new(BootReading(AtomicU64::new(live_anchor.received_at_ms)));
+    let held = RoughtimeHoldover::from_trusted_anchor(live_anchor, elapsed.clone()).unwrap();
+    elapsed.0.store(
+        live_anchor.received_at_ms + live_anchor.policy.max_elapsed_ms.get() + 1,
+        Ordering::SeqCst,
+    );
+    assert!(held.checked_interval().is_err());
+    elapsed
+        .0
+        .store(live_anchor.received_at_ms, Ordering::SeqCst);
+    assert!(held.checked_interval().is_err());
+
     sources.set_available(false);
     assert!(
         imported.sample().is_ok(),
@@ -734,6 +794,34 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
         client.get(&endpoint).send().await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE,
     );
+    assert_go_time(&socket, true).await;
+    drop(service);
+    fs::remove_file(&socket).unwrap();
+    let _restarted = start();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(response) = client.get(&endpoint).send().await {
+                assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restarted publisher serves without stale time");
+    assert_go_time(&socket, true).await;
+    sources.set_available(true);
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if load_operator_time(&socket).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restarted publisher obtained fresh signed time");
+    assert_go_time(&socket, false).await;
 }
 
 #[cfg(target_os = "linux")]

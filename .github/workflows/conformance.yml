@@ -115,6 +115,12 @@ jobs:
           cargo test --locked -p prudent-admission --features durable-status --test site_root_transition
           go -C crates/reference-impl-go test -mod=readonly ./credentials \
             -run '^TestSiteRootCutoverMembershipCorpus$' -count=1
+      - name: Compare live operator time publication and holdover
+        run: |
+          export PRUDENT_GO_OPERATOR_TIME_WITNESS="$RUNNER_TEMP/prudent-go-operator-time-witness"
+          go -C crates/reference-impl-go test -mod=readonly -c -o "$PRUDENT_GO_OPERATOR_TIME_WITNESS" ./roughtime
+          cargo test --locked -p prudent-admission --features enrollment-service --test enrollment_service \
+            receiver_time_service_runs_without_issuer_state_and_stops_serving_expired_time
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test --locked -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
