@@ -27,7 +27,7 @@ use prudent_core::{
     capability::ScopeSet,
     clock::{Clock, SystemClock},
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC, StatusListRef},
+    credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef},
     identity::{derive_keyset_from_seed, KeySetBytes},
     status_list::StatusListBucket,
 };
@@ -56,7 +56,8 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     fs::create_dir(&records).unwrap();
     fs::set_permissions(&records, fs::Permissions::from_mode(0o700)).unwrap();
     let record = records.join("withdrawal.json");
-    let deployment = "21".repeat(32);
+    let deployment_id = [0x21; 32];
+    let deployment = hex::encode(deployment_id);
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
     let (member_keys, member_secrets) = derive_keyset_from_seed([0x32; 32]);
     let issuer = DidUri::new("did:web:issuer.example").unwrap();
@@ -105,15 +106,17 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     );
     let pin = PinnedContentLog::new(name.to_string(), verifier_key.clone()).unwrap();
     let signer = signed_note::Ed25519NoteSigner::new(name, issuer_secrets.ed25519.clone());
+    let audience = AdmissionAudience::new(deployment_id).unwrap();
+    let context = audience.context(CosePurpose::MemberVc);
     let logged = content::logged(
         HybridEnvelope44::sign(
             claim.encode_payload(),
-            CosePurpose::MemberVc,
+            context,
             &issuer_secrets.ed25519,
             &issuer_secrets.mldsa,
         )
         .unwrap(),
-        CosePurpose::MemberVc,
+        context,
         &(&issuer_keys).into(),
         pin.id(),
     );
@@ -701,18 +704,21 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         &other_host,
         &other_authorization,
     ));
-    checked(project(
+    let wrong_audience = project(
         device,
         &other_deployment,
         &other_record,
         &other_authorization,
         &other_out,
-    ));
-    let other: serde_json::Value = serde_json::from_slice(&fs::read(other_out).unwrap()).unwrap();
-    assert_ne!(other["name"], name);
-    assert_ne!(
-        other["host_pubkey_x25519_hex"],
-        manifest["host_pubkey_x25519_hex"]
+    );
+    assert!(!wrong_audience.status.success() && !other_out.exists() && !other_record.exists());
+    assert!(
+        String::from_utf8_lossy(&wrong_audience.stderr).contains("membership was not authorized")
+    );
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before,
+        "a valid host proof for another deployment cannot authorize this credential or trigger refresh"
     );
     assert_eq!(manifest["groups"], serde_json::json!(["peers"]));
     assert_eq!(manifest["host_pubkey_x25519_hex"], hex::encode(host_key));

@@ -59,6 +59,10 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifier, err = verifier.WithAdmissionAudience(deployment)
+	if err != nil {
+		t.Fatal(err)
+	}
 	ref := StatusReference{URL: bucket.URL}
 	statusDir := t.TempDir()
 	if err := os.Chmod(statusDir, 0700); err != nil {

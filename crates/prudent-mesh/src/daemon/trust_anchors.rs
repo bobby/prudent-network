@@ -897,13 +897,18 @@ pub async fn verify_nebula_enrollment(
 ) -> Result<(prudent_admission::verifier::VerifiedClaim, [u8; 32]), DaemonError> {
     use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
     use prudent_admission::{discovery::HttpsBundleFetcher, verifier::VerifierError};
-    use prudent_core::{credentials::MemberVC, nebula_host_key};
+    use prudent_core::{
+        credentials::{AdmissionAudience, MemberVC},
+        nebula_host_key,
+    };
 
     if config.admission_snapshot_path.is_none() {
         return Err(DaemonError::NebulaEnrollment(
             "configure an admission source",
         ));
     }
+    let audience = AdmissionAudience::new(host.deployment)
+        .map_err(|_| DaemonError::NebulaEnrollment("invalid deployment audience"))?;
     let time = clock.decision();
     let (config, authority, presentation, host_key) = tokio::task::spawn_blocking(move || {
         let bytes = read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
@@ -964,12 +969,11 @@ pub async fn verify_nebula_enrollment(
     };
     let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
         .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
-    let limited;
+    let verifier = verifier.with_admission_audience(audience);
     let verifier = if let Some(age) = status_max_age_ms {
-        limited = verifier.with_status_max_age(age);
-        &limited
+        verifier.with_status_max_age(age)
     } else {
-        verifier.as_ref()
+        verifier
     };
     let observations = match startup.status_refresh {
         Some(source) => Some(

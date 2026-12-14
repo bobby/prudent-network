@@ -12,7 +12,8 @@ use prudent_core::capability::ScopeSet;
 use prudent_core::clock::{DecisionTime, TimeInterval};
 use prudent_core::codec::cose::HybridEnvelope44;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
-use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
+use prudent_core::codec::{CoseContext, CosePurpose};
+use prudent_core::credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef};
 use prudent_core::identity::{PubkeyThumbprint, SecretKeyBundle};
 use prudent_core::oid4vci;
 use subtle::ConstantTimeEq;
@@ -70,6 +71,7 @@ pub struct OID4VCIIssuerBuilder {
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
     status_max_age_ms: u64,
+    audience: Option<AdmissionAudience>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -99,6 +101,7 @@ impl OID4VCIIssuerBuilder {
             rekor_submitter,
             status_provider: None,
             status_max_age_ms: u64::MAX,
+            audience: None,
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
@@ -121,6 +124,12 @@ impl OID4VCIIssuerBuilder {
     /// bucket's signed issue time.
     pub fn status_max_age(mut self, age_ms: NonZeroU64) -> Self {
         self.status_max_age_ms = self.status_max_age_ms.min(age_ms.get());
+        self
+    }
+
+    /// Sign credentials and their transparency commitments for one deployment.
+    pub fn admission_audience(mut self, audience: AdmissionAudience) -> Self {
+        self.audience = Some(audience);
         self
     }
 
@@ -147,6 +156,7 @@ impl OID4VCIIssuerBuilder {
             rekor_submitter: self.rekor_submitter,
             status_provider: self.status_provider,
             status_max_age_ms: self.status_max_age_ms,
+            audience: self.audience,
             pre_auth_code_ttl_ms: self.pre_auth_code_ttl_ms,
             access_token_ttl_ms: self.access_token_ttl_ms,
             token_exchange: Arc::new(Mutex::new(())),
@@ -178,6 +188,7 @@ pub struct OID4VCIIssuer {
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
     status_max_age_ms: u64,
+    audience: Option<AdmissionAudience>,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
     token_exchange: Arc<Mutex<()>>,
@@ -568,16 +579,20 @@ impl OID4VCIIssuer {
                 valid_until: token_entry.pre_auth.vc_valid_until_ms,
                 status_list_ref: token_entry.pre_auth.status_list_ref.clone(),
             };
+            let context = match self.audience.as_ref() {
+                Some(audience) => audience.context(CosePurpose::MemberVc),
+                None => CoseContext::new(CosePurpose::MemberVc),
+            };
             let artifact = HybridEnvelope44::sign(
                 vc.encode_payload(),
-                prudent_core::codec::CosePurpose::MemberVc,
+                context,
                 &self.site_secret.ed25519,
                 &self.site_secret.mldsa,
             )?;
             let keys = KeySetBytes::from(&self.site_secret.public_keys());
             let pending = PendingLogged44::prepare(
                 artifact,
-                prudent_core::codec::CosePurpose::MemberVc,
+                context,
                 &keys,
                 self.rekor_submitter.log_id(),
                 opening,

@@ -27,6 +27,7 @@ and the operator socket with mode `0600`.
 ```toml
 issuer_did = "did:web:site.example"
 issuer_url = "https://site.example/enroll/"
+admission_audience = "<approved deployment ID as 64 hexadecimal characters>"
 site_keys = "/etc/prudent/site-keys"
 wallet_socket = "/run/prudent-wallet/wallet.sock"
 admin_socket = "/run/prudent-operator/admin.sock"
@@ -50,6 +51,12 @@ procedure](status-history.md#first-initialization). Save the printed store ID
 in the service configuration. Supply a current Site-signed bucket in the
 admission snapshot and update that file by atomic replacement. Configure the
 canonical URL, bucket number and capacity for the selected issuance list.
+
+Configure a single Admission audience per issuer endpoint. For Nebula, use
+the approved deployment ID, which is also the projection command's
+`--deployment` value. Each new Member VC and its transparency commitment use
+that audience. Generate a fresh enrollment recovery fingerprint for the
+audience-bound configuration and re-enroll from approved offers at cutover.
 
 Select an unused clear slot in an unfrozen bucket. The issuer verifies the
 signed bucket and checks the slot before reserving it. It checks current

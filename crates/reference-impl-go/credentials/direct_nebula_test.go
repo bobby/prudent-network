@@ -26,22 +26,35 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, issuer := fixtureKeys(t, 0x96)
+	issuerEd, issuerML, issuer := fixtureKeys(t, 0x96)
 	memberEd, memberML, memberKeys := fixtureKeys(t, 0x94)
-	artifacts, log, receipt := signedLoggedTestArtifacts(t, nebulaWitnessTime,
-		[]loggedTestArtifact{{presentation.Member, "member-vc", issuer}})
-	if len(artifacts) != 1 {
-		t.Fatal("expected one direct enrollment artifact")
+	witness := DirectNebulaWitness{
+		Issuer:          nebulaWitnessIssuer,
+		WitnessedDevice: memberKeys.Thumbprint(), RequiredScope: "mesh.peer",
+		Deployment: repeatedBytes32(0x31),
 	}
+	original, err := decodeLoggedHybrid44(presentation.Member, maxCarrierCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, err := cose.Sign(cose.Hybrid44, original.envelope.Payload, "member-vc", witness.Deployment[:], issuerEd, issuerML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.wire, err = enrolled.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts, log, receipt, _, _ := signedLoggedTestCorpusBinding(t, nebulaWitnessTime,
+		[]loggedTestArtifact{{loggedFixtureBytes(original), "member-vc", issuer}}, witness.Deployment[:])
 	member := loggedFixtureBytes(artifacts[0])
 	verifier, err := NewMembershipVerifier(map[string]KeySet{nebulaWitnessIssuer: issuer}, log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	witness := DirectNebulaWitness{
-		Issuer:          nebulaWitnessIssuer,
-		WitnessedDevice: memberKeys.Thumbprint(), RequiredScope: "mesh.peer",
-		Deployment: repeatedBytes32(0x31),
+	verifier, err = verifier.WithAdmissionAudience(witness.Deployment)
+	if err != nil {
+		t.Fatal(err)
 	}
 	host := repeatedBytes32(0x32)
 	binding := nebulaHostBinding(witness.Deployment, memberKeys)

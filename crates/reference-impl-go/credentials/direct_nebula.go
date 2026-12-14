@@ -22,6 +22,9 @@ type DirectNebulaWitness struct {
 // still need the consumer's normal operational checks.
 func (v *MembershipVerifier) VerifyDirectNebulaEnrollment(member, hostAuthorization []byte,
 	witness DirectNebulaWitness, sources MembershipSources, nowMS uint64) ([32]byte, error) {
+	if v == nil || v.audience == nil || *v.audience != witness.Deployment {
+		return [32]byte{}, ErrDirectNebulaWitness
+	}
 	verified, err := v.verifyPresentation(Presentation{Member: member}, nil, sources, nowMS)
 	if err != nil {
 		return [32]byte{}, err

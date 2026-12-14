@@ -40,7 +40,7 @@ use prudent_core::{
         Clock, ContinuityCheckedClock, DecisionTimeSource, ElapsedClock, RegressionCheckedClock,
         SystemClock,
     },
-    credentials::{DidUri, StatusListRef},
+    credentials::{AdmissionAudience, DidUri, StatusListRef},
     identity::{keyfile::load_keyset, PubkeyThumbprint},
     status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
     transparency::{AnchorEntropy, CommitmentOpening},
@@ -127,6 +127,7 @@ enum Command {
 struct Config {
     issuer_did: String,
     issuer_url: String,
+    admission_audience: String,
     site_keys: PathBuf,
     wallet_socket: PathBuf,
     admin_socket: PathBuf,
@@ -441,6 +442,7 @@ fn checked_state_fingerprint(
     directory: &Path,
     namespace: [u8; 32],
     issuer_key: PubkeyThumbprint,
+    audience: AdmissionAudience,
     capacity: u32,
     expected: Option<[u8; 32]>,
 ) -> Result<[u8; 32], Failure> {
@@ -471,9 +473,10 @@ fn checked_state_fingerprint(
     }
 
     let mut digest = Sha256::new();
-    digest.update(b"prudent-enrollment-state-v1\0");
+    digest.update(b"prudent-enrollment-state-v2\0");
     digest.update(namespace);
     digest.update(issuer_key.0);
+    digest.update(audience.as_bytes());
     digest.update(capacity.to_be_bytes());
     digest.update(history.durable_fingerprint()?);
     digest.update(reservations);
@@ -484,11 +487,19 @@ fn checked_state_fingerprint(
     Ok(fingerprint)
 }
 
+fn approved_audience(value: &str) -> Result<AdmissionAudience, Failure> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(value, &mut bytes)
+        .map_err(|_| "expected a 64-character hexadecimal admission audience")?;
+    Ok(AdmissionAudience::new(bytes)?)
+}
+
 async fn serve(
     config: Config,
     expected_state_fingerprint: Option<[u8; 32]>,
 ) -> Result<(), Failure> {
     let issuer = DidUri::new(&config.issuer_did)?;
+    let audience = approved_audience(&config.admission_audience)?;
     let scope = ScopeSet::from_strings([&config.member_scope])?;
     if !(1..=MAX_VALIDITY_HOURS).contains(&config.member_validity_hours)
         || !(1..=MAX_BUCKET_SIZE).contains(&config.status_capacity)
@@ -520,6 +531,7 @@ async fn serve(
             &slot_directory,
             slot_namespace,
             site_keys.public_keys().thumbprint(),
+            audience,
             config.status_capacity,
             Some(expected),
         )?;
@@ -579,6 +591,7 @@ async fn serve(
         Arc::new(submitter),
     )
     .credential_issuer(https_url(&config.issuer_url)?)?
+    .admission_audience(audience)
     .status_provider(status_provider);
     if let Some(age) = config.status_max_age_ms {
         issuer_builder = issuer_builder.status_max_age(age);
@@ -752,6 +765,7 @@ pub async fn run() -> Result<(), Failure> {
         Command::EnrollmentStateFingerprint { config, expected } => {
             let config: Config = read_config(&config)?;
             let issuer = DidUri::new(&config.issuer_did)?;
+            let audience = approved_audience(&config.admission_audience)?;
             https_url(&config.status_url)?;
             let (directory, namespace) = slot_namespace(
                 &config.slot_directory,
@@ -769,6 +783,7 @@ pub async fn run() -> Result<(), Failure> {
                 &directory,
                 namespace,
                 keys.public_keys().thumbprint(),
+                audience,
                 config.status_capacity,
                 expected,
             )?;

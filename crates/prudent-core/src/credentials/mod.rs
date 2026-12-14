@@ -91,6 +91,10 @@ impl AdmissionAudience {
         Ok(Self(bytes))
     }
 
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Use the same context for the signature and transparency commitment.
     pub const fn context(
         &self,

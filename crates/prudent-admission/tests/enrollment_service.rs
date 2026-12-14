@@ -30,7 +30,7 @@ use prudent_admission::{
 use prudent_core::{
     clock::{Clock, SystemClock},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC},
+    credentials::{AdmissionAudience, DidUri, MemberVC},
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
     status_list::StatusListBucket,
     transparency::LoggedEnvelope44,
@@ -356,6 +356,7 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
             r#"
 issuer_did = "did:web:site.example"
 issuer_url = "https://site.example/enroll/"
+admission_audience = "2121212121212121212121212121212121212121212121212121212121212121"
 site_keys = "{root}/keys"
 wallet_socket = "{root}/wallet/wallet.sock"
 admin_socket = "{root}/private/admin.sock"
@@ -577,14 +578,22 @@ log_verifier_key = "{key}"
         .decode(response.credential)
         .unwrap();
     let bundle = LoggedEnvelope44::decode(&bytes).expect("logged credential");
+    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
+    let context = audience.context(CosePurpose::MemberVc);
     bundle
         .envelope
-        .verify_bytes(
-            CosePurpose::MemberVc,
-            &issuer_public.ed25519,
-            &issuer_public.mldsa,
-        )
+        .verify_bytes(context, &issuer_public.ed25519, &issuer_public.mldsa)
         .unwrap();
+    let other = AdmissionAudience::new([0x22; 32]).unwrap();
+    for wrong in [
+        CosePurpose::MemberVc.into(),
+        other.context(CosePurpose::MemberVc),
+    ] {
+        assert!(bundle
+            .envelope
+            .verify_bytes(wrong, &issuer_public.ed25519, &issuer_public.mldsa)
+            .is_err());
+    }
     let claim = MemberVC::decode_from_envelope(&bundle.envelope).unwrap();
     assert_eq!(claim.subject_pubkey_thumbprint, thumbprint);
     assert_eq!(claim.status_list_ref.bucket_index, 3);
@@ -598,7 +607,7 @@ log_verifier_key = "{key}"
     );
     assert_eq!(
         bundle
-            .expected_leaf(CosePurpose::MemberVc, &issuer_public, &log_id.0)
+            .expected_leaf(context, &issuer_public, &log_id.0)
             .unwrap(),
         checkpoint.root_hash
     );
@@ -642,6 +651,12 @@ log_verifier_key = "{key}"
     assert_eq!(hex::decode(approved).unwrap().len(), 32);
     let config_path = root.join("config.toml");
     let config = fs::read_to_string(&config_path).unwrap();
+    let wrong_audience = config.replace(&"21".repeat(32), &"22".repeat(32));
+    assert_ne!(config, wrong_audience);
+    fs::write(&config_path, wrong_audience).unwrap();
+    assert!(!state_fingerprint(root, Some(approved)).status.success());
+    require_restore_refusal(root, approved).await;
+
     let restored = config.replace(database.to_str().unwrap(), older_database.to_str().unwrap());
     assert_ne!(config, restored);
     fs::write(&config_path, restored).unwrap();
@@ -1036,6 +1051,7 @@ async fn exercise_online_status(use_authenticated_time: bool) {
             r#"
 issuer_did = "did:web:site.example"
 issuer_url = "https://site.example/enroll/"
+admission_audience = "2121212121212121212121212121212121212121212121212121212121212121"
 site_keys = "{root}/keys"
 wallet_socket = "{root}/wallet/wallet.sock"
 admin_socket = "{root}/private/admin.sock"
