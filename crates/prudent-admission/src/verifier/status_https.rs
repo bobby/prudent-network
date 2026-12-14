@@ -159,12 +159,12 @@ impl HttpsStatusProvider {
                 }
                 Err(error) => Err(error),
             };
-            match result {
-                Ok(_) => summary.observed += 1,
-                Err(error) => {
-                    summary.unavailable += 1;
-                    tracing::debug!(%error, "status refresh refused a catalogue observation");
-                }
+            if result.is_ok() {
+                summary.observed += 1;
+            } else {
+                // Detailed errors can contain bucket URLs and issuer identities.
+                // Report failure through the aggregate summary.
+                summary.unavailable += 1;
             }
         }
         summary

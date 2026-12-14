@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 
 MAX_FINGERPRINTS = 65536
+MAX_RECONCILIATION_CREDENTIALS = 4096
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_SIGNED_SNAPSHOT_BYTES = MAX_FINGERPRINTS * 32 + 128 + 4096
 FINGERPRINT = re.compile(r"[0-9a-f]{64}\Z")
@@ -21,6 +22,11 @@ LOCK_NAME = ".prudent-withdrawals.lock"
 
 class ApplyError(ValueError):
     pass
+
+
+def validate_collection_id(value):
+    if not re.fullmatch(r"[0-9a-f]{64}", value or ""):
+        raise ApplyError("receipt collection ID must be 64 lowercase hex digits")
 
 
 def strict_map(pairs):
@@ -70,14 +76,18 @@ def inventory_digest(target):
     return hashlib.sha256(canonical).hexdigest()
 
 
-def verified_snapshot(executable, snapshot, deployment, publisher, *, expected_sha256=None):
+def publisher_identity(deployment, publisher):
     if not FINGERPRINT.fullmatch(deployment):
         raise ApplyError("invalid configured deployment ID")
     with publisher.open("rb") as source:
         pin = source.read(16 * 1024 + 1)
     if not pin or len(pin) > 16 * 1024:
         raise ApplyError("invalid configured publisher pin size")
-    source_hash = hashlib.sha256(bytes.fromhex(deployment) + pin).hexdigest()
+    return pin, hashlib.sha256(bytes.fromhex(deployment) + pin).hexdigest()
+
+
+def verified_snapshot(executable, snapshot, deployment, publisher, *, expected_sha256=None):
+    pin, source_hash = publisher_identity(deployment, publisher)
     with tempfile.TemporaryDirectory() as directory:
         pin_path = Path(directory) / "publisher.cbor"
         pin_path.write_bytes(pin)

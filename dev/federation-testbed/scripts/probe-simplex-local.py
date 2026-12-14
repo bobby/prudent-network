@@ -57,7 +57,7 @@ def conduct(directory, assets, group_check, restart_check):
             reject_other_contact_code(alice, "Bob", "Carol")
             verify_contact(alice, bob, "Alice", "Bob")
             separate_group = verify_group_separation(alice, bob, carol, relay_directory=directory)
-            group = verify_group_removal(alice, bob, carol)
+            group = verify_group_removal(alice, bob, carol, directory=directory)
             group["other_contact_code"] = "rejected_before_group_trial"
             profile = directory / "same-name-group-sender"
             profile.mkdir(mode=0o700)

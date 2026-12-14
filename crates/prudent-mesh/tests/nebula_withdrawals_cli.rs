@@ -135,6 +135,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../dev/federation-testbed/scripts/probe-nebula-receiver.py");
     let simplex_dir = std::env::var_os("PRUDENT_SIMPLEX_LAB_BIN_DIR");
+    let caddy = std::env::var_os("PRUDENT_NEBULA_LAB_CADDY");
     let python = std::env::var_os("PRUDENT_NEBULA_LAB_PYTHON").unwrap_or_else(|| "python3".into());
     let mut command = Command::new(python);
     command
@@ -151,6 +152,9 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     if let Some(dir) = &simplex_dir {
         command.arg("--simplex-bin-dir").arg(dir);
     }
+    if let Some(binary) = &caddy {
+        command.arg("--caddy").arg(binary);
+    }
     let result = command.output().unwrap();
     assert!(
         result.status.success(),
@@ -163,10 +167,22 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(report["signed_authority_status_failure_isolated"], true);
     assert_eq!(report["signed_delivery"], true);
     assert_eq!(report["mutual_tls_delivery"], true);
+    assert_eq!(report["approved_origin_staged_withdrawal"], caddy.is_some());
+    assert_eq!(report["pending_reload_recovered_without_publisher"], true);
     assert_eq!(report["atomic_publication"], true);
     assert_eq!(report["inventory_recovery_checked"], true);
     assert_eq!(report["clock_regression_blocked_issuance"], true);
     assert_eq!(report["clock_regression_permitted_withdrawal"], true);
+    assert_eq!(report["expired_certificate_suppressed_at_release"], true);
+    assert_eq!(
+        report["regressed_clock_suppressed_certificate_at_release"],
+        true
+    );
+    assert_eq!(report["withdrawal_suppressed_certificate_at_release"], true);
+    assert_eq!(report["retirement_suppressed_certificate_at_release"], true);
+    assert_eq!(report["missing_publication_recovery_checked"], true);
+    assert_eq!(report["missing_publication_signer_floor_checked"], true);
+    assert_eq!(report["approved_reference_inventory_checked"], true);
     assert_eq!(report["recovery_checked_signer_floor"], true);
     assert_eq!(report["new_access_after_restart"], "denied");
     assert_eq!(report["retained_control"], "allowed");
@@ -181,13 +197,31 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             receiver["older_receiver_config_restore"],
             "denies_preserved"
         );
-        assert!(
+        let ipv6 = &receiver["ipv6"];
+        assert_eq!(ipv6["tcp_and_udp_before_withdrawal"], "delivered");
+        assert_eq!(ipv6["established_tcp_after_withdrawal"], "denied");
+        assert_eq!(ipv6["fresh_tcp_and_udp_after_withdrawal"], "denied");
+        assert_eq!(ipv6["fresh_tcp_and_udp_after_restart"], "denied");
+        assert_eq!(ipv6["retained_tcp_and_udp"], "delivered");
+        let times = [
+            report["issuer_decision_observation_window_ms"]
+                .as_u64()
+                .unwrap(),
+            receiver["decision_to_ack_ms"].as_u64().unwrap(),
             receiver["decision_to_established_denial_ms"]
                 .as_u64()
-                .unwrap()
-                >= receiver["decision_to_ack_ms"].as_u64().unwrap()
-        );
+                .unwrap(),
+            receiver["decision_to_ipv6_established_denial_ms"]
+                .as_u64()
+                .unwrap(),
+            receiver["decision_to_fresh_denial_ms"].as_u64().unwrap(),
+        ];
+        assert!(times.windows(2).all(|pair| pair[0] <= pair[1]));
     }
+    assert_eq!(
+        receivers["5"]["older_continuity_restore_offline"],
+        "approved_denies_restored_before_start"
+    );
     assert!(
         receivers["5"]["decision_to_ack_ms"].as_u64().unwrap()
             >= receivers["1"]["decision_to_established_denial_ms"]
@@ -207,6 +241,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             .unwrap()
             >= partitioned["reconnect_to_ack_ms"].as_u64().unwrap()
     );
+    assert!(
+        partitioned["reconnect_to_fresh_denial_ms"]
+            .as_u64()
+            .unwrap()
+            >= partitioned["reconnect_to_established_denial_ms"]
+                .as_u64()
+                .unwrap()
+    );
     assert_eq!(partitioned["new_access_after_reconnect"], "denied");
     let cold = &report["cold_receiver_provisioning"];
     assert_eq!(cold["stale_snapshot"], "rejected");
@@ -214,9 +256,19 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     assert_eq!(cold["withdrawn_client_at_first_start"], "denied");
     assert_eq!(cold["retained_client_at_first_start"], "allowed");
     assert_eq!(cold["live_reload_acknowledged"], false);
+    let recovered = &cold["lost_state_recovery"];
+    assert_eq!(recovered["surviving_fragment_preserved"], true);
+    assert_eq!(
+        recovered["fresh_access_after_recovery"],
+        "withdrawn_denied_retained_allowed"
+    );
+    assert_eq!(recovered["live_reload_acknowledged"], true);
     let fleet = &report["fleet_acknowledgements"];
     assert_eq!(fleet["partitioned_receiver"], "different_inventory");
     assert_eq!(fleet["missing_receiver"], "missing");
+    let pending = &fleet["pending_after_restart"];
+    assert_eq!(pending["receiver-1"], "wrong_collection");
+    assert_eq!(pending["receiver-5"], "reload_unconfirmed");
     let restarted = &fleet["after_restart"];
     assert_eq!(restarted["generation"], 3);
     assert_eq!(restarted["complete"], true);
@@ -309,8 +361,13 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         let online = &simplex["group_removal_online"];
         let routed_outage = &simplex["group_removal_during_routed_outage"];
         let restarted_client = &routed_outage["removed_client_restart"];
-        assert_eq!(online["all_members_received_before_removal"], true);
-        assert_eq!(routed_outage["all_members_received_before_removal"], true);
+        for group in [online, routed_outage] {
+            assert_eq!(group["all_members_received_before_removal"], true);
+            assert_eq!(
+                group["all_members_downloaded_attachment_before_removal"],
+                true
+            );
+        }
         assert_eq!(restarted_client["direct_contact_code_preserved"], true);
         for (case, group) in [
             ("online", online),
@@ -319,7 +376,19 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         ] {
             assert_eq!(group["removed_member_group_send"], "rejected", "{case}");
             assert_eq!(
+                group["retained_group_attachment_bytes_verified"], 131_072,
+                "{case}"
+            );
+            assert_eq!(
+                group["removed_member_direct_attachment_bytes_verified"], 131_072,
+                "{case}"
+            );
+            assert_eq!(
                 group["new_group_delivery_to_removed_member"], "not_observed_for_8_seconds",
+                "{case}"
+            );
+            assert_eq!(
+                group["new_group_attachment_offer_to_removed_member"], "not_observed_for_8_seconds",
                 "{case}"
             );
             for field in [
@@ -371,6 +440,11 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         }
         assert_eq!(simplex["observation_seconds_per_phase"], 8);
         assert_eq!(simplex["underlay_app_ports"], "denied");
+        assert_eq!(
+            simplex["routed_egress"]["guard_controls"],
+            "ipv4_and_ipv6_counted"
+        );
+        assert_eq!(simplex["routed_egress"]["unapproved_tcp_or_udp_packets"], 0);
         assert_eq!(
             simplex["retained_messages_after_ca_retirement"],
             "delivered_both_directions"

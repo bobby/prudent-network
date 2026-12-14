@@ -16,8 +16,8 @@ from urllib.parse import urlsplit
 
 from nebula_withdrawal_io import (
     ApplyError, FINGERPRINT, MAX_SIGNED_SNAPSHOT_BYTES, RECEIVER_LABEL,
-    atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load,
-    validate_transition, verified_snapshot,
+    atomic_write, exclusive, fields, fingerprints, inventory, inventory_digest, load, publisher_identity,
+    validate_collection_id, validate_transition, verified_snapshot,
 )
 
 VERSION = "1.12.0"
@@ -118,13 +118,17 @@ def retained_fragment(path):
     return fingerprints(pki["blocklist"])
 
 
-def initialize_continuity(config_dir, state_path):
+def require_absent_state(state_path):
     try:
         state_path.lstat()
     except FileNotFoundError:
         pass
     else:
         raise ApplyError("independent Nebula withdrawal state already exists")
+
+
+def initialize_continuity(config_dir, state_path):
+    require_absent_state(state_path)
     target, acknowledged, pending, source = read_state(config_dir / STATE_NAME)
     fragment = retained_fragment(config_dir / FRAGMENT_NAME)
     if target is None:
@@ -148,7 +152,28 @@ def stage_snapshot(state_path, target, source):
                               "reload_pending": True, "source": source})
 
 
-def prepare_start(config_dir, target):
+def stage_recovery(config_dir, state_path, target, source, *, state_lost):
+    if state_lost:
+        require_absent_state(state_path)
+        if target["withdrawn_subjects_without_records"]:
+            raise ApplyError("missing receiver state requires a complete approved withdrawal snapshot")
+        previous, _, _, previous_source = read_state(config_dir / STATE_NAME)
+    else:
+        previous, _, _, previous_source = read_state(state_path, required=True)
+        if previous is None:
+            raise ApplyError("stage an initial signed withdrawal snapshot before recovering receiver state")
+    if previous is not None and previous_source != source:
+        raise ApplyError("withdrawal source differs from the retained publisher and deployment")
+    validate_transition(previous, target)
+    fragment = retained_fragment(config_dir / FRAGMENT_NAME)
+    if fragment is not None and not set(fragment).issubset(target["pki"]["blocklist"]):
+        raise ApplyError("managed Nebula fragment conflicts with the approved recovery snapshot")
+    atomic_write(state_path, {"target": target, "last_acknowledged_generation": None,
+                              "reload_pending": True, "source": source})
+
+
+def prepare_start(config_dir, state_path):
+    target, acknowledged, pending, source = read_state(state_path, required=True)
     if target is None:
         raise ApplyError("stage an approved signed withdrawal snapshot before starting Nebula")
     fragment_path = config_dir / FRAGMENT_NAME
@@ -156,6 +181,10 @@ def prepare_start(config_dir, target):
     blocklist = target["pki"]["blocklist"]
     if current is not None and not set(current).issubset(blocklist):
         raise ApplyError("managed Nebula fragment conflicts with independent receiver state")
+    if not pending:
+        # The next process must acknowledge the retained target even if the fragment matches.
+        atomic_write(state_path, {"target": target, "last_acknowledged_generation": acknowledged,
+                                  "reload_pending": True, "source": source})
     if current != blocklist:
         atomic_write(fragment_path, {"pki": {"blocklist": blocklist, "disconnect_invalid": True}})
 
@@ -199,6 +228,16 @@ def apply_snapshot(args, state_path, target, source):
     return target, target["generation"], False
 
 
+def retry_retained_reload(args, state_path):
+    target, _, pending, source = read_state(state_path, required=True)
+    if not pending:
+        return
+    _, expected_source = publisher_identity(args.deployment, args.publisher)
+    if source != expected_source:
+        raise ApplyError("withdrawal source differs from the retained publisher and deployment")
+    apply_snapshot(args, state_path, target, source)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config-dir", type=Path, required=True)
@@ -209,8 +248,11 @@ def main():
     apply.add_argument("--snapshot", type=Path, required=True)
     signed = commands.add_parser("apply-signed")
     stage = commands.add_parser("stage-signed")
-    stage.add_argument("--expected-sha256", required=True)
-    for operation in (signed, stage):
+    recover = commands.add_parser("recover-signed", help="stage approved state before restarting a restored receiver")
+    recover.add_argument("--state-lost", action="store_true", help="recover only when the independent state file is absent")
+    for operation in (stage, recover):
+        operation.add_argument("--expected-sha256", required=True)
+    for operation in (signed, stage, recover):
         operation.add_argument("--snapshot", type=Path, required=True)
     sync = commands.add_parser("sync-signed")
     sync.add_argument("--url", required=True)
@@ -218,48 +260,70 @@ def main():
         sync.add_argument(f"--{name}", type=Path, required=True)
     for operation in (signed, sync):
         operation.add_argument("--nebula", type=Path, required=True)
-    for operation in (signed, sync, stage):
+    for operation in (signed, sync, stage, recover):
         for name in ("prudent-meshd", "publisher"):
             operation.add_argument(f"--{name}", type=Path, required=True)
         operation.add_argument("--deployment", required=True)
     status = commands.add_parser("status")
     status.add_argument("--receipt", metavar="RECEIVER_LABEL")
+    status.add_argument("--collection-id")
     commands.add_parser("init-continuity")
     commands.add_parser("prepare-start")
     args = parser.parse_args()
-    if args.operation in ("init-continuity", "prepare-start", "stage-signed") and args.continuity_dir is None:
+    if args.operation in ("init-continuity", "prepare-start", "stage-signed", "recover-signed") and args.continuity_dir is None:
         parser.error(f"{args.operation} requires --continuity-dir")
+    if args.operation == "status":
+        if args.receipt is not None:
+            if args.continuity_dir is None:
+                raise ApplyError("receiver receipts require independent withdrawal state")
+            if not RECEIVER_LABEL.fullmatch(args.receipt):
+                raise ApplyError("invalid receiver label")
+            validate_collection_id(args.collection_id)
+        elif args.collection_id is not None:
+            parser.error("--collection-id requires --receipt")
     state_dir = args.config_dir
     if args.continuity_dir is not None:
         state_dir = args.continuity_dir
         if state_dir.resolve().is_relative_to(args.config_dir.resolve()):
             raise ApplyError("independent withdrawal state must be outside the Nebula config directory")
+    transfer_failure = None
     if args.operation == "sync-signed":
         with tempfile.TemporaryDirectory() as directory:
             args.snapshot = Path(directory) / "withdrawals.cose"
-            fetch_snapshot(args, args.snapshot)
-            target, source = verify_snapshot(args)
-    elif args.operation in ("apply", "apply-signed", "stage-signed"):
+            try:
+                fetch_snapshot(args, args.snapshot)
+            except ApplyError as error:
+                transfer_failure = error
+            else:
+                target, source = verify_snapshot(args)
+    elif args.operation in ("apply", "apply-signed", "stage-signed", "recover-signed"):
         target, source = verify_snapshot(args)
     with ExitStack() as locks:
         for path in sorted({state_dir, args.config_dir}, key=lambda path: path.resolve()):
             locks.enter_context(exclusive(path))
         state_path = state_dir / STATE_NAME
+        if transfer_failure is not None:
+            if args.continuity_dir is not None:
+                retry_retained_reload(args, state_path)
+            raise transfer_failure
         if args.operation == "init-continuity":
             initialize_continuity(args.config_dir, state_path)
             return 0
-        if args.operation in ("status", "prepare-start"):
+        if args.operation == "prepare-start":
+            prepare_start(args.config_dir, state_path)
+            return 0
+        if args.operation == "status":
             target, acknowledged, pending, source = read_state(
                 state_path, required=args.continuity_dir is not None,
             )
-            if args.operation == "prepare-start":
-                prepare_start(args.config_dir, target)
-                return 0
             if target is not None and args.continuity_dir is not None:
                 fragment = retained_fragment(args.config_dir / FRAGMENT_NAME)
                 pending = pending or fragment != target["pki"]["blocklist"]
-        elif args.operation == "stage-signed":
-            stage_snapshot(state_path, target, source)
+        elif args.operation in ("stage-signed", "recover-signed"):
+            if args.operation == "stage-signed":
+                stage_snapshot(state_path, target, source)
+            else:
+                stage_recovery(args.config_dir, state_path, target, source, state_lost=args.state_lost)
             acknowledged, pending = None, True
         else:
             target, acknowledged, pending = apply_snapshot(args, state_path, target, source)
@@ -271,11 +335,8 @@ def main():
             "withdrawn_subjects_without_records": missing,
         }
         if args.operation == "status" and args.receipt is not None:
-            if args.continuity_dir is None:
-                raise ApplyError("receiver receipts require independent withdrawal state")
-            if not RECEIVER_LABEL.fullmatch(args.receipt):
-                raise ApplyError("invalid receiver label")
             report["receiver"] = args.receipt
+            report["collection_id"] = args.collection_id
             report["inventory_sha256"] = inventory_digest(target) if target is not None else None
             report["publisher_deployment_sha256"] = source if source != "local" else None
         print(json.dumps(report))

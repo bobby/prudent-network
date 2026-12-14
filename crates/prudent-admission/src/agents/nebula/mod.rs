@@ -158,6 +158,15 @@ pub struct NebulaAgent {
     deployment: Option<[u8; 32]>,
 }
 
+/// The scoped certificate name before its lowercase hexadecimal encoding.
+pub fn deployment_certificate_name(deployment: [u8; 32], thumbprint: PubkeyThumbprint) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"prudent-nebula-certificate-name-v1\0");
+    digest.update(deployment);
+    digest.update(thumbprint.0);
+    digest.finalize().into()
+}
+
 impl NebulaAgent {
     pub fn new(config: NebulaAgentConfig) -> Self {
         Self {
@@ -176,13 +185,7 @@ impl NebulaAgent {
 
     fn certificate_name(&self, thumbprint: &PubkeyThumbprint) -> String {
         match self.deployment {
-            Some(deployment) => {
-                let mut digest = Sha256::new();
-                digest.update(b"prudent-nebula-certificate-name-v1\0");
-                digest.update(deployment);
-                digest.update(thumbprint.0);
-                hex_lower(&digest.finalize())
-            }
+            Some(deployment) => hex_lower(&deployment_certificate_name(deployment, *thumbprint)),
             None => thumbprint_to_hex(thumbprint),
         }
     }

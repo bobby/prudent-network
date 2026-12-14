@@ -3,9 +3,10 @@
 #
 # Watches the Nebula agent's emit directory (`<output_dir>/`) for new
 # / changed `<thumb>.yaml` manifests + `<thumb>.revoked.yaml` removal
-# markers, logs one JSON ingestion event per file change. Real
-# `nebula-cert sign` invocation is a Phase 1D follow-up; 1C.5 measures
-# the agent's emission latency only.
+# markers and logs one JSON ingestion event per file change. This
+# historical measurement fixture records agent emission latency. Use the
+# signed publication and receiver commands in the testbed README for the
+# actual Nebula issuance and withdrawal workflow.
 #
 # Usage: apply-nebula.sh <emit_dir>
 

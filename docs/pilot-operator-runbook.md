@@ -155,19 +155,25 @@ resulting inventory changes using the receiver workflow below.
 [Withdrawal records](../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
 
 The scheduled publisher uses the same deployment identifier to reconcile the
-whole enrollment directory before consuming the spool. Review its aggregate
-failure report and verify any published generation after a partial result.
+whole enrollment directory before consuming the spool. Check that it reports
+zero missing credentials and no unavailable coverage. If a record is missing,
+re-project it from verified enrollment evidence and repeat publication.
+Verify any known withdrawals that published during the incomplete run.
 [Publisher reconciliation](../decisions/ADR-0158-nebula-publisher-reconciliation.md)
 
 Install the [unit templates](../dev/federation-testbed/systemd/) on their
 assigned hosts and set their documented pins, environment files, paths and
 service accounts. Initialize the independent receiver state and install the
 Nebula startup drop-in. On a fresh receiver, stage the current signed
-publication using the independently approved digest before first start. The publisher HTTPS endpoint serves the signed artifact
-to authorized receivers. The receiver uses the same Nebula directory and
-account as its running daemon.
+publication using the independently approved digest before first start. Install
+the Caddy origin on the publisher host with its own service account, private
+listener and approved receiver certificates. Set the receiver URL to its
+private DNS name and verify that the name resolves from the local network
+during an upstream DNS outage. The receiver uses the same Nebula directory
+and account as its running daemon.
 [Publisher and receiver setup](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
 
+Create the initial signed publication before starting the publisher unit.
 Start the services manually before enabling timers. Before trusting a
 receiver acknowledgement, check its target generation, its last
 acknowledged generation, and whether a reload remains pending.
@@ -176,6 +182,8 @@ acknowledged generation, and whether a reload remains pending.
 # Publisher host
 sudo systemctl start prudent-nebula-withdrawals-publish.service
 sudo systemctl show prudent-nebula-withdrawals-publish.service -p Result -p ExecMainStatus
+sudo systemctl start prudent-nebula-withdrawals-origin.service
+sudo systemctl is-active prudent-nebula-withdrawals-origin.service
 
 # Each Linux receiver host, with nebula_account set to the daemon's account
 sudo systemctl start prudent-nebula-withdrawals-sync.service
@@ -184,17 +192,18 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals status
 ```
 
-Collect one receipt from each expected receiver and compare the set against
-the signed publication. Keep the roster fixed through the drill, including
-receivers that are unavailable.
+Generate a fresh collection ID and use it when requesting one receipt from
+each expected receiver. Compare the set against the signed publication.
+Start a new collection after a restart or restore. Keep the roster fixed
+through the drill, including receivers that are unavailable.
 [Receiver acknowledgement check](../dev/federation-testbed/README.md#check-a-complete-set-of-nebula-receiver-acknowledgements)
 
-Record one timed traffic result per expected receiver. Exercise both a fresh connection
-and an established session using the withdrawn device, with an unaffected
-device as a control. Repeat after receiver restart and with both valid
-certificates during a renewal overlap. Enable the publisher and receiver timers
-only after the manual runs pass and the cadence satisfies the approved denial
-budget.
+Record one timed traffic result per expected receiver. Measure new access
+and established-session denial separately from the reload acknowledgement.
+Keep an unaffected device as a control. Repeat after receiver restart and with both valid
+certificates during a renewal overlap. Enable the origin service at boot and
+the publisher and receiver timers only after the manual runs pass and the
+cadence satisfies the approved denial budget.
 
 ## Retire the old Nebula host key
 
@@ -248,9 +257,18 @@ restore. Preserve the existing signed publication, each receiver's deny
 state, and all current device and relay identity files. Keep the independent
 receiver state outside the receiver configuration restore. Before bringing
 Nebula up, its startup check must rebuild the managed fragment from that
-current state. Record the retained generation and retest a withdrawn
-device's fresh access. Compare the restored inventory with the independently held reference and reconcile later issuances
-and withdrawals before returning it to service.
+current state. After restart, run the receiver sync and verify that the
+retained generation has a live reload acknowledgement with no reload
+pending. If the continuity directory was also restored or its state file
+is missing, keep Nebula and its sync timer stopped. Use the independently retained current publication and
+its approved digest to run the [offline receiver recovery](../dev/federation-testbed/README.md#recover-a-restored-nebula-receiver-offline)
+procedure before first start. Retest a withdrawn device's fresh access and
+the retained device's delivery. Compare the restored
+inventory with the independently held reference and reconcile later
+issuances and withdrawals before returning it to service. If the publisher
+also lost its signed output, use the [publisher recovery options](../dev/federation-testbed/README.md#schedule-publication-and-receiver-pulls-on-linux)
+with the separately approved publication and private inventory backup.
+Supply an independently retained digest for each.
 [Inventory restore commands](../dev/federation-testbed/README.md#rehearse-an-issuance-inventory-restore)
 
 Have the second operator restore the chosen application and relay release

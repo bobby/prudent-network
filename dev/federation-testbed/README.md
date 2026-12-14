@@ -39,8 +39,9 @@ The probe uses synthetic Prudent manifests and a removal marker. It verifies
 and records both certificates in a fresh durable inventory before producing the
 receiver blocklist. It exercises the local applier against one Linux receiver,
 including an unavailable control socket, a successful retry, and restart.
-Authenticated multi-receiver distribution and mobile apply behavior remain
-#71/#72 requirements.
+This first command is the local apply control. The signed consumer CI job
+below exercises authenticated distribution to both receivers. Mobile and
+physical field validation remain under #263 and #78.
 
 The consumer evidence workflow also runs the stock Nebula enrollment and
 withdrawal commands against a synthetic HTTPS authority on loopback. The
@@ -56,7 +57,11 @@ then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
 publication stops the old key's traffic while the replacement stays
-connected. A subsequent device withdrawal also stops the replacement.
+connected. A subsequent device withdrawal also stops the replacement. For each
+receiver, the report records the acknowledgement, established IPv4 and IPv6
+tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
+and outdated acknowledgements keep the fleet result incomplete.
+[Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
 ## Operate the local Nebula issuance inventory
 
@@ -69,18 +74,23 @@ agent. Supply every approved endpoint address including its prefix. Repeat
 Use `issue` to derive the certificate's public key and groups from the
 manifest, cap its duration, verify the resulting certificate against the
 receiver CA bundle, and commit its fingerprint before emitting the certificate
-PEM. It checks both recorded withdrawals and the local marker for the member.
-The member already holds the corresponding device private key.
+PEM. Before and after the commit, it checks recorded withdrawals, recorded
+host-key retirements, and the local withdrawal marker. A deny first observed
+after the commit suppresses certificate output and keeps the committed
+fingerprint available for the blocklist. The member already holds the
+corresponding device private key.
 
 Initialize one inventory per deployment with its nonzero deployment ID.
 The ID must match the value used when projecting manifests and markers and
 when signing publications. A mismatched inventory refuses the operation
 before the publisher reconciles records or signs a snapshot.
 
-Verify the signer's clock before initializing its inventory. The issuer
-blocks certificate release when its clock falls below the retained floor.
-Local withdrawal remains available. The revised inventory schema records
-each certificate's public host key. Earlier pre-release inventories lack
+Verify the signer's clock before initializing its inventory. The issuer checks
+time both before and after the inventory commit. If the clock regresses
+or the certificate expires across that commit, the issuer withholds the
+certificate bytes and keeps the committed fingerprint available for
+withdrawal. Local withdrawal remains available. The revised inventory schema
+records each certificate's public host key. Earlier pre-release inventories lack
 that information and cannot be opened by the new signer. Retain them as
 restricted evidence and retire the earlier deployment's CA trust before
 reprovisioning a fresh inventory and receiver baseline.
@@ -138,10 +148,36 @@ effective denial and retained access with the replacement, and retain the
 new inventory backup separately. Use full member withdrawal for a lost
 or untrusted membership device.
 
+### Export a pilot credential roster
+
+Before the withdrawal exercise, back up the issuance inventory after recording
+the test device's initial certificate and renewals. Retain the backup digest
+separately. Export that device's still-valid certificate fingerprints from
+the exact backup. Use the planned baseline time minus the approved clock
+uncertainty for the earliest baseline time, in Unix milliseconds.
+
+```sh
+(
+  umask 077
+  python3 "$inventory" --inventory "$pre_withdrawal_backup" --deployment "$deployment_id" \
+    pilot-credentials --reference-sha256 "$approved_backup_sha256" \
+    --subject "$withdrawn_device_thumbprint" --earliest-baseline-ms "$earliest_baseline_ms" \
+    > "$private_credential_roster"
+)
+```
+
+Keep the SQLite backup with the issuer and share only the selected device's
+roster through the restricted evidence channel. Record its exact SHA-256 in
+the field plan approval. Include every fingerprint in the roster when planning
+the traffic observations. The export checks the backup digest and deployment
+and rejects a backup that already records withdrawal for this device.
+
 ### Rehearse an issuance inventory restore
 
 Create a consistent SQLite backup in a private directory and retain a recent
-copy independently of the live host. Use distinct backup names so an older
+copy independently of the live host. The backup command reports the SHA-256
+digest of the completed SQLite file. Retain that digest with the operator's
+approval in separate custody. Use distinct backup names so an older
 restore cannot overwrite the comparison point. Pause issuance and publication
 while evaluating a candidate restore. Have the second operator check it against
 the latest independently retained copy before restoring service.
@@ -150,7 +186,7 @@ the latest independently retained copy before restoring service.
 inventory=dev/federation-testbed/scripts/nebula-issuance-inventory.py
 python3 "$inventory" --inventory "$live_inventory" --deployment "$deployment_id" backup --out "$new_backup"
 python3 "$inventory" --inventory "$candidate_restore" --deployment "$deployment_id" check-recovery \
-  --reference "$independently_retained_inventory"
+  --reference "$independently_retained_inventory" --reference-sha256 "$approved_inventory_digest"
 ```
 
 The check requires both inventories to use the approved deployment ID and
@@ -223,13 +259,42 @@ rotation retain their own evidence requirements. [ADR-0151](../../decisions/ADR-
 
 Serve the immutable artifact from a private HTTPS origin that requires client
 certificates. Give each receiver its own transport key and certificate, plus
-the operator's transport CA bundle. Configure the origin to accept only the
-deployment's authorized client certificates and disable request histories.
+the operator's transport CA bundle.
+
+The [dedicated Caddy configuration](caddy/withdrawals.Caddyfile), exercised
+with standard Caddy v2.11.9, serves `GET` and `HEAD` on `/withdrawals.cose`.
+It requires both a trusted client certificate chain and an explicitly approved
+receiver leaf certificate. The listener omits HTTP request logs, including
+request error records, and disables the admin API. Set these environment
+variables for a standalone Caddy invocation. For Linux service deployment,
+use the [publisher and origin units below](#schedule-publication-and-receiver-pulls-on-linux).
+
+| Variable | Value |
+| --- | --- |
+| `PRUDENT_NEBULA_ORIGIN_HOST` | Private DNS name in the server certificate SAN, reachable by the receivers on both planned network paths. |
+| `PRUDENT_NEBULA_ORIGIN_PORT` | Private listener port, for example `8443`. |
+| `PRUDENT_NEBULA_ORIGIN_BIND` | Private interface address. Use an explicit address. |
+| `PRUDENT_NEBULA_ORIGIN_CERT`, `PRUDENT_NEBULA_ORIGIN_KEY` | Server certificate chain and private key files. |
+| `PRUDENT_NEBULA_ORIGIN_CLIENT_CA` | PEM bundle of trusted receiver transport CA certificates. |
+| `PRUDENT_NEBULA_ORIGIN_RECEIVERS` | PEM bundle of approved receiver leaf certificates. Include each approved receiver's public certificate. |
+| `PRUDENT_NEBULA_ORIGIN_DIRECTORY` | Read-only for the listener account. The publisher writes `withdrawals.cose` here. |
+
+Run `caddy validate --config /path/to/withdrawals.Caddyfile --adapter caddyfile`
+with the service's environment and permissions. Start the dedicated service
+with `caddy run` and the same options. Once validated, restart the dedicated
+service to apply changes to the approved leaf bundle. For routine rotation,
+approve both leaves during the handoff, then remove the old one. Check that
+removed transport certificates fail and approved receivers still fetch.
+The receiver URL is `https://<private-name>:<port>/withdrawals.cose`.
+
 The one-shot receiver command can run under the operator's usual scheduler.
 It verifies the HTTPS server identity and then verifies the signed artifact
 before updating the receiver. The endpoint must speak HTTP/1.1 over TLS 1.3
-and provide a `Content-Length` for the binary artifact. A failed poll exits
-without changing the locally retained withdrawal state.
+and provide a `Content-Length` for the binary artifact. If the transfer fails
+and independent continuity storage contains a pending target for the
+configured publisher and deployment, the receiver retries that retained
+reload. The sync still exits unsuccessfully to report the failed transfer.
+Use `status` to check whether the retained generation is now acknowledged.
 
 ```sh
 python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
@@ -241,7 +306,11 @@ python3 "$applier" --config-dir "$receiver_config_dir" sync-signed \
 
 The opt-in integration test uses OpenSSL to create throwaway TLS credentials
 and starts a mutual TLS publisher in isolated network namespaces. Both Linux
-receivers fetch the same signed publication. The probe disconnects one
+receivers fetch the same signed publication. Set `PRUDENT_NEBULA_LAB_CADDY` to
+the Caddy binary to also exercise the deployment configuration. The live
+receiver stages the withdrawal from Caddy, and the probe checks that a
+same-CA unlisted certificate, a listed foreign certificate, and a client
+without a certificate cannot fetch it. The probe disconnects one
 receiver's dedicated publisher link before the issuer withdraws the member.
 The isolated receiver's pull fails while its prior acknowledgement and
 application access still hold. After the link returns, the probe measures
@@ -277,15 +346,60 @@ python3 -B "$publisher_program" --inventory "$issuance_inventory" \
   --keys-dir "$publisher_keys" --out "$https_publication_file"
 ```
 
+Use `--initialize` on the first publication of a new deployment. The
+scheduled command requires a retained publication. If the publication was
+lost or the publisher storage was restored, stop the publication timer
+and verify the restored private inventory against its independent reference
+as in the [issuance inventory restore](#rehearse-an-issuance-inventory-restore).
+Then use the regular publisher command with the approved signed publication,
+its digest, and the separately retained private inventory and its approved
+digest.
+
+```sh
+--recover-from "$independently_retained_publication" --expected-sha256 "$approved_publication_digest" \
+  --reference-inventory "$independently_retained_inventory" \
+  --reference-inventory-sha256 "$approved_inventory_digest"
+```
+
+The command verifies the exact recovery publication under the configured
+publisher and deployment. The new inventory must preserve the generation
+and denies from both the recovery publication and any existing publication.
+It also checks the issuance, withdrawal, host-key retirement and signer
+time history against the reference inventory in the same SQLite read
+transaction that produces the snapshot for signing. It copies the selected
+reference backup into private temporary storage, checks the complete file
+against its approved digest, and reads the verified copy. Keep both
+references and both approved digests outside the publisher backup. Keep the inventory
+reference in private storage outside the served directory.
+Continue checking reconciliation and receiver acknowledgements before the
+Site resumes normal service.
+
 The [systemd examples](systemd/) use `/usr/local/lib/prudent-nebula` for the
 Python tools, including `nebula_withdrawal_io.py`, and `/usr/local/bin` for
-both Nebula and `prudent-meshd`. Set the publisher account and paths to match
-the deployment. The publisher account needs read access to the protected agent
-output, publisher keys and pin, and write access to its issuance and publication
-directories. The HTTPS server needs read access only to the signed artifact.
-Keep directory listing disabled. For a separate web service account, use a
-setgid publication directory with a group authorized to read the artifact.
-The publisher emits the file with mode `0640`.
+Nebula, `prudent-meshd` and Caddy. Set up the dedicated system accounts
+`prudent-nebula-publisher` and `prudent-nebula-origin`. The publisher needs
+its protected agent output, keys and pin, and write access to inventory and
+publication state. The origin only needs access to its transport credentials
+and the published artifact. The supplied units use a separate setgid
+publication directory so every replacement artifact inherits the origin's
+group. The publisher writes the artifact with mode `0640`.
+
+```sh
+sudo install -d -o prudent-nebula-publisher -g prudent-nebula-origin -m 2750 /srv/prudent-nebula-withdrawals
+sudo install -d -o root -g prudent-nebula-origin -m 0750 /etc/prudent-nebula-origin
+sudo install -o root -g prudent-nebula-origin -m 0640 \
+  dev/federation-testbed/caddy/withdrawals.Caddyfile /etc/prudent-nebula-origin/withdrawals.Caddyfile
+```
+
+Install `server.pem`, `server.key`, `receiver-ca.pem` and `receivers.pem`
+in `/etc/prudent-nebula-origin` with ownership `root:prudent-nebula-origin`
+and mode `0640`. Put only the private DNS name, bind address and unprivileged
+port in the root-owned `/etc/prudent-nebula-origin/origin.env`. Supply
+`PRUDENT_NEBULA_ORIGIN_HOST`, `PRUDENT_NEBULA_ORIGIN_BIND` and
+`PRUDENT_NEBULA_ORIGIN_PORT`. Keep the name resolvable from each receiver
+when its upstream DNS is unavailable. The service validates the Caddyfile
+under the origin account before starting. Restart the service to apply
+changes to the allowlist or the server certificate.
 
 The publisher unit uses a `prudent-meshd` build with `nebula-enrollment`
 and the Site's issuer configuration at
@@ -294,16 +408,24 @@ and the Site's issuer configuration at
 `.json` records, a private `markers` spool, and an `authority` directory
 for the configured protected status history. Keep these paths out of the
 served publications directory. Each activation scans enrollment records
-once before publishing. A failed source or invalid record appears in the
-aggregate reconciliation report. Confirmed withdrawals still publish, and
-the service reports a nonzero result when reconciliation is incomplete.
+once before publishing. It compares valid records with the device and
+credential pairs with unexpired certificates in the issuance inventory,
+excluding recorded device withdrawals and host-key retirements. Check the aggregate report for missing credentials, invalid
+records, unavailable sources, and new issuances that arrived during the
+scan. Confirmed withdrawals still publish. The service returns a nonzero
+result when reconciliation is incomplete, including when it cannot read the
+issuance roster. Previous records without a credential identifier must be
+recreated from verified enrollment evidence. Preserve the existing receiver
+blocklists while doing so.
+[Reconciliation coverage](../../decisions/ADR-0162-nebula-reconciliation-coverage.md)
 
 The publisher environment file sets `NEBULA_WITHDRAWAL_DEPLOYMENT`. The
 receiver file sets that value and `NEBULA_WITHDRAWAL_URL`. The receiver service
 must use the same private `/etc/nebula` directory and operating-system account
 as the running Nebula daemon. Configure its TLS files and publisher pin as in
-the HTTPS example above. Start each service manually on its assigned host to
-verify the setup before enabling the corresponding timer. Adjust the example
+the HTTPS example above. Start the origin and verify the receiver can fetch
+the generation produced by the publisher. Start each service manually on
+its assigned host before enabling startup or timers. Adjust the example
 cadence to the pilot's measured withdrawal budget.
 
 Provision `/var/lib/prudent-nebula/withdrawals` as a private directory
@@ -331,8 +453,10 @@ sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiv
 Install the [Nebula startup drop-in](systemd/nebula.service.d/20-prudent-withdrawals.conf)
 before starting or restarting the receiver. It installs the retained denies
 before Nebula begins listening. A missing or unstaged independent state stops
-startup. The first online sync records a live reload acknowledgement. Use the
-same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
+startup. The drop-in marks the retained generation pending on every start.
+A previous acknowledgement remains visible as history. The next sync can
+confirm the new daemon's reload even when the publisher is unreachable. Use
+the same `--continuity-dir` in apply, sync, and status commands. Keep a trusted
 recovery copy of the latest independent state in separate custody.
 [Receiver restore design](../../decisions/ADR-0154-nebula-receiver-restore-continuity.md)
 
@@ -346,33 +470,67 @@ and publication after checking each receiver's floor. A signer and inventory
 recovered from backup still need the deployment's independent continuity
 check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
 
+## Recover a restored Nebula receiver offline
+
+If the receiver configuration and its separate continuity directory both
+came from backup, keep Nebula and its sync timer stopped. On a trusted
+console obtain the current, complete signed withdrawal publication and its
+approved SHA-256 digest independently of the backup. Use the provisioned
+deployment and publisher pin. Run the command as the receiver account.
+
+```sh
+python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
+  --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
+  recover-signed --snapshot "$approved_snapshot" --expected-sha256 "$approved_digest" \
+  --prudent-meshd "$prudent_meshd" --publisher "$publisher_pin" --deployment "$deployment_id"
+```
+
+If the independent state file is absent, provision its private directory if
+needed and add `--state-lost` to the same command. This option requires a
+complete signed publication and refuses to replace any existing state file.
+Preserve the surviving configuration fragment. Recovery checks that the
+approved publication includes every deny that still appears there.
+
+A successful command stages the target with reload pending and clears the
+restored acknowledgement. It leaves the configuration fragment for
+`prepare-start` to install before Nebula listens. Start through the configured
+startup hook, then confirm denied and retained traffic and collect a fresh live
+reload acknowledgement. A failed publisher fetch can still reload the staged
+target while reporting the fetch failure. If the approved publication or digest
+is unavailable, keep the receiver stopped and resolve the record with the
+Site operator.
+
 ## Check a complete set of Nebula receiver acknowledgements
 
 Assign each expected receiver a short synthetic label before the drill.
-Collect its receipt through an authenticated operator channel or directly
-at its local console. Keep the receipt files in the restricted operator
-record.
+Generate one new random collection ID at the start of each fleet check,
+including after any restart or restore. Use that same ID on every receiver
+through an authenticated operator channel or at the local console. Run the
+receiver command once on each receiver with its assigned label. Keep the
+receipt files in the restricted operator record.
 
 ```sh
+collection_id=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
+
 sudo -u "$nebula_account" python3 -B /usr/local/lib/prudent-nebula/nebula-receiver-apply.py \
   --config-dir /etc/nebula --continuity-dir /var/lib/prudent-nebula/withdrawals \
-  status --receipt site-a > site-a.json
+  status --receipt site-a --collection-id "$collection_id" > site-a.json
 
 python3 -B ./scripts/nebula-check-acknowledgements.py \
   --snapshot "$approved_snapshot" --deployment "$deployment_id" \
   --publisher "$publisher_pin" --prudent-meshd "$prudent_meshd" \
+  --collection-id "$collection_id" \
   --expect-receiver site-a --expect-receiver site-b \
   --receipt site-a=site-a.json --receipt site-b=site-b.json
 ```
 
 The collector verifies the signed publication against the pinned deployment
 and compares each receipt to its exact inventory and publisher binding. It
-exits unsuccessfully if an expected receipt is missing, pending, bound to a
-different publication or receiver, or incomplete. Receipts describe the
-retained target and reload acknowledgement and include no certificate
-fingerprints or connection logs. Their origin depends on authenticated
-operator collection. Field operators measure actual denial and unaffected
-traffic separately.
+exits unsuccessfully for a missing, pending, mismatched, or incomplete
+receipt. A receipt from an earlier collection fails even when the inventory
+is unchanged. Receipts describe the retained target and reload
+acknowledgement. Keep using an authenticated operator channel to verify
+their origin and measure actual denial and unaffected traffic separately.
 [Receiver runbook](../../docs/pilot-operator-runbook.md)
 
 ## Run an observation smoke
@@ -605,6 +763,17 @@ and physical connectivity and power remain field checks.
 
 ### SimpleX over Nebula with signed withdrawal
 
+The signed drill also checks ordinary IPv6 unicast independently of SimpleX.
+Its v2 Nebula host certificates carry approved IPv4 and IPv6 overlay addresses.
+The underlay remains IPv4. Linux endpoints send TCP echo traffic and UDP
+datagrams to a literal IPv6 address at each receiver. Both overlapping
+certificates and a retained control must work before withdrawal. After each
+receiver applies the signed withdrawal, an established IPv6 TCP connection
+must stop carrying traffic, and both withdrawn certificates must lose fresh
+IPv6 TCP and UDP access. The lab repeats fresh denial after restart and
+requires the retained control to deliver on both transports at each checkpoint.
+Physical dual-stack client and site configuration still need field evidence.
+
 Use the same staged SimpleX assets and virtual environment for the live
 Nebula drill. This adds nftables in the isolated Linux relay namespace.
 The SMP and XFTP ports accept ingress only through Nebula and loopback.
@@ -617,7 +786,12 @@ recipient does not observe delivery in five seconds, and verifies fresh
 traffic for a retained device. After healing, the pending message and a
 fresh reply must arrive using the same correspondent code. The signed
 withdrawal and receiver restart checks then run against the same routed
-endpoint. Before withdrawing network access, the probe checks the same
+endpoint. The routed client's egress guard allows the provisioned Nebula
+peer addresses, the overlay relays, the local test API, and the isolated
+traffic probes. IPv4 and IPv6 test packets to unapproved destinations must
+hit its deny counter. The counter must then stay flat through link loss,
+withdrawal, and restart. Only aggregate TCP and UDP counts are retained.
+Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
 removal twice. The first member stays online. In the second case, the routed
 member's link is down when the owner removes it and the remaining members
@@ -626,8 +800,14 @@ notice. The probe stops that client, reopens its original database, and checks
 that fresh group sends are still rejected and that no post-removal messages
 arrive during the eight-second observation. The original direct contact code
 and delivery are preserved, and the remaining members still exchange group
-messages. The drill also verifies sender attribution for the same-named
-profiles. The additional profile runs on a retained Nebula endpoint.
+messages. Both recipients download the same synthetic attachment before
+removal. A retained member then verifies a fresh 128 KiB attachment byte
+for byte after online removal, during the routed link cut, and after the
+removed client restarts. The removed client receives no matching attachment
+offer during the eight-second watches after removal, reconnection, and
+restart. The removed client still verifies a direct attachment of the
+same size in each phase. The drill also verifies sender attribution for
+the same-named profiles. The additional profile runs on a retained Nebula endpoint.
 
 The signed Nebula drill queues two attachments on the XFTP relay while the
 departing client is still admitted. It attempts one download after withdrawal
@@ -761,13 +941,15 @@ while leaving its shared LAN connected still needs a device-level control.
 
 Add `--group-check` to either the plain-LAN or native SimpleX command. The
 drill creates a three-member group and verifies delivery to every
-member before the owner removes one member. The removed client's group
-send must be rejected. The two retained members then exchange fresh group
-messages, and the removed client is observed for eight seconds for new
-group delivery.
+member before the owner removes one member. Both recipients download and
+verify a group attachment before removal. The removed client's group send
+must then be rejected, and the retained members must exchange fresh group
+messages and verify a new 128 KiB group attachment. The probe watches for
+either a fresh message or an attachment offer on the removed client for
+eight seconds.
 
-A direct exchange with the removed client uses the same relay after removal
-and verifies that the device is still connected. The probe uses synthetic
+The removed client still exchanges direct messages and downloads a verified
+direct attachment through the same relays after removal. The probe uses synthetic
 profiles and records outcomes without message bodies or contact codes. The
 native probe checks group removal before its separate signed-network
 withdrawal. The group check does not measure removal of previously delivered

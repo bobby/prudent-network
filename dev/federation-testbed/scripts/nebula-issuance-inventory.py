@@ -6,6 +6,7 @@ import base64
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from hashlib import file_digest, sha256
 import ipaddress
 import json
 import os
@@ -20,11 +21,16 @@ import time
 
 import yaml
 
+from nebula_withdrawal_io import MAX_RECONCILIATION_CREDENTIALS
+
 VERSION = "1.12.0"
 MAX_CERTIFICATE_BYTES = 16 * 1024
 MAX_CA_BYTES = 64 * 1024
 MAX_MANIFEST_BYTES = 16 * 1024
 MAX_RECORDS = 65536
+MAX_PILOT_CREDENTIALS = 16
+# Bounded copies of standalone backups for the fixed-width inventory tables.
+MAX_REFERENCE_BYTES = 128 * 1024 * 1024
 MAX_SPOOL_ENTRIES = 2 * MAX_RECORDS
 MAX_GROUPS = 128
 MAX_NETWORKS = 16
@@ -236,15 +242,18 @@ def check_inventory_directory(path):
         raise InvalidInput("inventory directory must be private and owned by the operator")
 
 
+def check_inventory_file(metadata):
+    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+            or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
+        raise InvalidInput("inventory file must be private and owned by the operator")
+
+
 def private_inventory(path, initialize=False, *, read_only=False):
     check_inventory_directory(path.parent)
     if initialize:
         descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(descriptor)
-    metadata = path.lstat()
-    if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
-            or metadata.st_mode & 0o077 or metadata.st_nlink != 1):
-        raise InvalidInput("inventory file must be private and owned by the operator")
+    check_inventory_file(path.lstat())
     mode = "ro" if read_only else "rw"
     return sqlite3.connect(path.absolute().as_uri() + f"?mode={mode}", uri=True, timeout=5,
                            isolation_level=None)
@@ -282,13 +291,20 @@ def assert_space(database, table):
         raise InvalidInput("inventory capacity reached")
 
 
+def check_inventory_denials(database, subject, host_key, *, issuing):
+    withdrawn, retired = database.execute("""
+        SELECT EXISTS(SELECT 1 FROM withdrawn WHERE subject = ?),
+               EXISTS(SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?)
+    """, (subject, subject, host_key)).fetchone()
+    if withdrawn:
+        raise InvalidInput("subject already withdrawn")
+    if issuing and retired:
+        raise InvalidInput("host key already retired")
+
+
 def record_issuance(database, record, *, issuing):
     fingerprint, member, host_key, ca, vc_id, expiry = record
-    if database.execute("SELECT 1 FROM withdrawn WHERE subject = ?", (member,)).fetchone():
-        raise InvalidInput("subject already withdrawn")
-    if issuing and database.execute("SELECT 1 FROM retired_host_keys WHERE subject = ? AND host_key = ?",
-                                    (member, host_key)).fetchone():
-        raise InvalidInput("host key already retired")
+    check_inventory_denials(database, member, host_key, issuing=issuing)
     previous = database.execute("SELECT subject, host_key, ca, vc_id, expiry_ms FROM issued WHERE fingerprint = ?",
                                 (fingerprint,)).fetchone()
     if previous is not None:
@@ -401,6 +417,24 @@ def snapshot(database):
             "withdrawn_subjects_without_records": unknown}
 
 
+def reconciliation_roster(database):
+    now_ms = checked_signer_time(read_signer_floor(database))
+    rows = database.execute("""
+        SELECT DISTINCT issued.subject, issued.vc_id FROM issued
+        WHERE issued.expiry_ms > ?
+          AND NOT EXISTS (SELECT 1 FROM withdrawn WHERE withdrawn.subject = issued.subject)
+          AND NOT EXISTS (SELECT 1 FROM retired_host_keys
+                          WHERE retired_host_keys.subject = issued.subject
+                            AND retired_host_keys.host_key = issued.host_key)
+        ORDER BY issued.subject, issued.vc_id LIMIT ?
+        """, (now_ms, MAX_RECONCILIATION_CREDENTIALS + 1))
+    roster = [(identifier(subject, HEX32, "stored subject"),
+               identifier(vc_id, HEX16, "stored credential identifier")) for subject, vc_id in rows]
+    if len(roster) > MAX_RECONCILIATION_CREDENTIALS:
+        raise InvalidInput("active issuance roster exceeds the reconciliation limit")
+    return roster
+
+
 def check_scope(database, deployment):
     if (database.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID
             or database.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION):
@@ -411,7 +445,6 @@ def check_scope(database, deployment):
 
 def recovery_state(database, deployment):
     database.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 64 * 1024)
-    database.execute("BEGIN")
     check_scope(database, deployment)
     if database.execute("PRAGMA quick_check(1)").fetchone() != ("ok",):
         raise InvalidInput("inventory integrity check failed")
@@ -440,7 +473,6 @@ def recovery_state(database, deployment):
             or not retired.issubset(issued_keys)
             or generation != len(issued) + len(withdrawn) + len(retired)):
         raise InvalidInput("inventory generation does not match issuance, withdrawal and retirement records")
-    database.commit()
     return generation, issued, withdrawn, retired, floor_ms
 
 
@@ -457,8 +489,12 @@ def backup_inventory(database, destination, deployment):
         try:
             with closing(sqlite3.connect(temporary, isolation_level=None)) as copy:
                 database.backup(copy, pages=256, progress=backup_progress)
+                copy.execute("BEGIN")
                 generation, _, _, _, _ = recovery_state(copy, deployment)
             os.fsync(file.fileno())
+            if os.fstat(file.fileno()).st_size > MAX_REFERENCE_BYTES:
+                raise InvalidInput("inventory backup exceeds the recovery size limit")
+            digest = file_digest(file, "sha256").hexdigest()
             try:
                 os.link(temporary, destination)
             except FileExistsError:
@@ -466,12 +502,44 @@ def backup_inventory(database, destination, deployment):
         finally:
             temporary.unlink(missing_ok=True)
     sync_inventory_directory(destination.parent)
-    print(json.dumps({"generation": generation}))
+    print(json.dumps({"generation": generation, "sha256": digest}))
 
 
-def check_recovery(database, reference_path, deployment):
-    with closing(private_inventory(reference_path, read_only=True)) as reference:
-        reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = recovery_state(reference, deployment)
+def read_reference_state(path, deployment):
+    with closing(private_inventory(path, read_only=True)) as reference:
+        reference.execute("BEGIN")
+        return recovery_state(reference, deployment)
+
+
+def verified_reference_state(path, deployment, expected_sha256):
+    identifier(expected_sha256, HEX32, "expected reference inventory digest")
+    check_inventory_directory(path.parent)
+    with tempfile.TemporaryDirectory(prefix="prudent-nebula-reference-") as directory:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as copy:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as source:
+                check_inventory_file(os.fstat(source.fileno()))
+                digest = sha256()
+                remaining = MAX_REFERENCE_BYTES
+                while chunk := source.read(min(1024 * 1024, remaining + 1)):
+                    remaining -= len(chunk)
+                    if remaining < 0:
+                        raise InvalidInput("reference inventory exceeds the recovery size limit")
+                    digest.update(chunk)
+                    copy.write(chunk)
+        if digest.hexdigest() != expected_sha256:
+            raise InvalidInput("reference inventory differs from the independently approved digest")
+        return read_reference_state(Path(copy.name), deployment)
+
+
+def check_recovery(database, inventory_path, reference_path, deployment, expected_sha256):
+    if inventory_path.resolve() == reference_path.resolve():
+        raise InvalidInput("use a separately retained reference inventory")
+    if expected_sha256 is None:
+        reference = read_reference_state(reference_path, deployment)
+    else:
+        reference = verified_reference_state(reference_path, deployment, expected_sha256)
+    reference_generation, reference_issued, reference_withdrawn, reference_retired, reference_floor = reference
     generation, issued, withdrawn, retired, floor_ms = recovery_state(database, deployment)
     if generation < reference_generation:
         raise InvalidInput("recovered inventory generation regressed")
@@ -483,7 +551,30 @@ def check_recovery(database, reference_path, deployment):
         raise InvalidInput("recovered inventory lost a recorded host key retirement")
     if floor_ms < reference_floor:
         raise InvalidInput("recovered inventory signer time floor regressed")
-    print(json.dumps({"generation": generation, "reference_generation": reference_generation}))
+    return {"generation": generation, "reference_generation": reference_generation}
+
+
+def pilot_credentials(args, deployment):
+    subject = identifier(args.subject, HEX32, "pilot subject")
+    cutoff = args.earliest_baseline_ms
+    if not 0 < cutoff < 2**63:
+        raise InvalidInput("invalid pilot baseline time")
+    generation, issued, withdrawn, _, _ = verified_reference_state(args.inventory, deployment, args.reference_sha256)
+    if subject in withdrawn:
+        raise InvalidInput("pilot reference already records withdrawal for this subject")
+    fingerprints = sorted(fingerprint for fingerprint, member, _, _, _, expiry in issued
+                          if member == subject and expiry > cutoff)
+    if len(fingerprints) > MAX_PILOT_CREDENTIALS:
+        raise InvalidInput("pilot credential roster exceeds the limit")
+    return {
+        "version": 1,
+        "deployment": deployment,
+        "subject": subject,
+        "earliest_baseline_ms": cutoff,
+        "inventory_sha256": args.reference_sha256,
+        "generation": generation,
+        "fingerprints": fingerprints,
+    }
 
 
 def main():
@@ -510,19 +601,33 @@ def main():
     withdraw.add_argument("--marker", type=Path, required=True)
     spool = operations.add_parser("withdraw-spool")
     spool.add_argument("--directory", type=Path, required=True)
-    operations.add_parser("snapshot")
+    snapshot_operation = operations.add_parser("snapshot")
+    snapshot_operation.add_argument("--reference", type=Path, help="verify recovery history in the snapshot transaction")
+    operations.add_parser("reconciliation-roster")
     backup = operations.add_parser("backup")
     backup.add_argument("--out", type=Path, required=True)
     recovery = operations.add_parser("check-recovery")
     recovery.add_argument("--reference", type=Path, required=True)
+    pilot = operations.add_parser("pilot-credentials")
+    pilot.add_argument("--reference-sha256", required=True)
+    pilot.add_argument("--subject", required=True)
+    pilot.add_argument("--earliest-baseline-ms", type=int, required=True)
+    for operation in (snapshot_operation, recovery):
+        operation.add_argument("--reference-sha256", help="independently approved digest of the private reference backup")
     args = parser.parse_args()
+    if args.operation == "snapshot" and (args.reference is None) != (args.reference_sha256 is None):
+        parser.error("--reference and --reference-sha256 must be supplied together for a recovery snapshot")
     deployment = identifier(args.deployment, HEX32, "deployment identifier")
     if deployment == "00" * 32:
         raise InvalidInput("deployment identifier cannot be zero")
     if args.operation == "init":
         initialize(args.inventory, deployment)
         return
-    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot"}
+    if args.operation == "pilot-credentials":
+        print(json.dumps(pilot_credentials(args, deployment)))
+        return
+    read_only = args.operation in {"backup", "check-deployment", "check-recovery", "snapshot",
+                                   "reconciliation-roster"}
     with closing(private_inventory(args.inventory, read_only=read_only)) as database:
         check_scope(database, deployment)
         if args.operation == "check-deployment":
@@ -530,14 +635,16 @@ def main():
         if args.operation == "backup":
             backup_inventory(database, args.out, deployment)
             return
-        if args.operation == "check-recovery":
-            if args.inventory.resolve() == args.reference.resolve():
-                raise InvalidInput("use a separately retained reference inventory")
-            check_recovery(database, args.reference, deployment)
-            return
-        if args.operation == "snapshot":
+        if args.operation in {"check-recovery", "snapshot", "reconciliation-roster"}:
             database.execute("BEGIN")
-            result = snapshot(database)
+            if args.operation == "check-recovery":
+                result = check_recovery(database, args.inventory, args.reference, deployment, args.reference_sha256)
+            elif args.operation == "snapshot":
+                if args.reference is not None:
+                    check_recovery(database, args.inventory, args.reference, deployment, args.reference_sha256)
+                result = snapshot(database)
+            else:
+                result = reconciliation_roster(database)
             database.commit()
             print(json.dumps(result))
             return
@@ -576,6 +683,10 @@ def main():
             record_withdrawals(database, subjects)
         database.commit()
         if args.operation == "issue":
+            check_pending_withdrawal(args.withdrawal_dir, policy.subject, deployment)
+            check_inventory_denials(database, policy.subject, policy.public_key, issuing=True)
+            if checked_signer_time(now_ms) >= record[-1]:
+                raise InvalidInput("certificate expired before release")
             sys.stdout.buffer.write(certificate)
         if args.operation == "withdraw-spool":
             print(json.dumps({"valid_markers": len(subjects), "invalid_markers": invalid_markers}))

@@ -32,13 +32,38 @@ Operator deny entries remain in the operator config files.
 
 Status reports the last live acknowledgement and indicates pending work
 when the current fragment differs from the retained target. Startup
-preparation leaves live acknowledgement to the running Nebula instance and
-the receiver sync operation.
+preparation marks the retained target pending before writing the fragment,
+even when that fragment already matches. The previous acknowledgement is
+historical until the new process acknowledges a reload. A transfer failure
+can trigger a local retry of
+a pending target already retained under the same publisher pin and deployment.
+The retry runs under the receiver locks and records an acknowledgement only
+after the control socket confirms reload. The sync still reports the failed
+transfer, and the retained generation changes only through a verified update.
 
-The restore guarantee covers an older receiver configuration restored
-while the independent state remains current. Joint storage loss or
-rollback requires an independently authenticated copy of the latest
-receiver state. The Linux systemd example provides the startup and timer
-hooks. Field operators still verify that their mounts and backups have
-the required independence and that their chosen receiver platform runs
-the equivalent startup check.
+Each fleet check uses a new operator-generated collection ID. A receipt
+with an earlier ID cannot satisfy a subsequent check for the same generation.
+Receipts are gathered over an authenticated operator channel or at the
+receiver console. The collection ID associates each file with that request.
+
+Ordinary startup repairs an older receiver configuration using the retained
+state. If both were restored, the operator keeps the daemon and sync timer
+stopped and stages the latest complete signed publication with
+`recover-signed`. The operator obtains that publication and its approved SHA-256
+digest from independent custody. Recovery verifies the pinned publisher
+and deployment, checks the candidate against both restored deny records,
+and refuses generation rollback or same-generation conflicts. It stages
+a pending target and clears the restored acknowledgement. The existing
+startup hook installs that target before Nebula listens. A live reload
+must acknowledge it afterward.
+
+Recovery depends on operators recognizing a joint restore and obtaining the
+current publication independently. The restored host cannot establish that
+a digest from the same backup is current. For loss of the independent
+state, use `recover-signed --state-lost` with the separately approved complete
+publication. It requires the state file to be absent, keeps the surviving
+fragment and any local continuity record as additional constraints, and
+leaves the target pending until the new process acknowledges live reload.
+The Linux systemd example provides the startup and
+timer hooks. Field operators verify the independence of their storage and
+whether their receiver platform runs the equivalent startup check.

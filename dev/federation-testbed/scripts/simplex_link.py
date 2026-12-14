@@ -48,6 +48,14 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
 """
 
 
+def prime_relay_path(source, target):
+    # Resolve neighbours against the live synthetic relay before the queue
+    # starts dropping packets. Otherwise a cold ARP exchange can lose a burst.
+    run(*namespace(source, sys.executable, "-B", "-c",
+                   "import socket, sys; socket.create_connection((sys.argv[1], 5223), timeout=3).close()",
+                   target))
+
+
 def observe_impaired_link(source, receiver, destination):
     with ExitStack() as stack:
         capture = start(
@@ -63,8 +71,9 @@ def observe_impaired_link(source, receiver, destination):
         require(capture.returncode == 0, "the impairment control receiver failed")
     arrivals = json.loads(output)
     sequences = [sequence for sequence, _ in arrivals]
-    require(0 < len(sequences) == len(set(sequences)) < PROBE_COUNT,
-            "the impairment control did not observe packet loss")
+    require(sequences, "the impairment control received no packets")
+    require(len(sequences) == len(set(sequences)) < PROBE_COUNT,
+            "the impairment control did not observe packet loss without duplicates")
     require(any(later < earlier for earlier, later in zip(sequences, sequences[1:])),
             "the impairment control did not observe packet reordering")
     require(any(delay_ms >= 60 for _, delay_ms in arrivals),
