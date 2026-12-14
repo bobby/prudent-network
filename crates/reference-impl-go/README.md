@@ -100,6 +100,11 @@ both list signatures, the expected network and the signed freshness window.
 Go reproduces the locked Rust bootstrap envelope byte for byte.
 [Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
+The X-Site trust discovery bundle has a closed, bounded container decoder.
+Go and Rust reproduce the shared empty and populated containers and reject
+the malformed witnesses. Each enclosed trust link and resulting authority
+path still requires verification. [Discovery fixtures](../../spec/vectors/x-site-trust-bundle/README.md)
+
 Go verifies a logged member, cross-Site trust link or Federation Group using
 the expected issuer keys and a receipt backed by an authenticated checkpoint.
 The receipt binds the exact envelope, all four issuer keys, the log identity,
