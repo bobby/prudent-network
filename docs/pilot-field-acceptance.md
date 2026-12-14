@@ -145,19 +145,40 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-aut
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
-  --site a --phase initial --source "issuer-config=$issuer_config" \
+  --site a --phase initial --status-max-age-ms "$observed_projection_status_age_ms" \
+  --source "issuer-config=$issuer_config" \
   --source "issuer-log-tls-root=$issuer_log_root" --source "issuer-status-tls-root=$issuer_status_root" \
   --source "projection-config=$projection_config" --source "projection-catalogue=$projection_catalogue" \
   --source "projection-site-root=$projection_site_root" --source "federation-policy=$federation_policy"
 ```
 
 Repeat `--source LABEL=FILE` for each approved additional status issuer pin.
-The command reads the bounded files and emits the Site, phase and digest map
-only when all the files match. Save that output in restricted storage. Copy
-its `file_sha256` into the corresponding Site and phase under
-`authority_sources` in the outage worksheet. Record an `evidence` reference
-to the local check and the actual operator settings. Leave both fields null
-if the observation is incomplete. The joint review reports counts only.
+Use the actual `--status-max-age-ms` from witnessed Nebula projection. The
+command checks the approved retained authority bound and hashes the bounded
+files. Save the private report and copy its `file_sha256` into the matching
+Site and phase under `authority_sources` in the outage worksheet.
+
+With the same approved inputs, exercise the age bound at each Site before
+enrollment and after restore. Use a controlled directly issued member and a
+single required signed status bucket. Keep the credential, checkpoint, CA,
+local signer lifetime cap and other source checks usable beyond the status
+age trial. Use the same current signed status bytes for both attempts.
+When the configured age is shorter than the signed lifetime, run the second
+attempt after the configured bound and before the signed expiry. Keep all
+required sources reachable so source loss cannot account for the refusal.
+
+| `status_age` field | Observation |
+| --- | --- |
+| `status_max_age_ms` | The limit used by both production projection attempts. |
+| `issued_at_ms`, `valid_until_ms` | The issue time and expiry from the authenticated status bucket. |
+| `not_after_ms` | Expiry from the stock certificate issued in the first attempt. It must fit within the earlier of signed expiry and the issue time plus the approved age. The check allows two whole-second roundings and the approved clock uncertainty for earlier expiry. |
+| `accepted`, `refused` | Each attempt's authenticated `earliest_ms` and `latest_ms` bounds and the actual signed publication's `status_sha256`. Both intervals must fit within the approved uncertainty and both digests must match. The first interval must precede the effective deadline and the second must reach or follow it. |
+| `refused_without_output` | Whether the aged attempt was refused and left neither a manifest nor a withdrawal record at its fresh output paths. |
+
+Record an `evidence` reference to the source checks, actual operator settings,
+verified certificate and both command outcomes. Keep the raw records private.
+Leave the observation fields null if the check is incomplete. The joint
+review reports counts only.
 
 ## Verify the correspondent at the device
 

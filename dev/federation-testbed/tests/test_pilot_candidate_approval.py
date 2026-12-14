@@ -170,26 +170,36 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def test_authority_source_command_hashes_the_actual_files_for_the_approved_phase(self):
         approval = self.prepare()["approval_sha256"]
         approved = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval)
+        age = self.candidate["operating_limits"]["retained_authority_max_age_ms"]
+        configured = ("--status-max-age-ms", str(age))
         files = self.source_files["b", "restored"]
         sources = [argument for label, path in files.items() for argument in ("--source", f"{label}={path}")]
-        result = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *sources)
+        result = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *configured, *sources)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {
             "version": 1,
             "approval_sha256": approval,
             "site": "b",
             "phase": "restored",
+            "status_max_age_ms": age,
             "file_sha256": self.candidate["site_authority_sources"]["b"]["restored"],
         })
-        wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *sources)
+        wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *configured, *sources)
         self.assertEqual(wrong_phase.returncode, 2, wrong_phase.stderr)
         self.assertFalse(wrong_phase.stdout)
         for wrong_sources in (sources[:-2], sources[:-2] + sources[:2]):
-            rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *wrong_sources)
+            rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *configured, *wrong_sources)
             self.assertEqual(rejected.returncode, 2, rejected.stderr)
             self.assertFalse(rejected.stdout)
+        wrong_age = self.invoke(
+            "verify-authority-sources", *approved, "--site", "b", "--phase", "restored",
+            "--status-max-age-ms", str(age + 1), *sources,
+        )
+        self.assertEqual(wrong_age.returncode, 2, wrong_age.stderr)
+        self.assertIn("differs from the approved retained authority bound", wrong_age.stderr)
+        self.assertFalse(wrong_age.stdout)
         files["projection-site-root"].write_text("substituted pin")
-        rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *sources)
+        rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *configured, *sources)
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
         self.assertIn("differs from the approved digest", rejected.stderr)
         self.assertFalse(rejected.stdout)
@@ -406,8 +416,17 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for site, phases in self.candidate["site_authority_sources"].items():
             for phase, files in phases.items():
                 row = self.outage["authority_sources"][site][phase]
-                self.assertEqual(row, {"file_sha256": None, "evidence": None})
-                row.update(file_sha256=files.copy(), evidence="ev-9806")
+                self.assertEqual(row, {"file_sha256": None, "status_age": None, "evidence": None})
+                row.update(
+                    file_sha256=files.copy(), evidence="ev-9806",
+                    status_age={
+                        "status_max_age_ms": 30_000,
+                        "issued_at_ms": 11_000, "valid_until_ms": 71_000, "not_after_ms": 41_000,
+                        "accepted": {"earliest_ms": 15_000, "latest_ms": 15_050, "status_sha256": "62" * 32},
+                        "refused": {"earliest_ms": 41_000, "latest_ms": 41_050, "status_sha256": "62" * 32},
+                        "refused_without_output": True,
+                    },
+                )
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
             self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
@@ -587,7 +606,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04",
-                        "b-android-05", "ev-9502", "ev-9604", "ev-9605", "ev-9805",
+                        "b-android-05", "ev-9502", "ev-9604", "ev-9605", "ev-9805", "62" * 32,
                         self.candidate["authority_exercise"]["policy_sha256"],
                         *self.candidate["authority_exercise"]["site_roots"].values(),
                         self.candidate["authority_exercise"]["unapproved_root"],
@@ -697,7 +716,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def test_review_rejects_missing_and_unapproved_source_evidence(self):
         options, _, _ = self.prepare_review()
         sources = self.outage["authority_sources"]
-        sources["a"]["initial"] = {"file_sha256": None, "evidence": None}
+        sources["a"]["initial"] = dict.fromkeys(sources["a"]["initial"])
         changed = sources["b"]["restored"]["file_sha256"]
         changed["projection-site-root"] = "64" * 32
         self.write_outage()
@@ -706,10 +725,41 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertEqual(summary["outage"]["authority_sources"], {
             "expected": 4, "pass": 2, "missing": 1, "digest-mismatch": 1,
+            "missing-age-trial": 0, "age-policy-mismatch": 0,
+            "age-boundary-unproven": 0, "unexpected-age-outcome": 0,
             "authority_source_checks_pass": False,
         })
         self.assertFalse(summary["review_checks_pass"])
         self.assertNotIn(changed["projection-site-root"], result.stdout + result.stderr)
+
+    def test_review_requires_the_approved_status_age_and_both_observed_boundary_cases(self):
+        options, _, _ = self.prepare_review()
+        row = self.outage["authority_sources"]["b"]["restored"]
+        original = deepcopy(row["status_age"])
+        for update, reason in (
+            ({"status_max_age_ms": 30_001}, "age-policy-mismatch"),
+            ({"not_after_ms": 41_001}, "unexpected-age-outcome"),
+            ({"refused_without_output": False}, "unexpected-age-outcome"),
+            ({"refused": original["refused"] | {"status_sha256": "63" * 32}}, "age-boundary-unproven"),
+            ({"refused": original["refused"] | {"earliest_ms": 40_999}}, "age-boundary-unproven"),
+            ({"refused": original["refused"] | {"latest_ms": 41_101}}, "age-boundary-unproven"),
+            ({"refused": original["refused"] | {"earliest_ms": 71_000, "latest_ms": 71_050}},
+             "age-boundary-unproven"),
+        ):
+            with self.subTest(update=update):
+                row["status_age"] = original | update
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["outage"]["authority_sources"][reason], 1)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertNotIn("62" * 32, result.stdout + result.stderr)
+        row["status_age"] = None
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outage"]["authority_sources"]["missing-age-trial"], 1)
 
     def test_review_requires_restore_evidence_from_both_sites(self):
         options, _, _ = self.prepare_review()

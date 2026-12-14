@@ -50,6 +50,8 @@ def candidate_from(path):
         raise InputError("invalid candidate operating limit")
     if limits["retained_authority_max_age_ms"] > limits["signed_status_max_age_ms"]:
         raise InputError("retained authority bound exceeds the signed status age bound")
+    if limits["signed_status_max_age_ms"] > pilot_outage.MAX_SIGNED_STATUS_AGE_MS:
+        raise InputError("signed status age exceeds the supported 24-hour status lifetime")
     pilot_privacy.validate_site_policies(candidate["site_privacy"])
     pilot_simplex.validate_profiles(candidate["simplex_profiles"])
     return raw, candidate
@@ -206,6 +208,8 @@ def main(argv=None):
     sources.add_argument("--site", choices=pilot_outage.SITES, required=True)
     sources.add_argument("--phase", choices=pilot_outage.SOURCE_PHASES, required=True)
     sources.add_argument("--source", metavar="LABEL=FILE", action="append", required=True)
+    sources.add_argument("--status-max-age-ms", metavar="MS", type=int, required=True,
+                         help="actual status age configured for witnessed projection")
     commands.add_parser("outage-worksheet", parents=[files, approvals],
                         help="list required outage observations for the approved run")
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
@@ -230,6 +234,8 @@ def main(argv=None):
             if args.command == "verify":
                 status, report = 0, binding | {"matching_site_digests": 2}
             elif args.command == "verify-authority-sources":
+                if args.status_max_age_ms != limits["retained_authority_max_age_ms"]:
+                    raise InputError("configured status age differs from the approved retained authority bound")
                 approved = candidate["site_authority_sources"][args.site][args.phase]
                 observed = pilot_outage.verify_source_files(args.source, approved)
                 status, report = 0, {
@@ -237,6 +243,7 @@ def main(argv=None):
                     "approval_sha256": binding["approval_sha256"],
                     "site": args.site,
                     "phase": args.phase,
+                    "status_max_age_ms": args.status_max_age_ms,
                     "file_sha256": observed,
                 }
             elif args.command == "outage-worksheet":
