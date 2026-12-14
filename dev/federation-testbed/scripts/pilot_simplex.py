@@ -1,6 +1,6 @@
-"""Check witnessed correspondent verification and endpoint-reported ratchet state."""
+"""Check witnessed correspondents, private-group access and endpoint ratchets."""
 
-from pilot_evidence import EVIDENCE, InputError, object_fields, read_json, text_pattern, version_one
+from pilot_evidence import EVIDENCE, InputError, duration, object_fields, read_json, text_pattern, version_one
 
 SITES = ("a", "b")
 SURFACES = ("direct", "private-group")
@@ -14,6 +14,16 @@ VERIFICATION_CASES = {
     "replacement": (*VERIFICATION, "prior_verification_inapplicable"),
     "replacement-after-restart": ("current_contact_still_verified", "retired_contact_separate"),
 }
+
+GROUP_ROLES = ("owner", "retained", "excluded")
+GROUP_EXPECTED = {
+    "excluded_send_rejected": True,
+    "excluded_received_text": False,
+    "excluded_received_attachment_offer": False,
+    "retained_group_delivery": True,
+    "excluded_direct_delivery": True,
+}
+GROUP_CASES = ("uninvited", "removed-online", "after-reconnect", "after-restart")
 
 
 def validate_profiles(profiles):
@@ -36,7 +46,29 @@ def validate_correspondents(pairs, delivery):
             raise InputError("SimpleX verification requires an approved correspondent behind a router")
 
 
-def worksheet(approval, pairs):
+def validate_groups(groups, delivery):
+    object_fields(groups, set(SITES), "SimpleX private-group Sites")
+    endpoints = {entry["id"]: entry["behind_router"] for entry in delivery["endpoints"]}
+    for site, group in groups.items():
+        object_fields(group, {"endpoints", "minimum_observation_ms"}, "approved SimpleX private group")
+        roles = group["endpoints"]
+        object_fields(roles, set(GROUP_ROLES), "SimpleX private-group roster")
+        if not all(isinstance(label, str) and label.startswith(site + "-") and label in endpoints
+                   for label in roles.values()) or len(set(roles.values())) != len(GROUP_ROLES):
+            raise InputError("private-group checks require distinct approved endpoints at each Site")
+        if not endpoints[roles["excluded"]] or not duration(group["minimum_observation_ms"], minimum=1):
+            raise InputError("private-group checks require a routed device and a finite observation window")
+
+
+def group_checks(case):
+    if case == "uninvited":
+        return GROUP_EXPECTED | {"uninvited_join_rejected": True}
+    if case == "after-reconnect":
+        return GROUP_EXPECTED | {"removal_during_link_outage": True}
+    return GROUP_EXPECTED
+
+
+def worksheet(approval, pairs, groups):
     return {
         "version": 1,
         "approval_sha256": approval,
@@ -45,6 +77,12 @@ def worksheet(approval, pairs):
                    "cases": {case: dict.fromkeys((*checks, "evidence"))
                              for case, checks in VERIFICATION_CASES.items()}}
             for site, pair in pairs.items()
+        },
+        "private_groups": {
+            site: {"endpoints": group["endpoints"],
+                   "cases": {case: dict.fromkeys((*group_checks(case), "observation_ms", "evidence"))
+                             for case in GROUP_CASES}}
+            for site, group in groups.items()
         },
         "sites": {
             site: {
@@ -98,9 +136,38 @@ def check_correspondents(observed, approved):
     return counts | {"correspondent_checks_pass": not (counts["missing"] or counts["verification-failed"])}
 
 
-def summarize(path, approval, profiles, pairs):
+def check_group_access(observed, approved):
+    object_fields(observed, set(SITES), "observed SimpleX private-group Sites")
+    counts = dict.fromkeys(("pass", "missing", "short-observation", "unexpected-outcome"), 0)
+    for site, observation in observed.items():
+        object_fields(observation, {"endpoints", "cases"}, "SimpleX private-group observation")
+        group = approved[site]
+        if observation["endpoints"] != group["endpoints"]:
+            raise InputError("observed SimpleX private group differs from the approved roster")
+        cases = observation["cases"]
+        object_fields(cases, set(GROUP_CASES), "SimpleX private-group cases")
+        for case, row in cases.items():
+            checks = group_checks(case)
+            object_fields(row, {*checks, "observation_ms", "evidence"}, "SimpleX group access observation")
+            if all(value is None for value in row.values()):
+                counts["missing"] += 1
+                continue
+            if (not text_pattern(row["evidence"], EVIDENCE) or not duration(row["observation_ms"], minimum=1)
+                    or any(type(row[key]) is not bool for key in checks)):
+                raise InputError("invalid SimpleX group access observation")
+            if any(row[key] != expected for key, expected in checks.items()):
+                counts["unexpected-outcome"] += 1
+            elif row["observation_ms"] < group["minimum_observation_ms"]:
+                counts["short-observation"] += 1
+            else:
+                counts["pass"] += 1
+    expected = len(SITES) * len(GROUP_CASES)
+    return {"expected": expected, **counts, "group_access_checks_pass": counts["pass"] == expected}
+
+
+def summarize(path, approval, profiles, pairs, groups):
     _, results = read_json(path, max_bytes=32 * 1024)
-    object_fields(results, {"version", "approval_sha256", "sites", "correspondents"}, "SimpleX results")
+    object_fields(results, {"version", "approval_sha256", "sites", "correspondents", "private_groups"}, "SimpleX results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval:
         raise InputError("SimpleX results do not refer to the jointly approved pilot run")
     sites = results["sites"]
@@ -120,6 +187,7 @@ def summarize(path, approval, profiles, pairs):
     return {
         "surfaces": totals,
         "correspondents": check_correspondents(results["correspondents"], pairs),
+        "private_groups": check_group_access(results["private_groups"], groups),
         "simplex_profile_checks_pass": all(not (counts["missing"] or counts["pq-gap"])
                                            for counts in totals.values()),
     }

@@ -36,6 +36,7 @@ All durations are in integer milliseconds.
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both sampled endpoints, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
+| `simplex_groups` | Objects `a` and `b`. Each contains `endpoints` with distinct delivery-roster labels for `owner`, `retained`, and `excluded`, plus the approved `minimum_observation_ms`. Place the excluded device behind a separate router. |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
 
 Each Site's private time policy identifies its approved sources and operator
@@ -692,10 +693,49 @@ A passing observation covers the sampled contact and phase. Independent review
 and both Site approvals govern any broader deployment claim.
 [SimpleX cryptographic profile](consumer-cryptography.md#simplex-on-the-selected-pilot-path)
 
+### Verify private-group access
+
+Use the `private_groups` section of the approved SimpleX worksheet. At each
+Site, use the three approved endpoints and a synthetic private group. Keep
+the excluded device enrolled and in working direct contact with the owner
+throughout these cases. Run the following trials.
+
+| Case | Action and observation |
+| --- | --- |
+| `uninvited` | Check that the outsider cannot join or send to the private group while the owner and retained member exchange traffic. |
+| `removed-online` | First verify group delivery while the third device is invited. Remove it while all three can communicate. Observe the removed client's access to fresh content. |
+| `after-reconnect` | Invite the third device to a fresh synthetic group. Interrupt its routed link, apply removal while the link is unavailable, and check access to fresh content when the device reconnects. |
+| `after-restart` | Restart the removed client's app from its existing state. Reconnect it and repeat the checks with fresh content. |
+
+In every case, attempt a private-group send from the excluded device and
+record `excluded_send_rejected`. Send fresh text and a synthetic attachment
+from the retained group. Record any observed arrival on the excluded device
+in `excluded_received_text` or `excluded_received_attachment_offer`.
+Confirm the owner and retained member exchange group traffic in both
+directions and verify the attachment reaches its intended recipient.
+Confirm that direct chat between the owner and excluded device still works
+in both directions. Record these controls as `retained_group_delivery`
+and `excluded_direct_delivery`.
+
+Record the uninvited join rejection as `uninvited_join_rejected`. In the
+reconnection case, record `removal_during_link_outage` only when an observer
+confirmed that the routed link was down as the owner applied removal.
+Measure `observation_ms` from the later of the fresh text send and the
+attachment offer until the end of the access observation. Record the opaque
+`evidence` reference for the case.
+The reviewer checks the source evidence, including the pre-removal exchange,
+the state change, group or direct delivery and the shared time basis.
+Leave a case blank when its observations are incomplete. A short window
+or a failed direct or retained group control leaves the case unqualified.
+
+The shared summary contains counts. Group identifiers, contact codes,
+message bodies and raw traces stay out of the shared report.
+
 ## Review the approved field evidence
 
 Use the recorded Site approvals to check deployed artifacts, SimpleX
-correspondents and ratchets, privacy, the measured outage, delivery, and withdrawal together.
+correspondents, group access and ratchets, privacy, the measured outage,
+delivery, and withdrawal together.
 The command verifies the candidate and both plans again
 and supplies the plan and run digests to the individual evidence checkers.
 
@@ -712,8 +752,8 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   > pilot-evidence-summary.json
 ```
 
-The command returns 0 if deployed artifacts, SimpleX correspondents and
-ratchets, privacy, outage including the time and authority restore cases,
+The command returns 0 if deployed artifacts, SimpleX correspondents,
+group access and ratchets, privacy, outage including the time and authority restore cases,
 delivery, and withdrawal pass. It returns 1 for incomplete or failed
 observations and 2 for invalid approvals or inputs. For valid inputs the
 summary contains six aggregate reports. Use the worksheets and individual

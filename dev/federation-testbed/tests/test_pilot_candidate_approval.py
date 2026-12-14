@@ -65,6 +65,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 site: {"verifier": f"{site}-ios-02", "original": f"{site}-linux-01",
                        "replacement": f"{site}-android-04"} for site in ("a", "b")
             },
+            "simplex_groups": {
+                site: {"endpoints": {"owner": f"{site}-android-01", "retained": f"{site}-ios-03",
+                                     "excluded": f"{site}-linux-01"},
+                       "minimum_observation_ms": 8_000}
+                for site in ("a", "b")
+            },
             "artifacts": {
                 target: {component: {"release": "private-release-tag", "runtime_version": "private running version",
                                      "sha256": hashlib.sha256(component.encode()).hexdigest()}
@@ -365,6 +371,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             for row in observation["cases"].values():
                 self.assertTrue(all(value is None for value in row.values()))
                 row.update(dict.fromkeys(row, True), evidence="ev-9604")
+        for site, observation in self.simplex["private_groups"].items():
+            group = self.candidate["simplex_groups"][site]
+            self.assertEqual(observation["endpoints"], group["endpoints"])
+            self.assertEqual(set(observation["cases"]),
+                             {"uninvited", "removed-online", "after-reconnect", "after-restart"})
+            for row in observation["cases"].values():
+                self.assertTrue(all(value is None for value in row.values()))
+                row.update({key: not key.startswith("excluded_received_") for key in row})
+                row.update(observation_ms=group["minimum_observation_ms"], evidence="ev-9605")
         self.write_simplex()
         options = (
             *approved, "--outage-results", self.outage_file, "--privacy-results", self.privacy_file,
@@ -405,6 +420,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                          sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
         self.assertEqual(summary["simplex"]["correspondents"]["pass"], 8)
+        self.assertEqual(summary["simplex"]["private_groups"]["pass"], 8)
         self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 4)
         self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
@@ -415,7 +431,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         "ev-9800", "ev-9801", "ev-9802", "ev-9803", "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
-                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04", "ev-9604"):
+                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04", "ev-9604", "ev-9605"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_review_reports_both_checks_for_incomplete_observations(self):
@@ -664,6 +680,40 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("differ from the approved roster", result.stderr)
         self.assertNotIn("b-android-03", result.stderr)
+
+    def test_review_rejects_incomplete_or_failed_private_group_removal_checks(self):
+        options, _, _ = self.prepare_review()
+        cases = self.simplex["private_groups"]["b"]["cases"]
+        cases["uninvited"]["observation_ms"] -= 1
+        cases["after-reconnect"]["removal_during_link_outage"] = False
+        cases["after-restart"]["excluded_received_attachment_offer"] = True
+        cases["removed-online"] = dict.fromkeys(cases["removed-online"])
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        group = report["simplex"]["private_groups"]
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(group["short-observation"], 1)
+        self.assertEqual(group["unexpected-outcome"], 2)
+        self.assertEqual(group["missing"], 1)
+        self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+        self.assertNotIn("ev-9605", result.stdout + result.stderr)
+
+        self.simplex["private_groups"]["b"]["endpoints"]["excluded"] = "b-linux-02"
+        self.write_simplex()
+        mismatch = self.invoke("review", *options)
+        self.assertEqual(mismatch.returncode, 2, mismatch.stderr)
+        self.assertIn("differs from the approved roster", mismatch.stderr)
+        self.assertNotIn("b-linux-02", mismatch.stderr)
+
+    def test_prepare_rejects_group_without_a_routed_excluded_device(self):
+        self.candidate["simplex_groups"]["a"]["endpoints"]["excluded"] = "a-linux-02"
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("require a routed device", result.stderr)
+        self.assertNotIn("a-linux-02", result.stderr)
 
     def test_review_rejects_one_direction_downgrade_after_restart(self):
         options, _, _ = self.prepare_review()
