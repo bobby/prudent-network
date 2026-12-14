@@ -5,10 +5,11 @@ use std::{
     fs::{self, File, OpenOptions},
     future::IntoFuture,
     io::{self, Read, Write},
+    num::NonZeroU64,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -34,7 +35,10 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
-    clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
+    clock::{
+        Clock, ContinuityCheckedClock, DecisionTime, ElapsedClock, RegressionCheckedClock,
+        SystemClock,
+    },
     credentials::{DidUri, StatusListRef},
     identity::{keyfile::load_keyset, PubkeyThumbprint},
     status_list::MAX_BUCKET_SIZE,
@@ -94,6 +98,7 @@ struct Config {
     slot_directory: PathBuf,
     member_scope: String,
     member_validity_hours: u64,
+    max_clock_deviation_ms: Option<NonZeroU64>,
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
@@ -331,7 +336,16 @@ async fn serve(config: Config) -> Result<(), Failure> {
         StatusHistoryId::new(history_id)?,
         HashMap::from([(issuer.clone(), site_keys.ed25519.verifying_key())]),
     )?;
-    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let wall: Arc<dyn Clock> = Arc::new(SystemClock);
+    let source: Arc<dyn Clock> = match config.max_clock_deviation_ms {
+        Some(tolerance) => Arc::new(ContinuityCheckedClock::new(
+            wall,
+            Arc::new(ProcessElapsed(Instant::now())),
+            tolerance,
+        )?),
+        None => wall,
+    };
+    let clock = Arc::new(RegressionCheckedClock::new(source));
     let (status_provider, online): (Arc<dyn StatusBucketProvider>, _) =
         match (&config.status_snapshot, &config.status_tls_root_der) {
             (Some(path), None) if path.is_absolute() => {
@@ -390,6 +404,19 @@ async fn serve(config: Config) -> Result<(), Failure> {
         refresh_status(online)
     )?;
     Ok(())
+}
+
+#[derive(Debug)]
+struct ProcessElapsed(Instant);
+
+impl ElapsedClock for ProcessElapsed {
+    fn elapsed_ms(&self) -> Option<u64> {
+        Instant::now()
+            .checked_duration_since(self.0)?
+            .as_millis()
+            .try_into()
+            .ok()
+    }
 }
 
 async fn refresh_status(source: Option<Arc<HttpsStatusProvider>>) -> io::Result<()> {

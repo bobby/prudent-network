@@ -1221,20 +1221,31 @@ fn invalid_pin_does_not_consume_offer_and_oversize_codes_are_explicit_errors() {
 
 #[cfg_attr(madsim, madsim::test)]
 #[cfg_attr(not(madsim), tokio::test)]
-async fn transparency_completion_cannot_release_an_expired_enrollment() {
+async fn transparency_completion_requires_current_enrollment_time() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use prudent_admission::{
         issuer::oid4vci::{TokenRequest, PRE_AUTHORIZED_CODE_GRANT},
         transparency::{ContentLogSubmitter, SubmitFuture},
     };
     use prudent_core::{
-        clock::FixedClock,
+        clock::{Clock, ContinuityCheckedClock, DecisionTime, DecisionTimeError, ElapsedClock},
         transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening},
     };
+
+    #[derive(Debug)]
+    struct StationaryElapsed;
+    impl ElapsedClock for StationaryElapsed {
+        fn elapsed_ms(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
 
     struct CompletionClockLog {
         inner: MemoryContentLog,
         clock: Arc<FixedClock>,
         completed_at_ms: u64,
+        jump_once: AtomicBool,
     }
 
     impl ContentLogSubmitter for CompletionClockLog {
@@ -1245,7 +1256,9 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
         fn submit<'a>(&'a self, request: &'a AnchorRequest, now_secs: u64) -> SubmitFuture<'a> {
             Box::pin(async move {
                 let receipt = self.inner.submit(request, now_secs).await?;
-                self.clock.set(self.completed_at_ms);
+                if self.jump_once.swap(false, Ordering::SeqCst) {
+                    self.clock.set(self.completed_at_ms);
+                }
                 Ok(receipt)
             })
         }
@@ -1253,10 +1266,11 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
 
     let token_deadline = NOW_MS + DEFAULT_ACCESS_TOKEN_TTL_MS;
     let vc_deadline = NOW_MS + 1_000;
-    for (credential_expiry, completed_at_ms) in [
-        (VC_VALID_UNTIL, token_deadline),
-        (vc_deadline, vc_deadline),
-        (VC_VALID_UNTIL, NOW_MS - 1),
+    for (credential_expiry, completed_at_ms, guarded) in [
+        (VC_VALID_UNTIL, token_deadline, false),
+        (vc_deadline, vc_deadline, false),
+        (VC_VALID_UNTIL, NOW_MS - 1, false),
+        (VC_VALID_UNTIL, NOW_MS + 500, true),
     ] {
         let did = DidUri::new("did:web:test-issuer.example").unwrap();
         let clock = Arc::new(FixedClock::new(NOW_MS));
@@ -1264,10 +1278,27 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
             inner: MemoryContentLog::new(LogId([LOG_BYTE; 32])),
             clock: clock.clone(),
             completed_at_ms,
+            jump_once: AtomicBool::new(true),
         });
         let (_, site_keys) = derive_keyset_from_seed([0x61; 32]);
         let (_, device_keys) = derive_keyset_from_seed([0x62; 32]);
         let enrollment = DeviceEnrollment::new(&did, &device_keys);
+        let url = "https://test-issuer.example/status/0.cbor";
+        let status = Arc::new(InMemoryStatusProvider::new());
+        status.insert(
+            url,
+            StatusListBucket {
+                bucket: 0,
+                bucket_url: url.into(),
+                issuer_did: did.clone(),
+                size: 128,
+                frozen: false,
+                issued_at: NOW_MS,
+                valid_until: NOW_MS + prudent_core::status_list::MAX_BUCKET_VALIDITY_MS,
+                generation: 0,
+                bitstring: gzip_bitstring(128, &[]),
+            },
+        );
         let issuer = OID4VCIIssuerBuilder::new(
             did.clone(),
             site_keys,
@@ -1275,12 +1306,13 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
             Arc::new(InMemoryAccessTokenStore::new()),
             log.clone(),
         )
+        .status_provider(status)
         .build();
         let offer = issuer.generate_offer(
             [0x63; 32],
             enrollment.thumbprint().unwrap(),
             ScopeSet::from_strings(["mesh.peer"]).unwrap(),
-            StatusListRef::new("https://test-issuer.example/status/0.cbor", 0, 5).unwrap(),
+            StatusListRef::new(url, 0, 5).unwrap(),
             NOW_MS,
             credential_expiry,
             None,
@@ -1302,6 +1334,18 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
         let request = enrollment
             .credential_request(&token.c_nonce)
             .expect("proof");
+        let source: Arc<dyn Clock> = if guarded {
+            Arc::new(
+                ContinuityCheckedClock::new(
+                    clock.clone(),
+                    Arc::new(StationaryElapsed),
+                    std::num::NonZeroU64::new(50).unwrap(),
+                )
+                .unwrap(),
+            )
+        } else {
+            clock
+        };
         let outcome = issuer
             .handle_credential_request(
                 &token.access_token,
@@ -1309,13 +1353,32 @@ async fn transparency_completion_cannot_release_an_expired_enrollment() {
                 [0x66; 16],
                 CommitmentOpening::new([0x67; 32]),
                 AnchorEntropy::new([0x68; 32]),
-                clock.decision(),
+                DecisionTime::new(source.clone()),
             )
             .await;
         // Logging completed, but the detached artifact must never reach the wallet.
         assert_eq!(log.inner.len().unwrap(), 1);
         let error = outcome.expect_err("release must be refused");
-        if completed_at_ms == token_deadline {
+        if guarded {
+            assert!(matches!(
+                error,
+                OID4VCIError::Clock(DecisionTimeError::ClockDiscontinuity)
+            ));
+            log.clock.set(NOW_MS);
+            let recovered = issuer
+                .handle_credential_request(
+                    &token.access_token,
+                    &request,
+                    [0x70; 16],
+                    CommitmentOpening::new([0x71; 32]),
+                    AnchorEntropy::new([0x72; 32]),
+                    DecisionTime::new(source),
+                )
+                .await
+                .expect("corrected clock permits the original issuance within its deadline");
+            assert_eq!(recovered.vc.vc_id, [0x66; 16]);
+            assert_eq!(log.inner.len().unwrap(), 1);
+        } else if completed_at_ms == token_deadline {
             assert!(matches!(error, OID4VCIError::AccessTokenExpired));
         } else if completed_at_ms == vc_deadline {
             assert!(matches!(error, OID4VCIError::CredentialWindowElapsed));

@@ -575,6 +575,7 @@ status_url = "{status_url}"
 status_bucket = 0
 status_capacity = 8
 status_tls_root_der = "{root}/tls.der"
+max_clock_deviation_ms = 1000
 status_history = "{root}/status.sqlite"
 status_history_id = "{history_id}"
 log_submit_url = "https://{address}/api/v2/log/entries"

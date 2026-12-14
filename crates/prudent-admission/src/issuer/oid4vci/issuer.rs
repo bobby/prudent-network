@@ -229,15 +229,23 @@ impl OID4VCIIssuer {
         reference: &StatusListRef,
         time: &DecisionTime,
     ) -> Result<u64, OID4VCIError> {
-        let Some(provider) = self.status_provider.clone() else {
-            return Ok(u64::MAX);
-        };
-        let (issuer, reference, time) = (self.issuer_did.clone(), reference.clone(), time.clone());
-        tokio::task::spawn_blocking(move || {
-            check_enrollment_status(provider.as_ref(), &issuer, &reference, &time, false)
-        })
-        .await
-        .map_err(|_| OID4VCIError::StatusUnavailable)?
+        #[cfg(madsim)]
+        {
+            self.status_deadline(reference, time, false)
+        }
+        #[cfg(not(madsim))]
+        {
+            let Some(provider) = self.status_provider.clone() else {
+                return Ok(u64::MAX);
+            };
+            let (issuer, reference, time) =
+                (self.issuer_did.clone(), reference.clone(), time.clone());
+            tokio::task::spawn_blocking(move || {
+                check_enrollment_status(provider.as_ref(), &issuer, &reference, &time, false)
+            })
+            .await
+            .map_err(|_| OID4VCIError::StatusUnavailable)?
+        }
     }
 
     /// Generate a fresh `CredentialOffer` bound to the supplied

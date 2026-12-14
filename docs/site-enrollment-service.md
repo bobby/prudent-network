@@ -78,6 +78,16 @@ observation can serve the sockets, but issuance waits for an authenticated
 publication. Configure one status source. Logs report transitions in source
 availability without including the publication URL, slot, or device.
 
+Set `max_clock_deviation_ms` to the positive allowance approved for the
+Site host to check clock continuity. The service compares each wall-clock
+observation with elapsed time from the original process anchor. Timing
+disagreement pauses new offers, token exchange, credential release, and
+adoption of new HTTPS status observations. Correcting the clock can resume
+an operation within its original deadlines. The guard covers changes
+observed by a running process. Startup and recovery still require an
+independently approved time source, and suspend behavior depends on the
+platform. See the [Rust monotonic clock reference](https://doc.rust-lang.org/std/time/struct.Instant.html).
+
 Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
 the Site operator account. Have the service supervisor own the socket paths
 and clear stale sockets only after it has confirmed the process has exited.
