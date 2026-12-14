@@ -886,7 +886,7 @@ pub async fn verify_nebula_enrollment(
     clock: DecisionTimeSource,
     expected: Option<ExpectedHistoryFingerprints>,
 ) -> Result<prudent_admission::verifier::VerifiedClaim, DaemonError> {
-    use crate::trust::vc_present::{verify_peer_vc, MAX_VC_PRESENTATION_BYTES};
+    use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
     use prudent_core::credentials::MemberVC;
 
     if config.admission_snapshot_path.is_none() {
@@ -906,21 +906,15 @@ pub async fn verify_nebula_enrollment(
     })
     .await
     .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
-    let direct_member =
-        if presentation.chain_cbor.is_empty() && presentation.federation_groups_cbor.is_empty() {
-            let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
-                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-            let member = MemberVC::decode_from_envelope(&envelope.envelope)
-                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-            if member.subject_pubkey_thumbprint != witnessed {
-                return Err(DaemonError::NebulaEnrollment(
-                    "presentation does not match the witnessed device",
-                ));
-            }
-            Some(envelope)
-        } else {
-            None
-        };
+    let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
+        .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+    let member = MemberVC::decode_from_envelope(&envelope.envelope)
+        .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+    if member.subject_pubkey_thumbprint != witnessed {
+        return Err(DaemonError::NebulaEnrollment(
+            "presentation does not match the witnessed device",
+        ));
+    }
     let startup = build_trust_mode_async(
         authority,
         config.admission_snapshot_path,
@@ -944,34 +938,22 @@ pub async fn verify_nebula_enrollment(
             "admission verification is required",
         ));
     };
-    let verifier = match (startup.checkpoint_refresh, direct_member) {
-        (Some((source, _)), Some(member)) => Arc::new(
+    let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
+        .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
+    let claim = match startup.checkpoint_refresh {
+        Some((source, _)) => {
             verifier
-                .prepare_direct_enrollment(&member, &source, clock.decision())
+                .verify_with_refreshed_receipts(input, &source)
                 .await
-                .map_err(|_| {
-                    DaemonError::NebulaEnrollment(
-                        "could not authenticate the member receipt checkpoint",
-                    )
-                })?,
-        ),
-        (Some((source, _)), None) => {
-            source
-                .refresh(clock.decision())
-                .await
-                .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
-            verifier
         }
-        (None, _) => verifier,
-    };
-    let claim = verify_peer_vc(&presentation, &verifier, &required_scope, clock.decision())
-        .await
-        .map_err(|_| DaemonError::NebulaEnrollment("membership was not authorized"))?;
-    if claim.claim.subject_pubkey_thumbprint != witnessed {
-        return Err(DaemonError::NebulaEnrollment(
-            "presentation does not match the witnessed device",
-        ));
+        None => verifier.verify_async(input).await,
     }
+    .map_err(|error| match error {
+        prudent_admission::verifier::VerifierError::ReceiptCheckpointRefresh(_) => {
+            DaemonError::NebulaEnrollment("could not authenticate enrollment receipt checkpoints")
+        }
+        _ => DaemonError::NebulaEnrollment("membership was not authorized"),
+    })?;
     if observations.is_some_and(|buckets| !buckets.covers(claim.status_references())) {
         return Err(DaemonError::NebulaEnrollment(
             "live status refresh did not cover enrollment authority",

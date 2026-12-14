@@ -3,6 +3,9 @@
 
 #[path = "support/content.rs"]
 mod content_log;
+#[cfg(all(feature = "enrollment-service", not(madsim)))]
+#[path = "support/local_tls.rs"]
+mod local_tls;
 
 use std::{collections::HashMap, io::Write, sync::Arc};
 
@@ -53,10 +56,14 @@ impl Party {
     }
 
     fn logged(&self, payload: Vec<u8>, purpose: CosePurpose) -> LoggedEnvelope44 {
+        self.logged_to(payload, purpose, LOG)
+    }
+
+    fn logged_to(&self, payload: Vec<u8>, purpose: CosePurpose, log: LogId) -> LoggedEnvelope44 {
         let envelope =
             HybridEnvelope44::sign(payload, purpose, &self.secret.ed25519, &self.secret.mldsa)
                 .unwrap();
-        content_log::logged(envelope, purpose, &self.keys, LOG)
+        content_log::logged(envelope, purpose, &self.keys, log)
     }
 }
 
@@ -81,6 +88,7 @@ fn bucket(issuer: &Party, size: u32, revoked: Option<u32>) -> StatusListBucket {
 }
 
 struct World {
+    log: LogId,
     sites: [Party; 4],
     raw: InMemoryRawStatusProvider,
     provider: Arc<SignedStatusProvider<InMemoryRawStatusProvider>>,
@@ -97,6 +105,10 @@ impl World {
     }
 
     fn with_link_urls(link_urls: [&str; 3]) -> Self {
+        Self::with_log(link_urls, LOG)
+    }
+
+    fn with_log(link_urls: [&str; 3], log: LogId) -> Self {
         let sites = [
             Party::new(0x31, "a"),
             Party::new(0x32, "b"),
@@ -115,7 +127,7 @@ impl World {
             valid_until: NOW + 86_400_000,
             status_list_ref: StatusListRef::new(MEMBER_URL, 0, 5).unwrap(),
         };
-        let member = sites[3].logged(vc.encode_payload(), CosePurpose::MemberVc);
+        let member = sites[3].logged_to(vc.encode_payload(), CosePurpose::MemberVc, log);
         let chain = (0..3)
             .map(|hop| {
                 let tc = XSiteTC {
@@ -128,7 +140,11 @@ impl World {
                     valid_until: NOW + 86_400_000,
                     status_list_ref: StatusListRef::new(link_urls[hop], 0, LINK_BITS[hop]).unwrap(),
                 };
-                ChainLink::new(sites[hop].logged(tc.encode_payload(), CosePurpose::XSiteTrust))
+                ChainLink::new(sites[hop].logged_to(
+                    tc.encode_payload(),
+                    CosePurpose::XSiteTrust,
+                    log,
+                ))
             })
             .collect();
         let raw = InMemoryRawStatusProvider::new();
@@ -148,9 +164,10 @@ impl World {
             }],
             provider.clone(),
             cache.clone(),
-            LOG,
+            log,
         );
         let mut world = Self {
+            log,
             sites,
             raw,
             provider,
@@ -188,7 +205,7 @@ impl World {
             draft.envelope,
             CosePurpose::FederationGroup,
             &self.sites[0].keys,
-            LOG,
+            self.log,
         )
     }
 
@@ -250,7 +267,7 @@ impl World {
                 .collect(),
             self.provider.clone(),
             self.cache.clone(),
-            LOG,
+            self.log,
         )
     }
 }
@@ -364,6 +381,189 @@ fn locked_expired_group_is_rejected_by_admission() {
         verifier.verify(world.input()),
         Err(VerifierError::FederationGroupTemporal { group_id }) if group_id == [0xF0; 16]
     ));
+}
+
+#[cfg(all(feature = "enrollment-service", not(madsim)))]
+#[tokio::test]
+async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use prudent_admission::transparency::{
+        CheckpointHistory, CheckpointTileSource, PinnedContentLog,
+    };
+
+    let name = signed_note::KeyName::new("test.example/federation".into()).unwrap();
+    let signer = ed25519_dalek::SigningKey::from_bytes(&[0x78; 32]);
+    let key = signed_note::new_encoded_ed25519_verifier_key(&name, &signer.verifying_key());
+    let pin = PinnedContentLog::new(name.to_string(), key).unwrap();
+    let world = World::with_log(LINK_URLS, pin.id());
+    let mut input = world.input();
+    let head = input.evidence.envelope.receipt.inclusion.checkpoint.clone();
+
+    let artifacts = [
+        (&input.evidence.envelope, CosePurpose::MemberVc, 3),
+        (
+            &input.evidence.chain[0].envelope,
+            CosePurpose::XSiteTrust,
+            0,
+        ),
+        (
+            &input.evidence.chain[1].envelope,
+            CosePurpose::XSiteTrust,
+            1,
+        ),
+        (
+            &input.evidence.chain[2].envelope,
+            CosePurpose::XSiteTrust,
+            2,
+        ),
+        (
+            &input.evidence.federation_groups[0],
+            CosePurpose::FederationGroup,
+            0,
+        ),
+    ];
+    let tile: Vec<u8> = artifacts
+        .iter()
+        .flat_map(|(entry, purpose, issuer)| {
+            entry
+                .expected_leaf(*purpose, &world.sites[*issuer].keys, &pin.id().0)
+                .unwrap()
+        })
+        .collect();
+
+    // Issue receipts at different prefixes of the same append-only tree.
+    // Keep only the signed head in the recipient's independent history.
+    let mut prefix = vec![world.member.clone()];
+    input.evidence.envelope = prefix[0].clone();
+    for (hop, link) in world.chain.iter().enumerate() {
+        prefix.push(link.envelope.clone());
+        content_log::checkpoint(&mut prefix.iter_mut().collect::<Vec<_>>());
+        input.evidence.chain[hop] = ChainLink::new(prefix.last().unwrap().clone());
+    }
+
+    let signer = signed_note::Ed25519NoteSigner::new(name, signer);
+    let body = format!(
+        "{}\n{}\n{}\n",
+        pin.origin(),
+        head.tree_size,
+        STANDARD.encode(head.root_hash)
+    );
+    let mut note = signed_note::Note::new(body.as_bytes(), &[]).unwrap();
+    note.add_sigs(&[&signer]).unwrap();
+    let note = note.to_bytes();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("history.sqlite");
+    CheckpointHistory::initialize(&path, &pin, &note, NOW / 1_000).unwrap();
+    let history = Arc::new(CheckpointHistory::open_existing(&path, pin.clone()).unwrap());
+    let original = history.durable_fingerprint().unwrap();
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: world.sites[0].did.clone(),
+            root_pubkeys: world.sites[0].keys.clone(),
+        }],
+        world.provider.clone(),
+        history.clone(),
+        pin.id(),
+    );
+    assert!(verifier.verify(input.clone()).is_err());
+
+    let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let cert = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
+    let root = reqwest::Certificate::from_der(cert.cert.der()).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![cert.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()).into(),
+    )
+    .unwrap();
+    let listener = local_tls::LocalTls {
+        tcp,
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    };
+    let head_reads = Arc::new(AtomicUsize::new(0));
+    let tile_reads = Arc::new(AtomicUsize::new(0));
+    let mut revoked = bucket(&world.sites[1], 32, Some(LINK_BITS[1]));
+    revoked.bucket_url = LINK_URLS[1].to_owned();
+    revoked.generation = 1;
+    let revoked = Ed25519Envelope::sign(
+        revoked.encode_payload(),
+        CosePurpose::StatusBucket,
+        &world.sites[1].secret.ed25519,
+    )
+    .unwrap();
+    let status_source = world.raw.clone();
+    let server = axum::Router::new()
+        .route(
+            "/log/checkpoint",
+            axum::routing::get({
+                let reads = head_reads.clone();
+                move || async move {
+                    if reads.fetch_add(1, Ordering::Relaxed) == 1 {
+                        status_source.insert(LINK_URLS[1], revoked);
+                    }
+                    note
+                }
+            }),
+        )
+        .route(
+            "/log/tile/0/000.p/5",
+            axum::routing::get({
+                let reads = tile_reads.clone();
+                move || async move {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    tile
+                }
+            }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+    let source = CheckpointTileSource::new_with_tls_root(
+        &format!("https://{address}/log/"),
+        pin.clone(),
+        history.clone(),
+        root,
+    )
+    .unwrap();
+    let mut invalid = input.clone();
+    invalid.evidence.federation_groups[0]
+        .receipt
+        .inclusion
+        .merkle_path[0][0] ^= 1;
+    assert!(verifier
+        .verify_with_refreshed_receipts(invalid, &source)
+        .await
+        .is_err());
+    assert_eq!(head_reads.load(Ordering::Relaxed), 0);
+    assert_eq!(tile_reads.load(Ordering::Relaxed), 0);
+
+    let subject = verifier
+        .verify_with_refreshed_receipts(input.clone(), &source)
+        .await
+        .unwrap();
+    assert_eq!(subject.issuer, world.sites[3].did);
+    assert_eq!(head_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(tile_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(history.durable_fingerprint().unwrap(), original);
+    assert!(verifier.verify(input.clone()).is_err());
+
+    // The second head response makes a signed link withdrawal available.
+    // The post-fetch verification must observe it before granting authority.
+    assert!(matches!(
+        verifier
+            .verify_with_refreshed_receipts(input, &source)
+            .await,
+        Err(VerifierError::ChainRevoked { hop: 1, .. })
+    ));
+    assert_eq!(head_reads.load(Ordering::Relaxed), 2);
+    assert_eq!(tile_reads.load(Ordering::Relaxed), 2);
+    server.abort();
 }
 
 #[test]

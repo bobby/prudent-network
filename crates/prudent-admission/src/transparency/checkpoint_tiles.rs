@@ -133,6 +133,18 @@ impl CheckpointTileSource {
         receipt: &CheckpointRef,
         time: DecisionTime,
     ) -> Result<Arc<dyn STHCache>, CheckpointTileError> {
+        self.refresh_for_receipts(log_id, std::slice::from_ref(receipt), time)
+            .await
+    }
+
+    /// Authenticate a bounded set of exact historic receipt checkpoints
+    /// against one observed head. Receipt-only proofs stay in the returned view.
+    pub(crate) async fn refresh_for_receipts(
+        &self,
+        log_id: LogId,
+        receipts: &[CheckpointRef],
+        time: DecisionTime,
+    ) -> Result<Arc<dyn STHCache>, CheckpointTileError> {
         if log_id != self.pin.id() {
             return Err(RekorError::LogIdMismatch {
                 client: self.pin.id().0,
@@ -140,33 +152,55 @@ impl CheckpointTileSource {
             }
             .into());
         }
-        if receipt.tree_size == 0 {
+        if receipts.is_empty()
+            || receipts.len() > crate::verifier::MAX_KNOWN_STATUS_REFERENCES
+            || receipts.iter().any(|receipt| receipt.tree_size == 0)
+        {
             return Err(CheckpointHistoryError::Consistency.into());
         }
+
         let head = reference(&self.refresh(time.clone()).await?);
         let history = Arc::clone(&self.history);
-        let requested = receipt.clone();
+        let requested = receipts.to_vec();
         let now = time.interval()?.earliest_ms() / 1_000;
-        let retained =
-            tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &requested, now))
-                .await
-                .map_err(|_| CheckpointTileError::Worker)?;
-        match retained {
-            Ok(deadline) => {
-                time.check_interval_until(deadline)?;
-                return Ok(self.history.clone());
+        let head_size = head.tree_size;
+        let (missing, retained_deadline) = tokio::task::spawn_blocking(move || {
+            let mut missing = Vec::new();
+            let mut deadline = u64::MAX;
+            for receipt in requested {
+                match history.receipt_deadline(&log_id, &receipt, now) {
+                    Ok(current) => deadline = deadline.min(current),
+                    Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
+                        if receipt.tree_size < head_size =>
+                    {
+                        if !missing.contains(&receipt) {
+                            missing.push(receipt);
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
-                if receipt.tree_size < head.tree_size => {}
-            Err(error) => return Err(error.into()),
+            Ok::<_, RekorError>((missing, deadline))
+        })
+        .await
+        .map_err(|_| CheckpointTileError::Worker)??;
+        time.check_interval_until(retained_deadline)?;
+        if missing.is_empty() {
+            return Ok(self.history.clone());
         }
-        let proof = tokio::time::timeout(
-            REFRESH_TIMEOUT,
-            self.fetch_consistency_path(receipt.tree_size, head.tree_size),
-        )
+
+        tokio::time::timeout(REFRESH_TIMEOUT, async {
+            let mut tiles = HashMap::new();
+            for receipt in &missing {
+                let proof = self
+                    .fetch_consistency_path_cached(receipt.tree_size, head.tree_size, &mut tiles)
+                    .await?;
+                verify_edge(receipt, &head, &proof)?;
+            }
+            Ok::<_, CheckpointTileError>(())
+        })
         .await
         .map_err(|_| CheckpointTileError::Timeout)??;
-        verify_edge(receipt, &head, &proof)?;
         let history = self.history.clone();
         let confirmed = head.clone();
         let now = time.interval()?.earliest_ms() / 1_000;
@@ -174,11 +208,11 @@ impl CheckpointTileSource {
             tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &confirmed, now))
                 .await
                 .map_err(|_| CheckpointTileError::Worker)??;
-        time.check_interval_until(deadline)?;
+        time.check_interval_until(deadline.min(retained_deadline))?;
         Ok(Arc::new(ReceiptCheckpointCache {
             history: self.history.clone(),
             log_id,
-            receipt: receipt.clone(),
+            receipts: missing,
             head,
             deadline,
         }))
@@ -189,10 +223,19 @@ impl CheckpointTileSource {
         older: u64,
         newer: u64,
     ) -> Result<Vec<Hash>, CheckpointTileError> {
+        self.fetch_consistency_path_cached(older, newer, &mut HashMap::new())
+            .await
+    }
+
+    async fn fetch_consistency_path_cached(
+        &self,
+        older: u64,
+        newer: u64,
+        tiles: &mut HashMap<(u32, u64), Vec<Hash>>,
+    ) -> Result<Vec<Hash>, CheckpointTileError> {
         let mut proof = Vec::new();
-        let mut tiles = HashMap::new();
         for range in consistency_ranges(older, newer) {
-            proof.push(self.range_hash(range, newer, &mut tiles).await?);
+            proof.push(self.range_hash(range, newer, tiles).await?);
         }
         Ok(proof)
     }
@@ -306,12 +349,12 @@ impl CheckpointTileSource {
     }
 }
 
-/// An exact, proven prefix of a particular authenticated head. The durable
+/// Exact, proven prefixes of a particular authenticated head. The durable
 /// cache remains responsible for deciding whether that head still has authority.
 struct ReceiptCheckpointCache {
     history: Arc<CheckpointHistory>,
     log_id: LogId,
-    receipt: CheckpointRef,
+    receipts: Vec<CheckpointRef>,
     head: CheckpointRef,
     deadline: u64,
 }
@@ -327,7 +370,7 @@ impl STHCache for ReceiptCheckpointCache {
         receipt: &CheckpointRef,
         now_secs: u64,
     ) -> Result<u64, RekorError> {
-        if *log != self.log_id || *receipt != self.receipt {
+        if *log != self.log_id || !self.receipts.contains(receipt) {
             return self.history.receipt_deadline(log, receipt, now_secs);
         }
         let now_ms = now_secs

@@ -21,6 +21,8 @@ use prudent_core::credentials::{
     CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
 };
 use prudent_core::identity::KeySetBytes;
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use prudent_core::transparency::CheckpointRef;
 use prudent_core::transparency::LoggedEnvelope44;
 
 use super::chain::{walk_chain_interval, ChainLink, ChainOutcome, TrustedRoot};
@@ -371,6 +373,52 @@ pub struct Verifier {
     root_lineage: Option<SiteRootGuard>,
 }
 
+enum ReceiptPolicy<'a> {
+    Cached(&'a dyn STHCache),
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    Collect(&'a mut Vec<CheckpointRef>),
+}
+
+struct ReceiptChecks<'a> {
+    policy: ReceiptPolicy<'a>,
+    log: LogId,
+    time: &'a DecisionTime,
+}
+
+impl ReceiptChecks<'_> {
+    fn check(
+        &mut self,
+        logged: &LoggedEnvelope44,
+        purpose: CosePurpose,
+        issuer: &KeySetBytes,
+    ) -> Result<u64, VerifierError> {
+        let leaf = logged.expected_leaf(purpose, issuer, &self.log.0)?;
+        let proof = &logged.receipt.inclusion;
+        match &mut self.policy {
+            ReceiptPolicy::Cached(cache) => verify_receipt_at(
+                *cache,
+                self.log,
+                &leaf,
+                proof,
+                self.time.interval()?.earliest_ms() / 1000,
+            )
+            .map_err(|error| match error {
+                ContentLogError::Rekor(error) => VerifierError::Rekor(error),
+                error => VerifierError::ContentLog(error),
+            }),
+            #[cfg(all(feature = "durable-status", not(madsim)))]
+            ReceiptPolicy::Collect(refs) => {
+                crate::transparency::content::verify_content_math(&leaf, proof)?;
+                if !refs.contains(&proof.checkpoint) {
+                    refs.push(proof.checkpoint.clone());
+                }
+                // Only the later real cache checks determine receipt authority.
+                Ok(u64::MAX)
+            }
+        }
+    }
+}
+
 impl Verifier {
     /// Borrow the configured trusted-roots set. Used by Phase 1B.5
     /// disaster-issued verification (`verify_disaster_issued`).
@@ -378,34 +426,51 @@ impl Verifier {
         &self.trusted_roots
     }
 
-    /// Prepare a separate verification policy for one direct enrollment whose
-    /// receipt may predate the mirror's current checkpoint. Verify the receipt
-    /// against this policy's configured issuer and log before requesting tiles.
+    /// Verify enrollment against one authenticated head, including receipts
+    /// whose checkpoints have aged out of the local history. Authenticate the
+    /// complete presented path and check its receipt math before requesting
+    /// tiles. The preliminary result never leaves this verification call.
     #[cfg(all(feature = "durable-status", not(madsim)))]
-    pub async fn prepare_direct_enrollment(
+    pub async fn verify_with_refreshed_receipts(
         &self,
-        credential: &LoggedEnvelope44,
+        input: VerifierInput,
         source: &crate::transparency::CheckpointTileSource,
-        time: DecisionTime,
-    ) -> Result<Self, crate::issuer::oid4vci::wallet::EnrollmentCheckpointError> {
-        use crate::issuer::oid4vci::wallet::{
-            refresh_direct_member_receipt, EnrollmentCheckpointError,
-        };
-
-        let claim = MemberVC::decode_from_envelope(&credential.envelope)
-            .map_err(|_| EnrollmentCheckpointError::Binding)?;
-        let issuer = self
-            .trusted_roots
-            .iter()
-            .find(|root| root.site == claim.issuer)
-            .ok_or(EnrollmentCheckpointError::Binding)?;
-        let sth_cache =
-            refresh_direct_member_receipt(credential, source, issuer, self.rekor_log_id, time)
-                .await?;
+    ) -> Result<VerifiedClaim, VerifierError> {
+        input.evidence.validate_limits()?;
+        let verifier = self.clone();
+        let (input, refs) = tokio::task::spawn_blocking(move || {
+            let mut refs = Vec::new();
+            let member = verifier.authenticate_member_with_receipts(
+                &input.evidence,
+                input.time.clone(),
+                ReceiptPolicy::Collect(&mut refs),
+            )?;
+            if !member
+                .effective_capabilities
+                .contains(&input.required_capability)
+            {
+                return Err(VerifierError::CapabilityNotGranted(
+                    input.required_capability,
+                ));
+            }
+            Ok::<_, VerifierError>((input, refs))
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                VerifierError::WorkerPanicked
+            } else {
+                VerifierError::WorkerCancelled
+            }
+        })??;
+        let cache = source
+            .refresh_for_receipts(self.rekor_log_id, &refs, input.time.clone())
+            .await
+            .map_err(VerifierError::ReceiptCheckpointRefresh)?;
         let mut verifier = self.clone();
-        verifier.sth_cache = sth_cache;
+        verifier.sth_cache = cache;
         verifier.policy_context = Arc::new(());
-        Ok(verifier)
+        verifier.verify_async(input).await
     }
 
     /// Construct a verifier.
@@ -694,7 +759,25 @@ impl Verifier {
         evidence: &MembershipEvidence,
         time: DecisionTime,
     ) -> Result<AuthenticatedMembership, VerifierError> {
+        self.authenticate_member_with_receipts(
+            evidence,
+            time,
+            ReceiptPolicy::Cached(self.sth_cache.as_ref()),
+        )
+    }
+
+    fn authenticate_member_with_receipts(
+        &self,
+        evidence: &MembershipEvidence,
+        time: DecisionTime,
+        policy: ReceiptPolicy<'_>,
+    ) -> Result<AuthenticatedMembership, VerifierError> {
         let now = time.interval()?;
+        let mut receipts = ReceiptChecks {
+            policy,
+            log: self.rekor_log_id,
+            time: &time,
+        };
         self.check_active_root(now.earliest_ms())?;
         evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
@@ -833,11 +916,10 @@ impl Verifier {
         }
 
         // Detached receipt binds the exact signed artifact and authenticated issuer.
-        authority_valid_until = authority_valid_until.min(self.verify_receipt(
+        authority_valid_until = authority_valid_until.min(receipts.check(
             &logged,
             CosePurpose::MemberVc,
             &issuer_pubkeys,
-            &time,
         )?);
         // The chain walk authenticates each hop's signing keys; every hop must
         // also carry a content-bound receipt under those exact keys.
@@ -873,11 +955,10 @@ impl Verifier {
                         bucket_index: tc.status_list_ref.bucket_index,
                     });
                 }
-                authority_valid_until = authority_valid_until.min(self.verify_receipt(
+                authority_valid_until = authority_valid_until.min(receipts.check(
                     &link.envelope,
                     CosePurpose::XSiteTrust,
                     &keys,
-                    &time,
                 )?);
                 keys = tc.subject_root_pubkeys;
             }
@@ -900,7 +981,7 @@ impl Verifier {
             &claim,
             &issuer_pubkeys,
             &mut statuses,
-            &time,
+            &mut receipts,
             &mut authority_valid_until,
         )?;
         let effective_caps = apply_deltas(&effective_caps, &deltas);
@@ -933,7 +1014,7 @@ impl Verifier {
             &evidence.federation_groups,
             now,
             &mut statuses,
-            &time,
+            &mut receipts,
             &mut authority_valid_until,
         )?;
         if let Some(outcome) = &chain_outcome {
@@ -1000,29 +1081,6 @@ impl Verifier {
         let deadline = original_deadline.min(local.valid_until());
         time.check_interval_until(deadline)?;
         Ok(deadline)
-    }
-
-    /// Check the private commitment and Merkle path against independently
-    /// selected, locally fresh authenticated checkpoint state.
-    fn verify_receipt(
-        &self,
-        logged: &LoggedEnvelope44,
-        purpose: CosePurpose,
-        issuer: &KeySetBytes,
-        time: &DecisionTime,
-    ) -> Result<u64, VerifierError> {
-        let leaf = logged.expected_leaf(purpose, issuer, &self.rekor_log_id.0)?;
-        verify_receipt_at(
-            self.sth_cache.as_ref(),
-            self.rekor_log_id,
-            &leaf,
-            &logged.receipt.inclusion,
-            time.interval()?.earliest_ms() / 1000,
-        )
-        .map_err(|error| match error {
-            ContentLogError::Rekor(error) => VerifierError::Rekor(error),
-            error => VerifierError::ContentLog(error),
-        })
     }
 
     /// Verify credential-bound liveness for a member previously authenticated
@@ -1156,7 +1214,7 @@ impl Verifier {
         envelopes: &[LoggedEnvelope44],
         now: TimeInterval,
         statuses: &mut StatusChecks<'_>,
-        time: &DecisionTime,
+        receipts: &mut ReceiptChecks<'_>,
         deadline: &mut u64,
     ) -> Result<Vec<FederationGroup>, VerifierError> {
         let mut out = Vec::with_capacity(envelopes.len());
@@ -1206,11 +1264,10 @@ impl Verifier {
             if revoked {
                 return Err(VerifierError::FederationGroupRevoked { group_id });
             }
-            *deadline = (*deadline).min(self.verify_receipt(
+            *deadline = (*deadline).min(receipts.check(
                 &logged,
                 CosePurpose::FederationGroup,
                 &admin.root_pubkeys,
-                time,
             )?);
             out.push(group);
         }
@@ -1228,10 +1285,10 @@ impl Verifier {
         base: &MemberVC,
         issuer_pubkeys: &KeySetBytes,
         statuses: &mut StatusChecks<'_>,
-        time: &DecisionTime,
+        receipts: &mut ReceiptChecks<'_>,
         deadline: &mut u64,
     ) -> Result<Vec<CapabilityDelta>, VerifierError> {
-        let now = time.interval()?;
+        let now = receipts.time.interval()?;
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
             let logged = LoggedEnvelope44::decode(&env.encode()?)?;
@@ -1278,11 +1335,10 @@ impl Verifier {
             if revoked {
                 return Err(VerifierError::DeltaRevoked { delta_id });
             }
-            *deadline = (*deadline).min(self.verify_receipt(
+            *deadline = (*deadline).min(receipts.check(
                 &logged,
                 CosePurpose::CapabilityDelta,
                 issuer_pubkeys,
-                time,
             )?);
             out.push(delta);
         }

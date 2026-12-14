@@ -42,6 +42,10 @@ pub enum VerifierError {
     WorkerPanicked,
     #[error("verification worker was cancelled")]
     WorkerCancelled,
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    #[error("could not authenticate enrollment receipt checkpoints: {0}")]
+    ReceiptCheckpointRefresh(#[source] crate::transparency::CheckpointTileError),
+
     /// The verifier could not pull a current publication for a chain link.
     #[error("federation link {hop} publication could not be fetched: {source}")]
     ChainPublicationFetch {

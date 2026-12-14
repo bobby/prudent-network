@@ -259,8 +259,15 @@ for every bucket the decision consumed in that sweep. Retained data cannot
 replace a missing live observation for a required bucket. An unrelated
 unavailable bucket does not prevent projection.
 
-For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
-the operator can prove an older issuance receipt against the current signed
-log head using public tiles from its configured mirror. The existing
-status, capability, and host authorization checks still apply. Record device replacement and actual network acceptance using
-the [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
+With HTTPS checkpoint refresh enabled, witnessed Nebula projection checks
+the credentials, statuses and receipt paths before requesting checkpoint
+evidence. It checks the Member receipt and every applicable trust link and
+Group receipt against one current signed log head. If a receipt predates the
+retained history, projection checks its consistency proof using public hash
+tiles from the configured mirror. The mirror receives the checkpoint and
+tile requests and sees their timing. It receives no credential, leaf index,
+or subject identifier. The recovered proofs stay in the current verification,
+and every receipt must succeed before projection produces an output.
+
+Record device replacement and actual network acceptance using the
+[pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
