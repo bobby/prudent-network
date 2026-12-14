@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use prudent_core::capability::{Scope, ScopeSet};
-use prudent_core::clock::{DecisionTime, DecisionValidity};
+use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
 use prudent_core::codec::CosePurpose;
 use prudent_core::credentials::capability_delta::apply_deltas;
 use prudent_core::credentials::{
@@ -23,7 +23,7 @@ use prudent_core::credentials::{
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
 
-use super::chain::{walk_chain, ChainLink, ChainOutcome, TrustedRoot};
+use super::chain::{walk_chain_interval, ChainLink, ChainOutcome, TrustedRoot};
 use super::error::VerifierError;
 use super::federation::expand_groups;
 use super::known_status::KnownStatusReferences;
@@ -222,6 +222,17 @@ impl AdmissionValidity {
         Ok(now)
     }
 
+    /// Recheck the entire decision interval and its retained local root.
+    pub fn check_interval(&self) -> Result<TimeInterval, VerifierError> {
+        let interval = self.time.check_interval()?;
+        #[cfg(feature = "durable-status")]
+        if let Some(root) = &self.root {
+            root.check(interval.earliest_ms())?;
+            return Ok(self.time.check_interval()?);
+        }
+        Ok(interval)
+    }
+
     fn restrict(mut self, deadline: u64) -> Result<Self, VerifierError> {
         self.time = self.time.restrict(deadline)?;
         Ok(self)
@@ -325,6 +336,10 @@ impl VerifiedClaim {
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
         self.validity.check()
+    }
+    /// Recheck the full interval before releasing authority to a consumer.
+    pub fn check_interval(&self) -> Result<TimeInterval, VerifierError> {
+        self.validity.check_interval()
     }
     /// Capture the local authority checks for an admitted connection.
     pub fn validity(&self) -> &AdmissionValidity {
@@ -482,13 +497,13 @@ impl Verifier {
         deadline: u64,
     ) -> Result<AdmissionValidity, VerifierError> {
         let validity = AdmissionValidity {
-            time: DecisionValidity::new(time, deadline)?,
+            time: DecisionValidity::new_interval(time, deadline)?,
             #[cfg(feature = "durable-status")]
             root: self.root_lineage.clone(),
         };
         #[cfg(feature = "durable-status")]
         if validity.root.is_some() {
-            validity.check()?;
+            validity.check_interval()?;
         }
         Ok(validity)
     }
@@ -595,8 +610,8 @@ impl Verifier {
         evidence: &MembershipEvidence,
         time: DecisionTime,
     ) -> Result<AuthenticatedMembership, VerifierError> {
-        let now_ms = time.now_ms()?;
-        self.check_active_root(now_ms)?;
+        let now = time.interval()?;
+        self.check_active_root(now.earliest_ms())?;
         evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
         // typed value, then extract the claim. The re-encode-decode
@@ -613,15 +628,15 @@ impl Verifier {
         let mut authority_valid_until = claim.valid_until;
 
         // Step 3: temporal validity.
-        if now_ms < claim.valid_from {
+        if now.earliest_ms() < claim.valid_from {
             return Err(VerifierError::NotYetValid {
-                now: now_ms,
+                now: now.earliest_ms(),
                 valid_from: claim.valid_from,
             });
         }
-        if now_ms > claim.valid_until {
+        if now.latest_ms() > claim.valid_until {
             return Err(VerifierError::Expired {
-                now: now_ms,
+                now: now.latest_ms(),
                 valid_until: claim.valid_until,
             });
         }
@@ -669,7 +684,8 @@ impl Verifier {
                 claim.issuer.as_str()
             )));
         } else {
-            let outcome: ChainOutcome = walk_chain(&evidence.chain, &self.trusted_roots, now_ms)?;
+            let outcome: ChainOutcome =
+                walk_chain_interval(&evidence.chain, &self.trusted_roots, now)?;
             if outcome.issuer != claim.issuer {
                 return Err(VerifierError::ChainBreak(format!(
                     "chain tail subject {} != credential issuer {}",
@@ -831,7 +847,7 @@ impl Verifier {
         // current status and content receipt. Invalid evidence is an error.
         let groups = self.decode_and_verify_groups(
             &evidence.federation_groups,
-            now_ms,
+            now,
             &mut statuses,
             &time,
             &mut authority_valid_until,
@@ -859,7 +875,7 @@ impl Verifier {
             &effective_caps,
             &groups,
             &self.trusted_roots,
-            now_ms,
+            now.earliest_ms(),
         );
 
         authority_valid_until = deltas
@@ -878,7 +894,9 @@ impl Verifier {
             claim,
             effective_capabilities: effective_caps,
             authority_valid_until,
-            authenticated_at: time.check_until(authority_valid_until)?,
+            authenticated_at: time
+                .check_interval_until(authority_valid_until)?
+                .latest_ms(),
             validity: self.admitted_validity(time, authority_valid_until)?,
             context: self.policy_context.clone(),
             known_status,
@@ -893,10 +911,10 @@ impl Verifier {
     ) -> Result<u64, VerifierError> {
         let local = self
             .status_provider
-            .check_known(references, time.now_ms()?)
+            .check_known(references, time.interval()?.earliest_ms())
             .map_err(VerifierError::KnownStatusRejected)?;
         let deadline = original_deadline.min(local.valid_until());
-        time.check_until(deadline)?;
+        time.check_interval_until(deadline)?;
         Ok(deadline)
     }
 
@@ -915,7 +933,7 @@ impl Verifier {
             self.rekor_log_id,
             &leaf,
             &logged.receipt.inclusion,
-            time.now_ms()? / 1000,
+            time.interval()?.earliest_ms() / 1000,
         )
         .map_err(|error| match error {
             ContentLogError::Rekor(error) => VerifierError::Rekor(error),
@@ -1048,7 +1066,7 @@ impl Verifier {
     fn decode_and_verify_groups(
         &self,
         envelopes: &[LoggedEnvelope44],
-        now_ms: u64,
+        now: TimeInterval,
         statuses: &mut StatusChecks<'_>,
         time: &DecisionTime,
         deadline: &mut u64,
@@ -1068,7 +1086,7 @@ impl Verifier {
                 });
             };
             // Reject invalid evidence before it can disappear from composition.
-            if now_ms < group.valid_from || now_ms > group.valid_until {
+            if now.earliest_ms() < group.valid_from || now.latest_ms() > group.valid_until {
                 return Err(VerifierError::FederationGroupTemporal {
                     group_id: group.group_id,
                 });
@@ -1125,7 +1143,7 @@ impl Verifier {
         time: &DecisionTime,
         deadline: &mut u64,
     ) -> Result<Vec<CapabilityDelta>, VerifierError> {
-        let now_ms = time.now_ms()?;
+        let now = time.interval()?;
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
             let logged = LoggedEnvelope44::decode(&env.encode()?)?;
@@ -1142,7 +1160,7 @@ impl Verifier {
                     delta_id: delta.delta_id,
                 });
             }
-            if now_ms < delta.valid_from || now_ms > delta.valid_until {
+            if now.earliest_ms() < delta.valid_from || now.latest_ms() > delta.valid_until {
                 return Err(VerifierError::DeltaTemporal {
                     delta_id: delta.delta_id,
                 });

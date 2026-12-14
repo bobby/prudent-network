@@ -181,7 +181,7 @@ impl CheckpointHistory {
         if consistency_path.len() > MAX_CONSISTENCY_HASHES {
             return Err(CheckpointHistoryError::ProofTooLong);
         }
-        let mut next = authenticate(&self.pin, note, time.now_ms()? / 1_000)?;
+        let mut next = authenticate(&self.pin, note, time.interval()?.earliest_ms() / 1_000)?;
         let mut store = self
             .store
             .lock()
@@ -217,7 +217,10 @@ impl CheckpointHistory {
             )?;
         }
 
-        next.observed_at = time.now_ms()? / 1_000;
+        let interval = time.interval()?;
+        next.observed_at = interval.earliest_ms() / 1_000;
+        checkpoint_window(next.clone(), interval.latest_ms() / 1_000, NOMINAL_TTL_SECS)
+            .require_fresh()?;
         tx.execute(
             "UPDATE prudent_checkpoint SET note = ?1, observed_at = ?2 WHERE id = 1",
             params![next.note_bytes, observation_value(next.observed_at)?],

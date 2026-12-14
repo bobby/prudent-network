@@ -309,9 +309,9 @@ impl<'a> StatusChecks<'a> {
                 reference.bucket_url.len(),
             )));
         }
-        let now_ms = self
+        let now = self
             .time
-            .check_until(self.valid_until)
+            .check_interval_until(self.valid_until)
             .map_err(StatusCheckError::Time)?;
         let bucket = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -321,7 +321,7 @@ impl<'a> StatusChecks<'a> {
                     issuer,
                     reference,
                     &self.time,
-                    now_ms,
+                    now.earliest_ms(),
                 )?;
                 self.valid_until = self.valid_until.min(bucket.valid_until);
                 entry.insert(bucket)

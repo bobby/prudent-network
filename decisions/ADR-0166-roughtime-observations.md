@@ -52,6 +52,21 @@ A large disagreement can make the result too wide to use. Age is measured
 from the oldest response so a long measurement spends part of its holdover
 budget before issuance can use it.
 
+## Membership verification and checkpoints
+
+Membership verification accepts bounded time for member credentials, trust
+chains, federation groups, and capability deltas. It uses the lower endpoint
+for activation and observes the exclusive deadline of every contributing
+credential, signed bucket, and transparency receipt at the upper endpoint.
+A locally observed checkpoint must already exist at the lower endpoint.
+New checkpoints record the lower endpoint as the first observation, so
+time uncertainty cannot extend their freshness. Receipt-specific refresh
+checks the upper endpoint again after fetching and verifying the proof.
+
+A verified claim retains its clock and the earliest applicable expiry. Its
+interval check revalidates that time evidence and the retained Site root.
+Callers that use the point-only check must select a point clock explicitly.
+
 ## Enrollment service
 
 The Linux Site enrollment service accepts exactly three configured TCP

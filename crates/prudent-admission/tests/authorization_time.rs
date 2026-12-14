@@ -7,12 +7,12 @@ use prudent_admission::{
         CachedChallenge, ChallengeSnapshot, ChallengeStore, ChallengeStoreError,
         InMemoryChallengeStore, NonceMaterial, RacError,
     },
-    transparency::{STHCache, STHLookup},
+    transparency::{RekorError, STHCache, STHLookup},
     verifier::{StatusBucketProvider, StatusError, Verifier, VerifierError, VerifierInput},
 };
 use prudent_core::{
     capability::{Scope, ScopeSet},
-    clock::{DecisionTimeError, FixedClock},
+    clock::{Clock, DecisionTime, DecisionTimeError, FixedClock, IntervalClock, TimeInterval},
     credentials::{CapabilityDelta, DidUri, StatusListRef},
     status_list::StatusListBucket,
 };
@@ -275,6 +275,137 @@ fn every_consumed_credential_authority_must_still_cover_the_finished_decision() 
             "{kind}"
         );
     }
+}
+
+#[derive(Debug)]
+struct Bounds {
+    earliest: FixedClock,
+    latest: FixedClock,
+}
+
+impl IntervalClock for Bounds {
+    fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+        TimeInterval::new(self.earliest.now_ms(), self.latest.now_ms())
+    }
+}
+
+fn interval_input(w: &World, earliest_ms: u64, latest: FixedClock) -> VerifierInput {
+    let mut request = input(w, &latest);
+    request.time = DecisionTime::from_interval_clock(Arc::new(Bounds {
+        earliest: FixedClock::new(earliest_ms),
+        latest,
+    }));
+    request
+}
+
+#[test]
+fn membership_checks_both_interval_bounds_for_every_signed_grant() {
+    for (hops, grant) in [(0, "member"), (1, "chain"), (2, "group"), (0, "delta")] {
+        let mut w = World::new(hops);
+        let starts = NOW + 10;
+        let expires = NOW + 20;
+        match grant {
+            "member" => {
+                w.vc.valid_from = starts;
+                w.vc.valid_until = expires;
+            }
+            "chain" => {
+                w.tcs[0].valid_from = starts;
+                w.tcs[0].valid_until = expires;
+            }
+            "group" => {
+                w.groups[0].valid_from = starts;
+                w.groups[0].valid_until = expires;
+            }
+            "delta" => w.deltas.push(CapabilityDelta {
+                delta_id: [0xD3; 16],
+                vc_id_ref: w.vc.vc_id,
+                added_capabilities: ScopeSet::default(),
+                removed_capabilities: ScopeSet::default(),
+                valid_from: starts,
+                valid_until: expires,
+                issuer: w.vc.issuer.clone(),
+                status_list_ref: StatusListRef::new(w.vc.status_list_ref.bucket_url.clone(), 0, 11)
+                    .unwrap(),
+            }),
+            _ => unreachable!(),
+        }
+        w.publish(NOW);
+
+        // The time range crosses the start, though its upper endpoint is valid.
+        let before = w
+            .verifier
+            .verify(interval_input(&w, starts - 1, FixedClock::new(starts)));
+        // At equality the original authority cannot survive the release boundary.
+        let expired = w
+            .verifier
+            .verify(interval_input(&w, starts, FixedClock::new(expires)));
+        assert!(match grant {
+            "member" => matches!(before, Err(VerifierError::NotYetValid { .. })),
+            "chain" => matches!(before, Err(VerifierError::ChainTemporal { hop: 0 })),
+            "group" => matches!(before, Err(VerifierError::FederationGroupTemporal { .. })),
+            "delta" => matches!(before, Err(VerifierError::DeltaTemporal { .. })),
+            _ => unreachable!(),
+        });
+        assert!(matches!(
+            expired,
+            Err(VerifierError::DecisionTime(DecisionTimeError::Expired { valid_until, .. }))
+                if valid_until == expires
+        ));
+
+        let upper = FixedClock::new(expires - 1);
+        let claim = w
+            .verifier
+            .verify(interval_input(&w, starts, upper.clone()))
+            .unwrap();
+        assert_eq!(claim.valid_until(), expires);
+        assert_eq!(
+            claim.check_interval().unwrap(),
+            TimeInterval::new(starts, expires - 1).unwrap()
+        );
+        assert!(matches!(
+            claim.check_time(),
+            Err(VerifierError::DecisionTime(
+                DecisionTimeError::IntervalUnsupported
+            ))
+        ));
+        upper.set(expires);
+        assert!(matches!(
+            claim.check_interval(),
+            Err(VerifierError::DecisionTime(
+                DecisionTimeError::Expired { .. }
+            ))
+        ));
+    }
+}
+
+#[test]
+fn interval_authority_requires_current_status_and_observed_checkpoint() {
+    let mut w = World::new(0);
+    let read = |w: &World, earliest, latest| {
+        w.verifier
+            .verify(interval_input(w, earliest, FixedClock::new(latest)))
+    };
+    assert!(matches!(
+        read(&w, NOW - 1, NOW),
+        Err(VerifierError::StatusBucket(
+            prudent_core::status_list::StatusListBucketError::NotYetValid { .. }
+        ))
+    ));
+
+    w.seed_checkpoint_observation(NOW / 1000 + 1);
+    assert!(matches!(
+        read(&w, NOW, NOW + 1000),
+        Err(VerifierError::Rekor(RekorError::STHTimeInvalid))
+    ));
+
+    age_checkpoint_to_one_second_remaining(&mut w);
+    assert!(read(&w, NOW, NOW + 999).is_ok());
+    assert!(matches!(
+        read(&w, NOW, NOW + 1000),
+        Err(VerifierError::DecisionTime(DecisionTimeError::Expired { valid_until, .. }))
+            if valid_until == NOW + 1000
+    ));
 }
 
 #[test]

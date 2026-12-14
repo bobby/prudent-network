@@ -146,13 +146,16 @@ impl CheckpointTileSource {
         let head = reference(&self.refresh(time.clone()).await?);
         let history = Arc::clone(&self.history);
         let requested = receipt.clone();
-        let now = time.now_ms()? / 1_000;
+        let now = time.interval()?.earliest_ms() / 1_000;
         let retained =
             tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &requested, now))
                 .await
                 .map_err(|_| CheckpointTileError::Worker)?;
         match retained {
-            Ok(_) => return Ok(self.history.clone()),
+            Ok(deadline) => {
+                time.check_interval_until(deadline)?;
+                return Ok(self.history.clone());
+            }
             Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
                 if receipt.tree_size < head.tree_size => {}
             Err(error) => return Err(error.into()),
@@ -166,11 +169,12 @@ impl CheckpointTileSource {
         verify_edge(receipt, &head, &proof)?;
         let history = self.history.clone();
         let confirmed = head.clone();
-        let now = time.now_ms()? / 1_000;
+        let now = time.interval()?.earliest_ms() / 1_000;
         let deadline =
             tokio::task::spawn_blocking(move || history.receipt_deadline(&log_id, &confirmed, now))
                 .await
                 .map_err(|_| CheckpointTileError::Worker)??;
+        time.check_interval_until(deadline)?;
         Ok(Arc::new(ReceiptCheckpointCache {
             history: self.history.clone(),
             log_id,
@@ -207,7 +211,7 @@ impl CheckpointTileSource {
             &note,
             self.pin.verifier_key(),
             Some(self.pin.origin()),
-            time.now_ms()? / 1_000,
+            time.interval()?.earliest_ms() / 1_000,
         )
         .map_err(CheckpointHistoryError::from)?;
         let advances =
@@ -470,7 +474,14 @@ mod tests {
     #[tokio::test]
     async fn refresh_rejects_bad_tls_tiles_without_committing_and_preserves_observation() {
         use base64::{engine::general_purpose::STANDARD, Engine};
-        use prudent_core::clock::FixedClock;
+        use prudent_core::clock::{FixedClock, IntervalClock, TimeInterval};
+        #[derive(Debug)]
+        struct Bounds(u64, u64);
+        impl IntervalClock for Bounds {
+            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+                TimeInterval::new(self.0, self.1)
+            }
+        }
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let origin = "checkpoint.test/log";
@@ -539,10 +550,11 @@ mod tests {
                 ("/log/tile/0/000", "200 OK", full_tile.clone()),
                 ("/log/tile/1/000.p/2", "200 OK", higher_tile.clone()),
                 ("/log/tile/0/002.p/1", "200 OK", last_hash.clone()),
-                ("/log/checkpoint", "200 OK", next),
+                ("/log/checkpoint", "200 OK", next.clone()),
                 ("/log/tile/0/000", "200 OK", full_tile),
                 ("/log/tile/1/000.p/2", "200 OK", higher_tile),
                 ("/log/tile/0/002.p/1", "200 OK", last_hash),
+                ("/log/checkpoint", "200 OK", next),
             ] {
                 let (io, _) = listener.accept().await.unwrap();
                 let mut io = acceptor.accept(io).await.unwrap();
@@ -578,7 +590,12 @@ mod tests {
             ))
         ));
         assert_eq!(history.current().unwrap().tree_size, 1);
-        let accepted = source.refresh(clock.decision()).await.unwrap();
+        let accepted = source
+            .refresh(DecisionTime::from_interval_clock(Arc::new(Bounds(
+                2_000_000, 2_002_000,
+            ))))
+            .await
+            .unwrap();
         assert_eq!(accepted.tree_size, 513);
         assert_eq!(accepted.observed_at, 2_000);
         let later = FixedClock::new(3_000_000);
@@ -595,7 +612,11 @@ mod tests {
         let now = 3_000;
         assert!(history.receipt_deadline(&log_id, &receipt, now).is_err());
         let view = source
-            .refresh_for_receipt(log_id, &receipt, later.decision())
+            .refresh_for_receipt(
+                log_id,
+                &receipt,
+                DecisionTime::from_interval_clock(Arc::new(Bounds(3_000_000, 3_003_000))),
+            )
             .await
             .unwrap();
         let head_deadline = history
@@ -625,6 +646,20 @@ mod tests {
                 .refresh_for_receipt(LogId([0; 32]), &receipt, later.decision())
                 .await,
             Err(CheckpointTileError::Http(RekorError::LogIdMismatch { .. }))
+        ));
+        assert!(matches!(
+            source
+                .refresh_for_receipt(
+                    log_id,
+                    &reference(&accepted),
+                    DecisionTime::from_interval_clock(Arc::new(Bounds(
+                        head_deadline - 1,
+                        head_deadline,
+                    ))),
+                )
+                .await,
+            Err(CheckpointTileError::Clock(DecisionTimeError::Expired { valid_until, .. }))
+                if valid_until == head_deadline
         ));
         assert!(history.receipt_deadline(&log_id, &receipt, now).is_err());
         assert_eq!(history.current().unwrap(), accepted);
