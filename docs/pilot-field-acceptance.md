@@ -246,6 +246,42 @@ establish the authenticated interval or prove that the receiver enforced it.
 Record failures or missing evidence when a deployed receiver cannot
 demonstrate the expected outcome.
 
+### Verify retained authority during restoration
+
+The outage worksheet contains three `authority_restore` entries at each
+Site. Use a second operator and isolated copies of the approved synthetic
+deployment. Quiesce the history writers before recording the later backup.
+Keep the fingerprint and its authenticated provenance in restricted storage
+independent of the backup. Retain an authentic older backup from the same
+history for the refusal trial.
+
+| Entry | Production operation |
+| --- | --- |
+| `issuer-status` | Restart the issuer with the independently retained status fingerprint. Observe that the older copy fails before either service socket is bound. |
+| `projection-status` | Run witnessed Nebula projection with both retained fingerprints. Substitute the older status copy while holding the checkpoint copy fixed. Observe that neither a manifest nor a withdrawal record is created. |
+| `projection-checkpoint` | Repeat projection with the older checkpoint copy and the approved status copy. Observe the same refusal. |
+
+Use the [status and checkpoint recovery commands](status-history.md) to
+fingerprint each authentic older and restored copy before launching the
+operation. Apply the independently retained fingerprint or pair to each
+attempt. For the projection trials, use separate copies and fresh output
+paths because a successful projection can advance the local history. Keep
+the approved clock source and all other inputs usable so an unrelated
+failure cannot count as a refusal.
+
+For each entry, record `retained_sha256`, `older_sha256`, and
+`restored_sha256`. Set `older_refused` and `restored_accepted` from the
+two production outcomes. Include the restricted `evidence` reference for
+the independent fingerprint record and both command observations. Leave all
+fields null if the observation is incomplete. Recheck retained and withdrawn
+traffic after restoring the deployment and record it in the withdrawal
+worksheet.
+
+The joint review checks coverage, fingerprint continuity and the observed
+refusal and recovery outcomes. It publishes counts only. The operators
+verify the provenance and command observations against the restricted
+evidence before accepting the report.
+
 
 ## Record privacy and retention at each Site
 
@@ -574,8 +610,10 @@ The candidate's `artifacts` object maps each delivery endpoint and withdrawal
 receiver label to its approved components. Use `simplex` and `nebula` on all
 delivery endpoints and add `witness` on each iOS and Android endpoint. Use
 `nebula` and `time-guard` on every receiver. Include `a-issuer` and `b-issuer`
-with the `enrollment` component, `a-smp` and `b-smp` with `smp`, and `a-xftp`
-and `b-xftp` with `xftp`. Record operating system and firmware builds,
+with the `enrollment` component. Include `a-projection` and `b-projection`
+with the `prudent-meshd` used for witnessed projection and restoration.
+Include `a-smp` and `b-smp` with `smp`, and `a-xftp` and `b-xftp` with `xftp`.
+Record operating system and firmware builds,
 additional infrastructure and fallback releases in the private record.
 
 Each approved component contains `release`, `runtime_version` and `sha256`.

@@ -37,7 +37,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         }
         targets.update({receiver["id"]: ("nebula", "time-guard") for receiver in self.withdrawal.plan["receivers"]})
         for site in ("a", "b"):
-            for role, component in (("issuer", "enrollment"), ("smp", "smp"), ("xftp", "xftp")):
+            for role, component in (("issuer", "enrollment"), ("projection", "prudent-meshd"),
+                                    ("smp", "smp"), ("xftp", "xftp")):
                 targets[f"{site}-{role}"] = (component,)
         self.candidate = {
             "version": 1,
@@ -296,6 +297,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         for receiver in withdrawal.plan["receivers"] if receiver["id"].startswith(site + "-")
                     },
                 }
+        self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
+        for histories in self.outage["authority_restore"].values():
+            self.assertEqual(set(histories), {"issuer-status", "projection-status", "projection-checkpoint"})
+            for row in histories.values():
+                self.assertTrue(all(value is None for value in row.values()))
+                row.update(
+                    retained_sha256="91" * 32, older_sha256="92" * 32, restored_sha256="91" * 32,
+                    older_refused=True, restored_accepted=True, evidence="ev-9803",
+                )
         self.write_outage()
         worksheet = self.invoke("privacy-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
@@ -376,6 +386,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["outage"]["outage_checks_pass"])
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
+        self.assertEqual(summary["outage"]["authority_restore"]["pass"], 6)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
@@ -389,7 +400,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
         approval = self.prepare()["approval_sha256"]
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
-                        "ev-9800", "ev-9801", "ev-9802", str(self.outage_file),
+                        "ev-9800", "ev-9801", "ev-9802", "ev-9803", "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01"):
@@ -446,6 +457,40 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(summary["review_checks_pass"])
                 self.assertEqual(summary["outage"]["sites"][failure], 1)
                 self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+
+    def test_review_requires_restore_evidence_from_both_sites(self):
+        options, _, _ = self.prepare_review()
+        histories = self.outage["authority_restore"]["b"]
+        histories["issuer-status"] = dict.fromkeys(histories["issuer-status"])
+        histories["projection-status"]["older_sha256"] = histories["projection-status"]["retained_sha256"]
+        histories["projection-checkpoint"]["older_refused"] = False
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        restore = summary["outage"]["authority_restore"]
+        self.assertEqual(restore["pass"], 3)
+        self.assertEqual(restore["missing"], 1)
+        self.assertEqual(restore["digest-mismatch"], 1)
+        self.assertEqual(restore["unexpected-startup-result"], 1)
+        self.assertFalse(summary["review_checks_pass"])
+
+        del histories["issuer-status"]
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("invalid authority restore history roster", result.stderr)
+        self.assertFalse(result.stdout)
+
+    def test_review_rejects_a_restore_that_does_not_match_the_retained_state(self):
+        options, _, _ = self.prepare_review()
+        row = self.outage["authority_restore"]["a"]["projection-checkpoint"]
+        row["restored_sha256"] = "85" * 32
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outage"]["authority_restore"]["digest-mismatch"], 1)
+        self.assertNotIn(row["restored_sha256"], result.stdout + result.stderr)
 
     def test_review_rejects_time_policy_drift_and_missing_site_evidence(self):
         options, _, _ = self.prepare_review()
@@ -526,12 +571,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertNotIn("ev-9802", result.stderr)
 
     def test_prepare_rejects_an_omitted_approved_artifact(self):
-        del self.candidate["artifacts"]["a-smp"]
-        self.write_candidate()
-        result = self.invoke("prepare")
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("artifact target roster", result.stderr)
-        self.assertNotIn("a-smp", result.stderr)
+        for target in ("a-smp", "b-projection"):
+            with self.subTest(target=target):
+                removed = self.candidate["artifacts"].pop(target)
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("artifact target roster", result.stderr)
+                self.assertNotIn(target, result.stderr)
+                self.candidate["artifacts"][target] = removed
 
     def test_review_rejects_artifact_drift_and_keeps_results_private(self):
         options, _, _ = self.prepare_review()

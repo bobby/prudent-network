@@ -2,10 +2,13 @@
 
 import pilot_time
 from pilot_evidence import (
-    EVIDENCE, InputError, duration, object_fields, read_json, text_pattern, version_one,
+    EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one,
 )
 
 SITES = ("a", "b")
+AUTHORITY_HISTORIES = ("issuer-status", "projection-status", "projection-checkpoint")
+RECOVERY_DIGESTS = ("retained_sha256", "older_sha256", "restored_sha256")
+RECOVERY_CHECKS = ("older_refused", "restored_accepted")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
 # Includes six time cases for up to 64 receivers with four paths each.
 MAX_RESULTS_BYTES = 256 * 1024
@@ -19,6 +22,13 @@ def worksheet(approval_sha256):
         "window_evidence": None,
         "sites": {site: {"outcome": "missing", "evidence": None} for site in SITES},
         "time": pilot_time.worksheet(),
+        "authority_restore": {
+            site: {
+                history: dict.fromkeys((*RECOVERY_DIGESTS, *RECOVERY_CHECKS, "evidence"))
+                for history in AUTHORITY_HISTORIES
+            }
+            for site in SITES
+        },
     }
 
 
@@ -41,10 +51,34 @@ def check_site(row, allowed_uncertainty):
     return "pass"
 
 
+def check_authority_restore(sites):
+    object_fields(sites, set(SITES), "authority restore Site roster")
+    totals = dict.fromkeys(("pass", "missing", "digest-mismatch", "unexpected-startup-result"), 0)
+    for site in sites.values():
+        object_fields(site, set(AUTHORITY_HISTORIES), "authority restore history roster")
+        for row in site.values():
+            object_fields(row, {*RECOVERY_DIGESTS, *RECOVERY_CHECKS, "evidence"}, "authority restore observation")
+            if all(value is None for value in row.values()):
+                totals["missing"] += 1
+                continue
+            if (not all(text_pattern(row[key], SHA256) and row[key] != "0" * 64 for key in RECOVERY_DIGESTS)
+                    or any(type(row[key]) is not bool for key in RECOVERY_CHECKS)
+                    or not text_pattern(row["evidence"], EVIDENCE)):
+                raise InputError("invalid authority restore observation")
+            if row["restored_sha256"] != row["retained_sha256"] or row["older_sha256"] == row["retained_sha256"]:
+                totals["digest-mismatch"] += 1
+            elif not all(row[key] for key in RECOVERY_CHECKS):
+                totals["unexpected-startup-result"] += 1
+            else:
+                totals["pass"] += 1
+    expected = len(SITES) * len(AUTHORITY_HISTORIES)
+    return {"expected": expected, **totals, "authority_restore_checks_pass": totals["pass"] == expected}
+
+
 def summarize(path, approval_sha256, limits, time_policies, receivers):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
-    object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence", "sites", "time"},
-                  "outage results")
+    object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence",
+                            "sites", "time", "authority_restore"}, "outage results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval_sha256:
         raise InputError("outage results do not refer to the jointly approved pilot run")
     window = results["window_ms"]
@@ -63,6 +97,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
     outcomes = [check_site(results["sites"][site], limits["max_clock_uncertainty_ms"])
                 for site in SITES]
     time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
+    restore = check_authority_restore(results["authority_restore"])
     return {
         "window_ms": window,
         "window_result": window_result,
@@ -71,6 +106,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers):
             **{key: outcomes.count(key) for key in ("pass", "missing", "network-mismatch", "clock-over-limit")},
         },
         "time": time,
+        "authority_restore": restore,
         "outage_checks_pass": (window_result == "pass" and all(outcome == "pass" for outcome in outcomes)
-                               and time["time_checks_pass"]),
+                               and time["time_checks_pass"] and restore["authority_restore_checks_pass"]),
     }

@@ -24,6 +24,7 @@ def validate_roster(artifacts, delivery, withdrawal):
     targets.update({entry["id"]: {"nebula", "time-guard"} for entry in withdrawal["receivers"]})
     for site in ("a", "b"):
         targets[f"{site}-issuer"] = {"enrollment"}
+        targets[f"{site}-projection"] = {"prudent-meshd"}
         targets[f"{site}-smp"] = {"smp"}
         targets[f"{site}-xftp"] = {"xftp"}
     object_fields(artifacts, set(targets), "artifact target roster")
