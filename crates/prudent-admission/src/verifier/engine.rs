@@ -32,6 +32,8 @@ use super::known_status::KnownStatusReferences;
 #[cfg(feature = "durable-status")]
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use super::ObservedStatusBuckets;
 use crate::discovery::{
     publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
 };
@@ -419,6 +421,17 @@ impl ReceiptChecks<'_> {
     }
 }
 
+#[cfg(all(feature = "durable-status", not(madsim)))]
+fn require_live_status(
+    observations: Option<&ObservedStatusBuckets>,
+    references: &KnownStatusReferences,
+) -> Result<(), VerifierError> {
+    if observations.is_some_and(|buckets| !buckets.covers(references)) {
+        return Err(VerifierError::EnrollmentStatusNotObserved);
+    }
+    Ok(())
+}
+
 impl Verifier {
     /// Borrow the configured trusted-roots set. Used by Phase 1B.5
     /// disaster-issued verification (`verify_disaster_issued`).
@@ -427,51 +440,65 @@ impl Verifier {
     }
 
     /// Verify enrollment against one authenticated head, including receipts
-    /// whose checkpoints have aged out of the local history. Authenticate the
-    /// complete presented path and check its receipt math before requesting
-    /// tiles. Require live publication of each presented trust link and then
-    /// recheck the full decision. Direct enrollment requires no Site pull.
+    /// whose checkpoints have aged out of the local history. A required live
+    /// status sweep must cover the authenticated path before fetching tiles
+    /// or checking current federation publications.
     #[cfg(all(feature = "durable-status", not(madsim)))]
     pub async fn verify_enrollment_with_sources(
         &self,
         input: VerifierInput,
+        observations: Option<&ObservedStatusBuckets>,
         checkpoints: Option<&crate::transparency::CheckpointTileSource>,
         publications: &impl BundleFetcher,
     ) -> Result<VerifiedClaim, VerifierError> {
-        if let Some(source) = checkpoints {
-            let (verifier, input) = self.prepare_refreshed_receipts(input, source).await?;
-            verifier
-                .verify_with_live_publication(input, publications)
-                .await
+        let refreshed;
+        let verifier = if let Some(source) = checkpoints {
+            refreshed = self
+                .prepare_refreshed_receipts(&input, observations, source)
+                .await?;
+            &refreshed
         } else {
-            self.verify_with_live_publication(input, publications).await
+            self
+        };
+        if input.evidence.chain.is_empty() {
+            let claim = verifier.verify_async(input).await?;
+            require_live_status(observations, claim.status_references())?;
+            return Ok(claim);
         }
+
+        input.evidence.validate_limits()?;
+        let initial = verifier.verify_async(input.clone()).await?;
+        require_live_status(observations, initial.status_references())?;
+        let claim = verifier
+            .finish_publications(input, initial.valid_until(), publications, None)
+            .await?;
+        require_live_status(observations, claim.status_references())?;
+        Ok(claim)
     }
 
     #[cfg(all(feature = "durable-status", not(madsim)))]
     async fn prepare_refreshed_receipts(
         &self,
-        input: VerifierInput,
+        input: &VerifierInput,
+        observations: Option<&ObservedStatusBuckets>,
         source: &crate::transparency::CheckpointTileSource,
-    ) -> Result<(Self, VerifierInput), VerifierError> {
+    ) -> Result<Self, VerifierError> {
         input.evidence.validate_limits()?;
         let verifier = self.clone();
-        let (input, refs) = tokio::task::spawn_blocking(move || {
+        let evidence = input.evidence.clone();
+        let required = input.required_capability.clone();
+        let time = input.time.clone();
+        let (status, refs) = tokio::task::spawn_blocking(move || {
             let mut refs = Vec::new();
             let member = verifier.authenticate_member_with_receipts(
-                &input.evidence,
-                input.time.clone(),
+                &evidence,
+                time,
                 ReceiptPolicy::Collect(&mut refs),
             )?;
-            if !member
-                .effective_capabilities
-                .contains(&input.required_capability)
-            {
-                return Err(VerifierError::CapabilityNotGranted(
-                    input.required_capability,
-                ));
+            if !member.effective_capabilities.contains(&required) {
+                return Err(VerifierError::CapabilityNotGranted(required));
             }
-            Ok::<_, VerifierError>((input, refs))
+            Ok::<_, VerifierError>((member.known_status, refs))
         })
         .await
         .map_err(|error| {
@@ -481,6 +508,7 @@ impl Verifier {
                 VerifierError::WorkerCancelled
             }
         })??;
+        require_live_status(observations, &status)?;
         let cache = source
             .refresh_for_receipts(self.rekor_log_id, &refs, input.time.clone())
             .await
@@ -488,7 +516,7 @@ impl Verifier {
         let mut verifier = self.clone();
         verifier.sth_cache = cache;
         verifier.policy_context = Arc::new(());
-        Ok((verifier, input))
+        Ok(verifier)
     }
 
     /// Construct a verifier.
@@ -653,20 +681,31 @@ impl Verifier {
             return self.verify_async(input).await;
         }
         input.evidence.validate_limits()?;
-        self.verify_async(input.clone()).await?;
+        let initial = self.verify_async(input.clone()).await?;
+        self.finish_publications(input, initial.valid_until(), fetcher, cache)
+            .await
+    }
+
+    async fn finish_publications<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        initial_deadline: u64,
+        fetcher: &F,
+        cache: Option<&PublicationCache<F>>,
+    ) -> Result<VerifiedClaim, VerifierError> {
         let mut live = false;
         let mut carriers = Vec::with_capacity(input.evidence.chain.len());
         for (hop, link) in input.evidence.chain.iter().enumerate() {
+            let now = input.time.check_interval_until(initial_deadline)?;
             let issuer = XSiteTC::decode_from_envelope(&link.envelope.envelope)?.issuer;
             let carrier = link.envelope.encode()?;
             let publication_error = |source| VerifierError::ChainPublicationFetch { hop, source };
             if let Some(cache) = cache {
-                let start = input.time.interval()?;
                 let cached = cache
-                    .cached_match(&issuer, &carrier, start)
+                    .cached_match(&issuer, &carrier, now)
                     .map_err(publication_error)?;
                 if !live || !cached {
-                    match cache.pull(&issuer, &carrier, start).await {
+                    match cache.pull(&issuer, &carrier, now).await {
                         Ok(true) => live = true,
                         Ok(false) => return Err(VerifierError::ChainPublicationMismatch { hop }),
                         Err(DiscoveryError::PublicationUnavailable { .. }) if cached => {}
@@ -686,7 +725,10 @@ impl Verifier {
             return Err(VerifierError::NoLiveChainPublication);
         }
 
-        let result = self.verify_async(input).await?;
+        let result = self
+            .verify_async(input)
+            .await?
+            .restrict_valid_until(initial_deadline)?;
         if let Some(cache) = cache {
             let now = result.check_interval()?;
             if let Some(hop) = cache

@@ -704,6 +704,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             assert!(requests[before..]
                 .lines()
                 .any(|line| line == "/status/1.cbor 200"));
+            assert!(!requests[before..].contains("/log/"));
             fs::rename(offline, primary).unwrap();
             fs::remove_file(served).unwrap();
 

@@ -33,8 +33,10 @@ Site, including the local Site if it issued a link. Projection confirms each
 exact trust-link carrier via that Site's current HTTPS publication under
 *Prudent Admission* §5.2. This one-shot command requires each pull to succeed.
 The verifier checks signatures, status and receipts before the pulls and
-rechecks the full decision afterward. Directly issued membership needs no
-publication pull.
+rechecks the full decision afterward, keeping the earlier authorization
+deadline if a source updates during the pulls. Check live status coverage
+before contacting the log mirror or federation publishers. Directly issued
+membership needs no publication pull.
 
 Publish a mode-0600 manifest at a new path, then use the inventory signer's
 absolute deadline and locally approved certificate cap when issuing. Keep

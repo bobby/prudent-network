@@ -255,9 +255,10 @@ With HTTPS status configured, witnessed Nebula projection refreshes the
 complete configured catalogue without sending the credential's status slot.
 The verifier checks the signed, current publication for each member and
 federation status reference. Projection also requires a successful observation
-for every bucket the decision consumed in that sweep. Retained data cannot
-replace a missing live observation for a required bucket. An unrelated
-unavailable bucket does not prevent projection.
+for every bucket the decision consumed in that sweep. If a required bucket
+was unavailable, projection stops before requesting checkpoint or federation
+evidence, even if retained status is current. An unrelated unavailable bucket
+does not prevent projection.
 
 With HTTPS checkpoint refresh enabled, witnessed Nebula projection checks
 the credentials, statuses and receipt paths before requesting checkpoint

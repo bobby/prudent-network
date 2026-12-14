@@ -539,7 +539,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
         .inclusion
         .merkle_path[0][0] ^= 1;
     assert!(verifier
-        .verify_enrollment_with_sources(invalid, Some(&source), &publications)
+        .verify_enrollment_with_sources(invalid, None, Some(&source), &publications)
         .await
         .is_err());
     assert_eq!(head_reads.load(Ordering::Relaxed), 0);
@@ -547,7 +547,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
     assert_eq!(publications.fetch_count(), 0);
 
     let subject = verifier
-        .verify_enrollment_with_sources(input.clone(), Some(&source), &publications)
+        .verify_enrollment_with_sources(input.clone(), None, Some(&source), &publications)
         .await
         .unwrap();
     assert_eq!(subject.issuer, world.sites[3].did);
@@ -569,7 +569,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
     );
     assert!(matches!(
         verifier
-            .verify_enrollment_with_sources(input.clone(), Some(&source), &unpublished)
+            .verify_enrollment_with_sources(input.clone(), None, Some(&source), &unpublished)
             .await,
         Err(VerifierError::ChainPublicationMismatch { hop: 2 })
     ));
@@ -578,7 +578,7 @@ async fn enrollment_recovers_multiple_federation_receipts_from_one_pinned_head()
     // The post-fetch verification must observe it before granting authority.
     assert!(matches!(
         verifier
-            .verify_enrollment_with_sources(input, Some(&source), &publications)
+            .verify_enrollment_with_sources(input, None, Some(&source), &publications)
             .await,
         Err(VerifierError::ChainRevoked { hop: 1, .. })
     ));
@@ -1116,26 +1116,41 @@ async fn live_publication_is_required_alongside_status_and_transparency() {
     ));
     assert_eq!(fetcher.fetch_count(), before);
 
-    struct RevokingPublisher<'a> {
+    struct UpdatingPublisher<'a> {
         world: &'a World,
         fetcher: &'a InMemoryBundleFetcher,
+        revoked: Option<u32>,
     }
-    impl BundleFetcher for RevokingPublisher<'_> {
+    impl BundleFetcher for UpdatingPublisher<'_> {
         async fn fetch(&self, did: &DidUri) -> Result<XSiteTrustBundle, DiscoveryError> {
             let bundle = self.fetcher.fetch(did).await?;
             if did == &self.world.sites[2].did {
                 self.world.replace_bucket(
                     LINK_URLS[2],
-                    bucket(&self.world.sites[2], 32, Some(LINK_BITS[2])),
+                    bucket(&self.world.sites[2], 32, self.revoked),
                     2,
                 );
             }
             Ok(bundle)
         }
     }
-    let source = RevokingPublisher {
+    let mut short_status = bucket(&world.sites[2], 32, None);
+    short_status.valid_until = NOW + 100;
+    world.replace_bucket(LINK_URLS[2], short_status, 2);
+    let publisher = UpdatingPublisher {
         world: &world,
         fetcher: &fetcher,
+        revoked: None,
+    };
+    let renewed = world
+        .verifier
+        .verify_with_live_publication(input.clone(), &publisher)
+        .await
+        .unwrap();
+    assert_eq!(renewed.valid_until(), NOW + 100);
+    let source = UpdatingPublisher {
+        revoked: Some(LINK_BITS[2]),
+        ..publisher
     };
     assert!(matches!(
         world

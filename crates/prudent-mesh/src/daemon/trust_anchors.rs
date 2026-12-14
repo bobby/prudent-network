@@ -951,9 +951,10 @@ pub async fn verify_nebula_enrollment(
     };
     let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
         .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
-    let claim = verifier
+    verifier
         .verify_enrollment_with_sources(
             input,
+            observations.as_ref(),
             startup
                 .checkpoint_refresh
                 .as_ref()
@@ -965,6 +966,9 @@ pub async fn verify_nebula_enrollment(
             VerifierError::ReceiptCheckpointRefresh(_) => DaemonError::NebulaEnrollment(
                 "could not authenticate enrollment receipt checkpoints",
             ),
+            VerifierError::EnrollmentStatusNotObserved => DaemonError::NebulaEnrollment(
+                "live status refresh did not cover enrollment authority",
+            ),
             VerifierError::ChainPublicationFetch { .. } => {
                 DaemonError::NebulaEnrollment("could not verify a federation publication")
             }
@@ -972,13 +976,7 @@ pub async fn verify_nebula_enrollment(
                 "a trust link is absent from its current Site publication",
             ),
             _ => DaemonError::NebulaEnrollment("membership was not authorized"),
-        })?;
-    if observations.is_some_and(|buckets| !buckets.covers(claim.status_references())) {
-        return Err(DaemonError::NebulaEnrollment(
-            "live status refresh did not cover enrollment authority",
-        ));
-    }
-    Ok(claim)
+        })
 }
 
 /// Short label for a [`TrustMode`] suitable for the boot log line.
