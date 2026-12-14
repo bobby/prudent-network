@@ -450,6 +450,36 @@ mod durable {
     }
 
     #[test]
+    fn durable_claim_matches_independent_digest() {
+        let wire =
+            include_bytes!("../../../spec/vectors/credentials/positive/offline-offer-001.cbor");
+        let digest =
+            include_str!("../../../spec/vectors/credentials/offline-offer-001-claim.sha256");
+        let issuer = DidUri::new("did:web:site-a.example").unwrap();
+        let (keys, _) = derive_keyset_from_seed([0x50; 32]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("offline-offers.sqlite");
+        SqliteReplayCache::initialize(&path, STORE_ID).unwrap();
+        let store = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        validate_offer(wire, &issuer, &keys.ed25519, 1_700_000_000_000, &store).unwrap();
+        let recorded: String = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT lower(hex(claim)) FROM prudent_offline_claims",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded, digest.trim());
+        drop(store);
+        let reopened = SqliteReplayCache::open_existing(&path, STORE_ID).unwrap();
+        assert!(matches!(
+            validate_offer(wire, &issuer, &keys.ed25519, 1_700_000_000_000, &reopened),
+            Err(OfferError::Replayed)
+        ));
+    }
+
+    #[test]
     fn independent_connections_share_one_redemption() {
         let (issuer, public_key, signing_key) = site_keys();
         let wire = build_offer(&sample_offer(), &signing_key)

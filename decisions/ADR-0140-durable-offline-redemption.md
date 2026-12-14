@@ -29,3 +29,21 @@ Use one protected local database for receivers that share a host.
 Backing it up does not establish that a restored copy is current.
 Backup rollback, distinct hosts during a partition, and trusted time
 remain separate policy decisions under #63.
+
+## Independent Go witness
+
+The Go reference stores the same claim digests in a protected local record.
+Its byte layout is the literal `prudent-offline-offer-redemptions-v1\0`
+header, the pinned 32-byte store ID, and zero to 262,144 strictly ascending
+32-byte digests, compared lexicographically. Initialization is explicit.
+The reader checks the header, store ID, record length, and digest order. An
+exclusive file lock with a 250 ms acquisition budget covers the read, the
+duplicate and capacity checks, and atomic replacement. A failed write puts
+that handle out of service pending reopen. The new record is acknowledged
+after the file and its containing directory have been synced.
+
+The Rust SQLite database and Go protected record are local persistence
+formats. Conformance compares their exact claim digest and redemption
+decisions, including restart and racing workers. Operators recover each
+store with its own storage procedure and the independently retained state
+required by the selected recovery policy.

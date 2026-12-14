@@ -172,9 +172,10 @@ evidence = [
   "crates/reference-impl-go/credentials/enrollment_proof_test.go",
   "crates/reference-impl-go/credentials/enrollment_issuer_test.go",
   "crates/reference-impl-go/credentials/tokens_test.go",
+  "crates/reference-impl-go/credentials/offline_offer_store_unix_test.go",
 ]
 open = [
-  "Compare durable offline-offer redemption after restart, including exactly-once consumption and the selected recovery procedure.",
+  "Compare supervised restore and recovery behavior for offline offers under the selected outage policy.",
 ]
 
 [[contract]]
