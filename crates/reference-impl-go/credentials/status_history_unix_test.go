@@ -4,11 +4,16 @@ package credentials
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"errors"
+	"flag"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
 func readStatusFixture(t *testing.T, dir, name string) []byte {
@@ -19,6 +24,10 @@ func readStatusFixture(t *testing.T, dir, name string) []byte {
 	}
 	return wire
 }
+
+var regenerateStatusHistorySnapshot = flag.Bool(
+	"regenerate-status-history-snapshot", false, "write the canonical status history recovery snapshot",
+)
 
 func TestStatusHistoryRustRecords(t *testing.T) {
 	const dir = "status-history"
@@ -44,6 +53,20 @@ func TestStatusHistoryRustRecords(t *testing.T) {
 	if got, err := decodeStatusHistoryRecord(record); err != nil || got.key != keys.Ed25519 ||
 		got.observedAt != meta.timeFloor || !bytes.Equal(got.envelope, envelope) {
 		t.Fatalf("observation = %v", err)
+	}
+	snapshot := statusHistorySnapshot{meta: meta, rows: []statusHistoryRow{{identity, record}}}
+	wire, err := snapshot.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if *regenerateStatusHistorySnapshot {
+		path := filepath.Join("../../../spec/vectors", dir, "positive/snapshot.cbor")
+		if err := os.WriteFile(path, wire, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(wire, readStatusFixture(t, dir, "positive/snapshot")) {
+		t.Fatal("status history snapshot differs from the locked recovery witness")
 	}
 	for _, name := range []string{"count-width", "id-length", "unknown", "version"} {
 		if _, err := decodeStatusHistoryMetadata(readStatusFixture(t, dir, "negative/metadata-"+name)); err == nil {
@@ -162,5 +185,136 @@ func TestStatusHistoryRetainsRevocationAfterRestart(t *testing.T) {
 	}
 	if _, err := reopened.RetainedCeiling(revoked, issuer, ref, expiry); !errors.Is(err, ErrStatusHistoryContinuity) {
 		t.Fatalf("read tampered history: %v", err)
+	}
+}
+
+func TestEnrollmentDurableStatusDeniesRevocationAndRestoredHistory(t *testing.T) {
+	f := enrollmentFixtureFor(t, 2)
+	dir := filepath.Join(t.TempDir(), "issuer status")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := InitializeStatusHistory(dir, repeatedBytes32(0x46))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := map[string][32]byte{enrollmentSite: [32]byte(f.material.Ed25519.Public().(ed25519.PublicKey))}
+	history, err := OpenStatusHistory(dir, pins, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer history.Close()
+	ref := f.approval.Status
+	advance := func(generation uint64, bits byte) {
+		t.Helper()
+		wire := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, generation, enrollmentNow+1000, bits, false)
+		next, err := history.Observe(floor, wire, enrollmentSite, ref, f.clock.Load())
+		if err != nil {
+			t.Fatal(err)
+		}
+		floor = next
+	}
+	advance(1, 0)
+	path := filepath.Join(dir, statusHistoryFile)
+	old, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	*f.status = func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
+		return history.CurrentObservation(floor, issuer, ref, now)
+	}
+	token := f.exchange(t, f.offer(t, 0x42, nil), nil)
+	proof := f.proof(t, token.Nonce)
+	*f.log = func([32]byte, [64]byte, transparency.Anchor, uint64) (EnrollmentInclusion, error) {
+		t.Fatal("an unauthorized credential reached the log")
+		return EnrollmentInclusion{}, nil
+	}
+	advance(2, 0x04)
+	if wire, err := f.issuer.Redeem(token.AccessToken, proof, f.material); wire != nil || !errors.Is(err, ErrEnrollmentRevoked) {
+		t.Fatalf("issued against a revoked bit: %v", err)
+	}
+	if err := os.WriteFile(path, old, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if wire, err := f.issuer.Redeem(token.AccessToken, proof, f.material); wire != nil ||
+		!errors.Is(err, ErrEnrollmentStatus) || !errors.Is(err, ErrStatusHistoryContinuity) {
+		t.Fatalf("issued from before the retained history floor: %v", err)
+	}
+}
+
+func TestEnrollmentIntervalRejectsStatusWithoutChangingDurableHistory(t *testing.T) {
+	f := enrollmentFixtureFor(t, 2)
+	dir := filepath.Join(t.TempDir(), "issuer status")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	floor, err := InitializeStatusHistory(dir, repeatedBytes32(0x46))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := map[string][32]byte{enrollmentSite: [32]byte(f.material.Ed25519.Public().(ed25519.PublicKey))}
+	history, err := OpenStatusHistory(dir, pins, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if history != nil {
+			history.Close()
+		}
+	})
+	ref := f.approval.Status
+	original := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, 1, enrollmentNow+5_000, 0, false)
+	floor, err = history.Observe(floor, original, enrollmentSite, ref, enrollmentNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, statusHistoryFile)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := roughtime.Interval{EarliestMS: enrollmentNow + 100, LatestMS: enrollmentNow + 1_000}
+	candidate := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, 2, now.LatestMS, 0, false)
+	issuer, err := NewEnrollmentIssuerWithInterval(enrollmentSite, f.issuer.keys, f.issuer.logID, f.issuer.capacity,
+		func() (roughtime.Interval, error) { return now, nil },
+		func(site string, ref StatusReference, observed roughtime.Interval) (StatusObservation, error) {
+			next, err := history.ObserveAtInterval(floor, candidate, site, ref, observed)
+			if err != nil {
+				return StatusObservation{}, err
+			}
+			floor = next
+			return history.CurrentObservationAtInterval(floor, site, ref, observed)
+		}, singleEnrollmentLeaf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	code := repeatedBytes32(0x42)
+	if offer, err := issuer.Offer(code, f.approval, nil); offer != "" || !errors.Is(err, ErrEnrollmentStatus) || !errors.Is(err, ErrTime) {
+		t.Fatalf("status expiring at the upper bound should reject the offer: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatal("rejected status update changed retained history")
+	}
+
+	if err := history.Close(); err != nil {
+		t.Fatal(err)
+	}
+	history, err = OpenStatusHistory(dir, pins, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observation, err := history.CurrentObservationAtInterval(floor, enrollmentSite, ref, now); err != nil ||
+		observation.claim.Generation != 1 || observation.claim.ValidUntilMS != enrollmentNow+5_000 {
+		t.Fatalf("reopened history did not preserve the original authority: %v", err)
+	}
+
+	candidate = signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, 2, enrollmentNow+2_000, 0, false)
+	if offer, err := issuer.Offer(code, f.approval, nil); offer == "" || err != nil {
+		t.Fatalf("fresh generation did not allow retry of the original offer: %v", err)
 	}
 }

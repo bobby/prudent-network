@@ -6,6 +6,7 @@ use std::{
 
 use prudent_admission::{
     agents::{
+        common::AgentError,
         confirm_recorded_withdrawals,
         nebula::{deployment_certificate_name, NebulaAgent, NebulaAgentConfig},
     },
@@ -15,7 +16,7 @@ use prudent_admission::{
     },
 };
 use prudent_core::{
-    clock::{Clock, DecisionTime},
+    clock::{DecisionTime, DecisionTimeSource, FixedClock},
     codec::cose_sign1::Ed25519Envelope,
     credentials::{DidUri, StatusListRef},
     identity::PubkeyThumbprint,
@@ -62,6 +63,7 @@ pub struct Reconciliation {
     pub invalid_references: usize,
     pub unavailable_refreshes: usize,
     pub https_catalogue_unavailable: bool,
+    pub authority_time_unavailable: bool,
     pub invalid_catalogue_entries: usize,
     pub records_checked: usize,
     pub invalid_records: usize,
@@ -300,9 +302,8 @@ pub async fn reconcile(
     records: RecordSource,
     roster: Option<EnrollmentRoster>,
     spool: std::path::PathBuf,
-    clock: Arc<dyn Clock>,
+    clock: Option<DecisionTimeSource>,
 ) -> Result<Reconciliation, DaemonError> {
-    let source_clock = clock.clone();
     let inputs = tokio::task::spawn_blocking(move || {
         let (targets, invalid_records) = match records {
             RecordSource::File(path) => {
@@ -318,8 +319,18 @@ pub async fn reconcile(
                 load_directory(&path, deployment, history_id(&config)?)?
             }
         };
-        let time = DecisionTime::new(source_clock.clone());
-        let authority = trust_anchors::load_site_authority(&config, &time)?;
+        let mut clock = clock.filter(|source| source.sample().is_ok());
+        let live_authority = clock
+            .as_ref()
+            .map(|source| trust_anchors::load_site_authority(&config, &source.decision()));
+        let authority = match live_authority {
+            Some(Ok(authority)) => authority,
+            Some(Err(DaemonError::AuthorityTime(_))) | None => {
+                clock = None;
+                trust_anchors::load_site_authority_for_retained_denials(&config)?
+            }
+            Some(Err(error)) => return Err(error),
+        };
         let history =
             trust_anchors::open_status_history(&authority.root, config.status_history.as_ref())?;
         let snapshot_path =
@@ -330,45 +341,49 @@ pub async fn reconcile(
                     "configure an admission source",
                 ))?;
         let (provider, refresh, https_catalogue_unavailable, invalid_catalogue_entries): (
-            Arc<dyn StatusBucketProvider>,
+            Option<Arc<dyn StatusBucketProvider>>,
             _,
             _,
             _,
-        ) = match config.status_source {
-            StatusSourceKind::Https => {
+        ) = match (&clock, config.status_source) {
+            (None, _) => (None, None, false, 0),
+            (Some(source_clock), StatusSourceKind::Https) => {
                 let source = trust_anchors::load_admission_snapshot(snapshot_path)
                     .ok()
                     .and_then(|snapshot| {
                         HttpsStatusProvider::for_withdrawal_reconciliation(
                             &snapshot.buckets,
                             history.clone(),
-                            source_clock,
+                            source_clock.clone(),
                         )
                         .ok()
                     });
                 match source {
                     Some((source, invalid)) => {
                         let source = Arc::new(source);
-                        (source.clone(), Some(source), false, invalid)
+                        (Some(source.clone()), Some(source), false, invalid)
                     }
                     None => (
-                        Arc::new(SignedStatusProvider::new(UnavailableCatalogue, history)),
+                        Some(Arc::new(SignedStatusProvider::new(
+                            UnavailableCatalogue,
+                            history.clone(),
+                        ))),
                         None,
                         true,
                         0,
                     ),
                 }
             }
-            StatusSourceKind::Snapshot => {
+            (Some(_), StatusSourceKind::Snapshot) => {
                 let provider = crate::trust::admission_snapshot::build_file_status_provider(
                     snapshot_path,
-                    history,
+                    history.clone(),
                 )
                 .map_err(|source| DaemonError::AdmissionSnapshotLoad {
                     path: snapshot_path.to_path_buf(),
                     source,
                 })?;
-                (provider, None, false, 0)
+                (Some(provider), None, false, 0)
             }
         };
         Ok::<_, DaemonError>((
@@ -378,6 +393,8 @@ pub async fn reconcile(
             refresh,
             https_catalogue_unavailable,
             invalid_catalogue_entries,
+            history,
+            clock,
         ))
     })
     .await
@@ -389,6 +406,8 @@ pub async fn reconcile(
         refresh,
         https_catalogue_unavailable,
         invalid_catalogue_entries,
+        history,
+        clock,
     ) = inputs;
     let unavailable_refreshes = match refresh {
         Some(source) => source.refresh().await.unavailable,
@@ -401,9 +420,32 @@ pub async fn reconcile(
             .into_iter()
             .map(|target| (target.subject, target.references))
             .collect();
-        let outcome =
-            confirm_recorded_withdrawals(provider.as_ref(), &queries, DecisionTime::new(clock))
-                .map_err(|_| DaemonError::NebulaEnrollment("could not verify withdrawal status"))?;
+        let live = provider.zip(clock).map(|(provider, clock)| {
+            confirm_recorded_withdrawals(provider.as_ref(), &queries, clock.decision())
+        });
+        let (outcome, authority_time_unavailable) = match live {
+            Some(Ok(outcome)) => (outcome, false),
+            None | Some(Err(AgentError::DecisionTime(_))) => {
+                // Use the authenticated retained observation time only for
+                // negative evidence. This provider cannot fetch or adopt status.
+                let retained_time = history.observation_time_floor().map_err(|_| {
+                    DaemonError::NebulaEnrollment("could not read the retained withdrawal history")
+                })?;
+                let provider = SignedStatusProvider::new(UnavailableCatalogue, history);
+                let time = DecisionTime::new(Arc::new(FixedClock::new(retained_time)));
+                (
+                    confirm_recorded_withdrawals(&provider, &queries, time).map_err(|_| {
+                        DaemonError::NebulaEnrollment("could not verify retained withdrawals")
+                    })?,
+                    true,
+                )
+            }
+            Some(Err(_)) => {
+                return Err(DaemonError::NebulaEnrollment(
+                    "could not verify withdrawal status",
+                ))
+            }
+        };
         let withdrawal_confirmed = !outcome.revoked.is_empty();
         if withdrawal_confirmed {
             let private_spool = spool.symlink_metadata().is_ok_and(|metadata| {
@@ -426,6 +468,7 @@ pub async fn reconcile(
             invalid_references: outcome.invalid_references,
             unavailable_refreshes,
             https_catalogue_unavailable,
+            authority_time_unavailable,
             invalid_catalogue_entries,
             records_checked: queries.len(),
             invalid_records,

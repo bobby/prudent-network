@@ -17,7 +17,9 @@
 ; Invariants checked by verify_officer_quorum:
 ;   - target.valid_until - target.valid_from <= 30 days
 ;   - target.valid_until > target.valid_from
+;   - the officer roster belongs to the same Site as the authorization
 ;   - each officer_id unique within officer_signatures
+;   - each officer signing key is unique in the authenticated roster
 ;   - each officer_id resolves to a member of the DisasterOfficerSet
 ;   - signing officer's validity window covers `now`
 ;   - count of valid officer sigs >= quorum_N
@@ -62,6 +64,6 @@ disaster_authorization_claim = {
   "target":             issuance_target,
   "site_did":           did_uri,
   "round_id":           bstr .size 8,
-  "officer_signatures": [* officer_signature],
+  "officer_signatures": [0*64 officer_signature],
   ? "site_root_sig":    site_root_hybrid_sig   ; required for verification
 }

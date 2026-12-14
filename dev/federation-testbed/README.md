@@ -63,6 +63,15 @@ tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
 and outdated acknowledgements keep the fleet result incomplete.
 [Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
+The signed enrollment drill also runs the production receiver time guard
+with a private synthetic time publisher. After observing guard readiness, the
+lab starts stock Nebula and checks its retained withdrawals. It tests
+established and fresh IPv4 and IPv6 TCP traffic and IPv6 UDP during holdover
+and after it shuts down the receiver on guard exit. The sibling stays
+reachable. Restart requires usable time and the same withdrawal checks.
+The lab launcher handles process stop. The deployed units use systemd for
+that coupling.
+
 ## Operate the local Nebula issuance inventory
 
 Use a private directory owned by the inventory operator, with mode `0700`.
@@ -469,6 +478,51 @@ and receiver blocklist. Restore service with a consistent current inventory
 and publication after checking each receiver's floor. A signer and inventory
 recovered from backup still need the deployment's independent continuity
 check. [ADR-0153](../../decisions/ADR-0153-nebula-withdrawal-publication.md) · [systemd timers](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html)
+
+### Require authenticated time on receivers
+
+For each Linux ingress in the approved pilot, install the release's
+`prudent-enrollmentd` with the `enrollment-service` feature. Provision a
+dedicated `prudent-nebula-time` service account and give it read access to
+`/etc/prudent/receiver-time.toml`. Use the Site's approved public time policy
+from the [receiver time configuration](../../docs/site-enrollment-service.md#publish-authenticated-time-on-a-receiver-host).
+
+Install the [time source unit](systemd/prudent-nebula-time-source.service),
+the [time guard unit](systemd/prudent-nebula-time-guard.service), and the
+[Nebula time drop-in](systemd/nebula.service.d/30-prudent-receiver-time.conf)
+alongside the withdrawal startup drop-in. Reload systemd and restart the
+receiver. The guard reports ready when the authenticated interval contains the
+receiver's wall-clock reading and the observation can cover another 2.5 seconds
+of boot-clock time. When this check fails, systemd stops the dependent Nebula
+service, including its established flows. Keep the supplied one-second bounds
+for the guard watchdog and the Nebula stop. The margin also reserves time for
+scheduling and stop propagation. Choose a refresh period that leaves the
+margin available during normal operation.
+
+Time-source loss alone leaves the receiver running while usable holdover
+remains. When the guard stops the receiver, restore its approved time sources
+and start Nebula again so the withdrawal startup checks run before it listens.
+Inventory withdrawal recording remains usable while the receiver is down.
+The gate checks the host clock used by stock Nebula. Measure the actual stop
+times, including resume from suspend where applicable, and record traffic
+outcomes in the [field worksheet](../../docs/pilot-field-acceptance.md#record-the-measured-two-site-outage).
+
+Install the [publisher time unit](systemd/prudent-nebula-publisher-time.service)
+and put the approved `[authenticated_time]` policy in
+`/etc/prudent-nebula-publisher/time.toml`. The withdrawal publisher starts
+that service and defaults to its private
+`/run/prudent-nebula-publisher-time/time.sock` socket. Set
+`NEBULA_AUTHORITY_TIME_SOCKET` in `publisher.env` to select a different
+private socket. Use the same Linux time namespace as the
+publisher. A separate publishing account can run `serve-time` with the
+approved public time policy and its own private socket. Keep the issuer's
+offer-creation socket under the issuer account. The publisher passes the
+time socket to reconciliation. If usable time is unavailable, reconciliation
+consults only previously authenticated withdrawals, skips source refresh,
+and reports incomplete coverage. Publication can still carry confirmed
+withdrawal markers. Pass `--authority-time-socket` to set the socket for an
+individual publishing run.
+
 
 ## Recover a restored Nebula receiver offline
 

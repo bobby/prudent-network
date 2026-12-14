@@ -1,6 +1,7 @@
 //! [`DisasterOfficerSet`] — signed roster of Site officers who may
 //! co-sign disaster issuance (`ADMISSION.md §8.4` / §9).
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -100,30 +101,70 @@ impl DisasterOfficerSet {
                 field: "quorum_N",
                 reason: "value exceeds u8 range",
             })?;
-        if quorum_n == 0 || quorum_n > quorum_m {
+        let roster = Self {
+            site_did,
+            officers,
+            quorum_m,
+            quorum_n,
+            issued_at: extract_u64(&map, "issued_at")?,
+        };
+        roster.validate()?;
+        if roster.encode_payload() != payload {
+            return Err(CredentialError::WrongField {
+                field: "officer roster",
+                reason: "unexpected fields or noncanonical payload",
+            }
+            .into());
+        }
+        Ok(roster)
+    }
+
+    // Both wire-decoded rosters and rosters provided directly to an issuer
+    // must enforce the same threshold and officer identities.
+    pub(super) fn validate(&self) -> Result<(), DisasterError> {
+        if self.quorum_n == 0 || self.quorum_n > self.quorum_m {
             return Err(CredentialError::WrongField {
                 field: "quorum_N",
                 reason: "quorum_N must satisfy 1 <= N <= M",
             }
             .into());
         }
-        if (officers.len() as u64) != quorum_m_u64 {
+        if self.officers.len() > MAX_OFFICERS_PER_SET {
+            return Err(CredentialError::WrongField {
+                field: "officers",
+                reason: "officer set exceeds MAX_OFFICERS_PER_SET",
+            }
+            .into());
+        }
+        if self.officers.len() != usize::from(self.quorum_m) {
             return Err(CredentialError::WrongField {
                 field: "quorum_M",
                 reason: "quorum_M must equal the officers vector length",
             }
             .into());
         }
-
-        let issued_at = extract_u64(&map, "issued_at")?;
-
-        Ok(Self {
-            site_did,
-            officers,
-            quorum_m,
-            quorum_n,
-            issued_at,
-        })
+        let mut ids = BTreeSet::new();
+        let mut keys = BTreeSet::new();
+        for officer in &self.officers {
+            if officer.officer_id.is_empty() || officer.officer_id.len() > MAX_OFFICER_ID_LEN {
+                return Err(CredentialError::WrongField {
+                    field: "officer_id",
+                    reason: "officer ID must have between 1 and 64 bytes",
+                }
+                .into());
+            }
+            if !ids.insert(officer.officer_id.as_str()) {
+                return Err(CredentialError::WrongField {
+                    field: "officers",
+                    reason: "duplicate officer_id in roster",
+                }
+                .into());
+            }
+            if !keys.insert(officer.ed25519_pub) {
+                return Err(DisasterError::DuplicateOfficerKey);
+            }
+        }
+        Ok(())
     }
 
     fn to_map(&self) -> Map {
@@ -210,16 +251,6 @@ fn decode_officers(map: &Map) -> Result<Vec<Officer>, DisasterError> {
 
         let valid_from = extract_u64(&m, "valid_from")?;
         let valid_until = extract_u64(&m, "valid_until")?;
-
-        // Dedup detection: same officer_id appearing twice is malformed
-        // (L11 — surface rather than silently dedup).
-        if officers.iter().any(|o| o.officer_id == officer_id) {
-            return Err(CredentialError::WrongField {
-                field: "officers",
-                reason: "duplicate officer_id in roster",
-            }
-            .into());
-        }
 
         officers.push(Officer {
             officer_id,

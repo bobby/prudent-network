@@ -83,6 +83,34 @@ errors stay out of these diagnostics, including at debug level.
 Explicit provisioning commands can still report validation errors to the
 operator.
 
+With an authenticated interval, both bounds must be inside the candidate
+publication's validity window before the file-backed provider commits the
+observation. This applies when seeding admission at startup and when reading
+a replacement snapshot during normal operation. A rejected publication
+leaves the previous durable generation and time floor intact. Scheduled HTTPS
+refresh applies the same check before committing fetched publications.
+
+### Inspect a retained status observation
+
+Use the local daemon account to inspect one bucket after a failed refresh or
+during an outage. The mesh operator supplies the exact expected issuer,
+canonical bucket URL and bucket number. The enrollment operator uses the
+issuer's single configured bucket.
+
+```bash
+prudent-meshd status-history-inspect --config /etc/prudent/config.toml \
+  --issuer "$bucket_issuer_did" --bucket-url "$bucket_url" --bucket "$bucket_number"
+prudent-enrollmentd status-history-inspect --config /etc/prudent/enrollment.toml
+```
+
+The report contains the last accepted generation, signed issue and expiry
+times, local observation time, and allocation freeze flag. A missing
+observation prints `null`. The command reads and authenticates the protected
+history without refreshing the source or changing the recorded time floor.
+It can show expired evidence. Use the approved clock and live traffic
+observations to evaluate current authorization. Bucket contents and member
+status bits stay in the store.
+
 ## Credential recipients
 
 Set the top-level `credential_recipients` array to the full, lowercase,
@@ -215,6 +243,35 @@ Reprovision using the independently trusted signed head and its original
 observation time. Trusted time, cross-Site rollout and receipt distribution
 beyond the retention window remain open.
 
+### Verify a checkpoint history restore
+
+Quiesce checkpoint writers and record the authenticated history fingerprint
+in custody independent of the database and backup. Record it again when the
+approved recovery point changes.
+
+```sh
+prudent-meshd checkpoint-history-fingerprint --config /etc/prudent/mesh.toml
+```
+
+With writers still stopped, point the approved configuration at the restored
+copy and compare against the independently recorded value before starting the
+daemon.
+
+```sh
+prudent-meshd checkpoint-history-fingerprint --config /etc/prudent/mesh.toml \
+  --expected "$CHECKPOINT_HISTORY_SHA256"
+```
+
+A mismatch exits with an error. The check covers the signed note, original
+observation time and every retained consistency link under the configured
+log pin. Checkpoint freshness is evaluated separately during operation.
+
+The Go reference checkpoint store exports the same digest through
+`DurableFingerprint`. Use `VerifyRecovery` with the independently retained
+checkpoint floor and digest. The fingerprint describes authenticated
+history across the two implementations. Their database files use different
+storage formats.
+
 ## Operation and failure handling
 
 Normal startup only opens the existing store. Missing/empty/corrupt state,
@@ -249,14 +306,74 @@ is implemented yet. Call asynchronous `Verifier::verify_async` and
 and history I/O runs on the blocking pool. Their synchronous APIs remain for
 explicit blocking callers; memory policy executes directly under madsim.
 
+## Check status history during supervised recovery
+
+Quiesce writes before taking a consistent backup. On the trusted system,
+record this fingerprint through an authenticated channel and keep the
+approved value independently of the database and its configuration.
+
+```bash
+prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml
+```
+
+Check the restored copy with the independently retained value before
+bringing the affected issuer or verifier back into service.
+
+```bash
+prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
+  --expected "$approved_status_history_fingerprint"
+```
+
+The Site enrollment service has its own recovery fingerprint. It combines
+the authenticated status history with the reservation set and binds both to
+the configured Site keys, status namespace and slot capacity. Stop the issuer
+and quiesce the writers before capturing or verifying a backup. Save the
+fingerprint outside the backup. The issuer holds the slot namespace lock
+while serving. A second issuer or fingerprint command using that namespace
+fails while the lock is held.
+
+```bash
+prudent-enrollmentd enrollment-state-fingerprint --config /etc/prudent/enrollment.toml
+prudent-enrollmentd enrollment-state-fingerprint --config /etc/prudent/enrollment.toml \
+  --expected "$approved_enrollment_state_fingerprint"
+prudent-enrollmentd serve --config /etc/prudent/enrollment.toml \
+  --expected-state-fingerprint "$approved_enrollment_state_fingerprint"
+```
+
+The service compares both restored stores before binding either socket.
+Record a new fingerprint and backup after the issuer accepts another
+publication or reserves another slot. Keep each backup with the independent
+fingerprint for that recovery point.
+
+For the first witnessed Nebula projection after a restore, supply both
+`--expected-status-fingerprint` and `--expected-checkpoint-fingerprint` to
+`prudent-meshd project-nebula-enrollment`. Use the matching pair kept by the
+operator outside the restored databases. Projection compares both histories
+before refreshing either source or writing a manifest or withdrawal record.
+For a native admission-gated mesh receiver, supply the same pair to
+`prudent-meshd run`. It checks the actual opened stores before refreshing
+either source or binding the listener. Other writers must stay quiesced
+until the recovery check completes.
+
+The command authenticates all records against the configured status pins
+and hashes one consistent snapshot. The digest covers the namespace,
+accounting, time floor and exact retained publications. Rust and Go use
+the same canonical snapshot for this comparison. If the fingerprint
+differs or the approved value is missing, keep the affected authority
+closed until Site-approved reconciliation establishes current state.
+Keep writes stopped between the verification and activation. Verify
+checkpoint continuity, clock bounds and any later known withdrawals
+through their own procedures. The fingerprint supplies the exact local
+state against which the operators compare the restore.
+
 ## Remaining protection gaps
 
 Protect backups as trusted state. Do not copy just the live main database while
 WAL writers are active. A database-consistent backup alone still does not prove
 that a restored backup is the latest state. Restoring an entire older database
 and its matching configuration is not detectable from that same restored disk.
-External monotonic anchors, authorized restore/reconciliation, key epochs,
-trusted time/uncertainty and complete cold-start provenance remain #80/#63/#14.
+Automated external monotonic anchors, reconciliation after a mismatch, key
+epochs, trusted time and complete cold-start provenance remain #80/#63/#14.
 ADR-0106's `check_known` reads only retained local state in one memory/SQLite
 snapshot. It rejects missing or unauthenticated observations and known revoked
 bits, including expired retained revocations. Its returned `KnownStatusCeiling`

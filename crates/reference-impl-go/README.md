@@ -174,3 +174,112 @@ returned floor separately before exposing the successor or handling another
 transition. An old floor, including a pre-quarantine floor, fails closed. The
 local record keeps up to 1,024 accepted claims and authenticates its history
 against the retained event ID on every decision.
+
+The OID4VCI challenge witness verifies the expected issuer and nonce in the
+strict COSE_Sign1 profile using the independently witnessed device signing key.
+Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
+framing, and encoding.
+[OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
+
+The Go conformance issuer independently exchanges a witnessed offer for a
+single-use token, binds the challenge proof to the complete device key set,
+and signs and logs the Member VC. It uses a bounded local store and injected
+time, entropy and log submission. It requires an authenticated observation
+of current status for the selected slot at offer creation, token exchange,
+and before and after logging. It pins the observation to the issuer key
+and exact reference. A frozen bucket prevents new allocations. The issuer
+can take caller-validated UTC bounds, including an authenticated Roughtime
+holdover interval. It uses the earliest bound to prove that approval has
+started and the latest bound to enforce exclusive expiry. An exact clock
+is an interval whose bounds coincide. During issuance, a status refresh
+cannot extend the earlier signed deadline. The
+independent history supplies current status against its separately retained
+floor. The tests reject missing or restored history and preserve the
+same prepared log commitment on retry. Rust and Go reproduce the same
+token response and detached logged credential. The production Rust wallet additionally redeems a
+witnessed offer through the independent Go issuer over pinned loopback HTTPS. It
+rejects a wrong PIN, checks the received credential against provisioned
+synthetic status and checkpoint state, and rejects replay of the offer.
+Production log configuration and physical mobile enrollment remain
+separate checks.
+[Stateful enrollment fixtures](../../spec/vectors/oid4vci-enrollment/README.md)
+
+The direct Nebula enrollment check uses the shared membership verifier to
+authenticate current Site authority, status, and the log receipt. It then
+checks the full witnessed device identifier, the required scope, and the
+host-key authorization for the intended deployment. Tests verify the exact
+host key under a C2SP checkpoint and reject revoked or stale status, a
+different witness or deployment, and missing scope.
+
+The disaster authorization witness independently encodes and verifies the
+Site-countersigned device claim, the signed officer roster and the signed
+round opening. Go reproduces the Rust fixtures byte for byte, including the
+two raw signing inputs and the COSE records. The shared corpus rejects
+duplicate officers, mismatched device keys, invalid countersignatures, and
+invalid round openings. The decision checks both ends of the supplied time
+interval. [Disaster authorization fixtures](../../spec/vectors/disaster-authorization/README.md)
+
+The disaster reconciliation witness authenticates the signed checkpoint,
+the private receipt and each original signed record. Go reproduces the
+complete positive batch and all inclusion receipts, and rejects invalid
+links, duplicate issuances and receipt changes. Go also reproduces the
+recovery fingerprints emitted by the protected SQLite log and checks the
+retained signed prefix before accepting a recovered suffix.
+[Disaster reconciliation fixtures](../../spec/vectors/disaster-batch/README.md)
+
+## Reproduce the current conformance checks
+
+Use the checkout revision under review and a clean worktree for regeneration.
+The [Conformance workflow](../../.github/workflows/conformance.yml) lists the
+complete job in execution order, including each step's working directory and
+environment. It currently uses Ubuntu 24.04, Rust 1.89.0, Go 1.27.5,
+Ruby 3.4.13, Bundler 4.1.2, and Rust CDDL 0.10.5. The
+[Ruby lockfile](../../dev/cddl-oracle/Gemfile.lock) pins its independent CDDL
+validator to 0.12.14. Run `BUNDLE_FROZEN=true bundle install` from `dev/cddl-oracle`
+before running the Ruby-backed CDDL checks. Both CDDL implementations install
+a command named `cddl`. Follow CI's order when setting the path locally. Run the
+bare `cddl` steps with the Rust CLI first, then put the Ruby gem executables
+ahead of it for the `bundle exec cddl` checks. The Go race detector requires a
+C toolchain.
+
+From the repository root, with those tools on the path, run the core suites
+and independent format witnesses with:
+
+```sh
+export GOTOOLCHAIN=local
+cargo test --locked -p prudent-conformance
+go -C crates/reference-impl-go test -mod=readonly ./... -count=1 -race
+PRUDENT_TEST_RUST_WALLET=1 go -C crates/reference-impl-go test -mod=readonly \
+  ./credentials -race -count=1 -run '^TestRustWalletUsesGoEnrollmentHTTPS$'
+go -C dev/format-oracle run -mod=readonly . check-checkpoints ../../spec/vectors/checkpoint
+go -C dev/format-oracle run -mod=readonly . check-keyfiles ../../spec/vectors/keyfile
+go -C dev/rekor-oracle run -mod=readonly . ../../spec/vectors/transparency
+cargo build --locked -p prudent-mesh --example check-go-tls-peer
+PRUDENT_TLS_RUST_PEER="$PWD/target/debug/examples/check-go-tls-peer" \
+  go -C crates/reference-impl-go test -mod=readonly ./cose -run '^TestRustNativeTLSInterop$' -race -count=1
+```
+
+Follow the remaining workflow steps for schema checks, production verifier
+tests, the deterministic runtime, and fixture regeneration. The final step
+compares the fixture bytes, fixture file set, and tracked dependency locks
+with the checkout.
+
+## Protocol freeze scope
+
+[ADR-0085](../../decisions/ADR-0085-trusted-community-pilot-scope.md) selects
+Prudent Admission with Nebula and SimpleX for the first messaging trial.
+Admission's retained wire contracts and the Prudent enrollment and
+withdrawal artifacts used by the selected path still need complete
+independent semantics, matching positive bytes, and matching rejection
+decisions on negative fixtures before their v1 freeze. The workflow's passing
+checks establish coverage for the fixtures it runs.
+
+The [native Mesh freeze](../../MESH_ROUTING.md#103-two-implementation-gate)
+remains separate. The pilot uses native Mesh as a lab comparison. The
+native routing, anti-entropy, and complete transport contracts still need
+their own independent implementation and conformance evidence before they
+can be frozen, including contracts outside this workflow's current coverage.
+The independent ATAK/HaLow comparison and conditional selection of Prudent L2
+remain governed by ADR-0085. A freeze of any selected Prudent L2 wire
+contract also requires Rust and Go parity. The same requirement applies to
+Prudent MLS wire contracts if that implementation is selected.

@@ -13,7 +13,7 @@ use ed25519_dalek::VerifyingKey;
 use prudent_core::codec::cbor::decode_with_limit;
 use prudent_core::{
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, StatusListRef},
+    credentials::{DidUri, StatusListRef, MAX_BUCKET_URL_LEN},
     status_list::{DecompressedBucket, StatusListBucket},
 };
 use sha2::{Digest, Sha256};
@@ -36,6 +36,16 @@ pub const MAX_HISTORY_RECORD_BYTES: usize = 100 * 1024;
 pub const MAX_HISTORY_META_BYTES: usize = 4096;
 pub const MAX_HISTORY_DATABASE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_HISTORY_PATH_BYTES: usize = 4096;
+
+/// Operator-facing metadata for an authenticated retained bucket.
+#[derive(Debug, serde::Serialize)]
+pub struct RetainedStatusSummary {
+    pub generation: u64,
+    pub issued_at_ms: u64,
+    pub valid_until_ms: u64,
+    pub observed_at_ms: u64,
+    pub frozen: bool,
+}
 
 /// Public namespace identifier, not an access token or secret.
 #[derive(Clone, Copy, Eq, PartialEq, Debug)]
@@ -163,6 +173,22 @@ impl StatusHistory {
             backend: Backend::Sqlite(Mutex::new(store)),
         })))
     }
+    /// SHA-256 of the authenticated canonical durable snapshot, independent of
+    /// SQLite page layout. Compare against a fingerprint held outside the backup.
+    #[cfg(feature = "durable-status")]
+    pub fn durable_fingerprint(&self) -> Result<[u8; 32], StatusError> {
+        match &self.0.backend {
+            Backend::Sqlite(lock) => lock
+                .lock()
+                .map_err(|_| StatusError::HistoryUnavailable)?
+                .fingerprint(&self.0.pins),
+            Backend::Memory(_) => Err(StatusHistoryError::Format(
+                "fingerprint requires durable status history",
+            )
+            .into()),
+        }
+    }
+
     #[cfg(feature = "durable-status")]
     pub(super) fn pinned_signing_key(&self, issuer: &DidUri) -> Option<[u8; 32]> {
         self.0.pins.get(issuer).map(VerifyingKey::to_bytes)
@@ -185,6 +211,29 @@ impl StatusHistory {
                 .lock()
                 .map_err(|_| StatusError::HistoryUnavailable)?
                 .observation_time_floor(),
+        }
+    }
+
+    /// Inspect one retained observation without granting authority or updating
+    /// the history. An expired observation still has diagnostic value.
+    pub fn retained_summary(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+    ) -> Result<Option<RetainedStatusSummary>, StatusError> {
+        match self.with_selected(issuer, reference, None, |observation| {
+            let bucket = &observation.bucket;
+            Ok(RetainedStatusSummary {
+                generation: bucket.generation,
+                issued_at_ms: bucket.issued_at,
+                valid_until_ms: bucket.valid_until,
+                observed_at_ms: observation.observed_at,
+                frozen: bucket.frozen,
+            })
+        }) {
+            Ok(summary) => Ok(Some(summary)),
+            Err(StatusError::MissingObservation(_)) => Ok(None),
+            Err(error) => Err(error),
         }
     }
 
@@ -259,10 +308,11 @@ impl StatusHistory {
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,
-        now: u64,
+        now: prudent_core::clock::TimeInterval,
     ) -> Result<StatusListBucket, StatusError> {
-        self.with_selected(issuer, reference, now, |observation| {
-            observation.bucket.validate_at(now)?;
+        self.with_selected(issuer, reference, Some(now.earliest_ms()), |observation| {
+            observation.bucket.validate_at(now.earliest_ms())?;
+            observation.bucket.validate_at(now.latest_ms())?;
             Ok(observation.bucket.clone())
         })
     }
@@ -273,7 +323,7 @@ impl StatusHistory {
         reference: &StatusListRef,
         now: u64,
     ) -> Result<WithdrawalEvidence, StatusError> {
-        self.with_selected(issuer, reference, now, |observation| {
+        self.with_selected(issuer, reference, Some(now), |observation| {
             Ok(WithdrawalEvidence(observation.bits.clone()))
         })
     }
@@ -282,9 +332,12 @@ impl StatusHistory {
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,
-        now: u64,
+        decision_time: Option<u64>,
         use_observation: impl FnOnce(&Observation) -> Result<T, StatusError>,
     ) -> Result<T, StatusError> {
+        if reference.bucket_url.len() > MAX_BUCKET_URL_LEN {
+            return Err(StatusError::ReferenceTooLong(reference.bucket_url.len()));
+        }
         let query = KnownStatusRef {
             issuer: issuer.clone(),
             reference: reference.clone(),
@@ -296,7 +349,7 @@ impl StatusHistory {
         match &self.0.backend {
             Backend::Memory(lock) => {
                 let memory = lock.lock().map_err(|_| StatusError::HistoryUnavailable)?;
-                if now < memory.meta.time_floor {
+                if decision_time.is_some_and(|now| now < memory.meta.time_floor) {
                     return Err(StatusError::Rollback(StatusRollback::ObservationTime));
                 }
                 let key = status_identity(issuer, &reference.bucket_url, reference.bucket);
@@ -310,24 +363,25 @@ impl StatusHistory {
             Backend::Sqlite(lock) => lock
                 .lock()
                 .map_err(|_| StatusError::HistoryUnavailable)?
-                .with_selected(&query, now, &self.0.pins, bound),
+                .with_selected(&query, decision_time, &self.0.pins, bound),
         }
     }
 
-    pub(crate) fn check_and_observe(
+    pub(crate) fn check_and_observe_interval(
         &self,
         envelope: Ed25519Envelope,
         issuer: &DidUri,
         reference: &StatusListRef,
-        now: u64,
+        now: prudent_core::clock::TimeInterval,
     ) -> Result<StatusListBucket, StatusError> {
         let next = Observation::authenticate(
             envelope,
             &self.0.pins,
-            now,
+            now.earliest_ms(),
             None,
             Some((issuer, reference)),
         )?;
+        next.bucket.validate_at(now.latest_ms())?;
         let key = next.identity();
         let bucket = next.bucket.clone();
         match &self.0.backend {

@@ -1,0 +1,17 @@
+[Unit]
+Description=Require usable authenticated time for the Nebula receiver
+Wants=prudent-nebula-time-source.service
+After=prudent-nebula-time-source.service
+
+[Service]
+User=prudent-nebula-time
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/local/bin/prudent-enrollmentd guard-receiver-time --socket /run/prudent-receiver-time/time.sock
+TimeoutStartSec=20s
+WatchdogSec=1s
+WatchdogSignal=SIGKILL
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes

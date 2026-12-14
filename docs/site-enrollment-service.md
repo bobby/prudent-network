@@ -36,24 +36,108 @@ member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
 status_capacity = 131072
+status_snapshot = "/etc/prudent/enrollment-status.cbor"
+status_history = "/var/lib/prudent-enrollment/status.sqlite"
+status_history_id = "<printed store_id>"
 log_submit_url = "https://log.example/api/v2/log/entries"
 log_tls_root_der = "/etc/prudent/log-tls-root.der"
 log_origin = "log.example/site"
 log_verifier_key = "<approved C2SP verifier key>"
 ```
 
-Configure the exact canonical URL, bucket number, and bit count from the
-Site's current signed status publication. Allocate an unused slot whose bit
-is clear. The issuer validates the configured range and remembers every slot
-it reserves for this Site, status URL, and bucket. Preserve the slot directory
-in the Site's protected backups. A reserved slot remains reserved after a
-failed offer or service restart. For a fresh offer, use another unused slot.
+Initialize the status history using the [protected history
+procedure](status-history.md#first-initialization). Save the printed store ID
+in the service configuration. Supply a current Site-signed bucket in the
+admission snapshot and update that file by atomic replacement. Configure the
+canonical URL, bucket number and capacity for the selected issuance list.
+
+Select an unused clear slot in an unfrozen bucket. The issuer verifies the
+signed bucket and checks the slot before reserving it. It checks current
+status again when exchanging the offer and before and after logging a
+credential. Missing, expired or rolled-back status stops issuance. A
+temporary status failure after logging leaves the same request available
+for retry within its existing deadlines. Preserve the slot directory and
+status history in the Site's protected backups. A reserved slot remains
+reserved after a failed offer or service restart.
+
+The status history and private slot directory form one issuer recovery set.
+Capture their [enrollment state fingerprint](status-history.md#check-status-history-during-supervised-recovery)
+with the service stopped and keep it outside the backup. During supervised
+restore, require the recorded value on startup before accepting another offer.
+The check covers the reserved slots even when their status bits are clear.
+
+To refresh this bucket directly from its configured HTTPS URL, replace
+`status_snapshot` with an absolute TLS root path:
+
+```toml
+status_tls_root_der = "/etc/prudent/status-tls-root.der"
+```
+
+The service uses that root for a background request at startup and every
+15 seconds after each attempt. The request URL is the fixed configured
+bucket URL. Offers, token exchange, and credential issuance read the
+protected local history. The service authenticates each publication with the
+Site's pinned signing key and checks the configured bucket identity before
+updating history. During an outage, existing signed observations are usable
+through their original expiry. A cold start with no current retained
+observation can serve the sockets, but issuance waits for an authenticated
+publication. Configure one status source. Logs report transitions in source
+availability without including the publication URL, slot, or device.
+
+Set `max_clock_deviation_ms` to the positive allowance approved for the
+Site host to check clock continuity. The service compares each wall-clock
+observation with elapsed time from the original process anchor. Timing
+disagreement pauses new offers, token exchange, credential release, and
+adoption of new HTTPS status observations. Correcting the clock can resume
+an operation within its original deadlines. The guard covers changes
+observed by a running process. Startup and recovery still require an
+independently approved time source, and suspend behavior depends on the
+platform. See the [Rust monotonic clock reference](https://doc.rust-lang.org/std/time/struct.Instant.html).
+
+For authenticated enrollment time on Linux, configure three independently
+operated Roughtime v1 servers and remove `max_clock_deviation_ms`. Use their
+approved TCP addresses and hex-encoded Ed25519 public keys. Replace the
+documentation addresses and examples below with the Site's approved values.
+
+```toml
+[authenticated_time]
+refresh_ms = 10000
+max_round_trip_ms = 500
+max_radius_seconds = 2
+max_holdover_ms = 60000
+max_uncertainty_ms = 6000
+max_drift_ppm = 100
+
+[[authenticated_time.servers]]
+tcp_address = "192.0.2.10:5319"
+public_key = "<first approved Ed25519 public key>"
+
+[[authenticated_time.servers]]
+tcp_address = "198.51.100.10:5319"
+public_key = "<second approved Ed25519 public key>"
+
+[[authenticated_time.servers]]
+tcp_address = "203.0.113.10:5319"
+public_key = "<third approved Ed25519 public key>"
+```
+
+The issuer waits for a complete authenticated measurement after each restart.
+It can continue using a recent measurement through source loss within the
+configured age and uncertainty bounds, using a suspend-inclusive elapsed
+clock. After the bounds are exceeded, offers, token exchange, credential
+release, and new status adoption stop until authenticated time returns.
+The poller contacts only the configured addresses, retries failed measurements
+with backoff, and logs local failure and recovery without sending reports.
+HTTPS certificate validation continues to use the host clock. Keep the host
+clock maintained for TLS even when enrollment time is authenticated.
 
 Start `prudent-enrollmentd serve --config /etc/prudent/enrollment.toml` under
 the Site operator account. Have the service supervisor own the socket paths
 and clear stale sockets only after it has confirmed the process has exited.
 Outstanding offers and tokens live in process memory. A restart invalidates
 them and leaves the status-slot reservations intact.
+When bringing back a restored status database, start with the
+[independently retained status fingerprint](status-history.md#check-status-history-during-supervised-recovery).
 
 ## Publish only the wallet routes over HTTPS
 
@@ -109,6 +193,51 @@ prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
   --deployment "$deployment_id" --withdrawal-record "$private_withdrawal_record" \
   --host-key-authorization "$phone_host_authorization" --out "$new_private_manifest"
 ```
+
+When the issuer uses authenticated time, add
+`--authority-time-socket /run/prudent-operator/admin.sock` to
+`project-nebula-enrollment`. Run the operator command in the same Linux
+time namespace as the issuer. The private socket supplies the original
+observation and its remaining authority. Projection stops if the socket is
+unavailable or the observation expires before publication. After switching
+clock sources, the earliest authenticated time must reach the retained
+status and checkpoint floors before projection resumes. The command
+does not contact the time servers.
+
+Pass the same `--authority-time-socket` option before the inventory command's
+`init`, `issue`, or `reconciliation-roster` subcommand. For an operator job
+that invokes these commands together, set `NEBULA_AUTHORITY_TIME_SOCKET`
+to that socket path. Issuance stops if the observation is unavailable,
+its earliest time is below the retained signer floor, or its latest time
+reaches the certificate's expiry. Nebula still stamps the certificate with
+its host clock, so the signer requires that clock to agree with the
+authenticated bounds and checks the resulting signed times. Inventory
+withdrawal recording remains available when time is unavailable. Running
+Nebula receivers still use their local clocks.
+
+### Publish authenticated time on a receiver host
+
+Run the time-only mode on a Linux receiver that needs a local authenticated
+observation. Its TOML file contains only the `[authenticated_time]` table
+and the three approved server entries shown above. It uses the same polling,
+holdover and uncertainty checks as the Site service. This mode needs no Site
+keys, credential stores or enrollment sockets.
+
+```sh
+prudent-enrollmentd serve-time \
+  --config /etc/prudent/receiver-time.toml \
+  --socket /run/prudent-receiver-time/time.sock
+```
+
+Create the socket directory with mode `0700` for the local account that will
+read the observation. The socket is mode `0600` and serves `GET /authority-time`.
+The endpoint is unavailable until the host obtains a usable observation. A
+consumer in the same Linux time namespace can project the original observation
+until its holdover or uncertainty limit is reached. Install the
+[receiver time units](../dev/federation-testbed/README.md#require-authenticated-time-on-receivers)
+to gate Nebula startup and keep the receiver running only while its host clock
+agrees with current authenticated time and the shutdown margin is available.
+
 
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
 the operator can prove an older issuance receipt against the current signed

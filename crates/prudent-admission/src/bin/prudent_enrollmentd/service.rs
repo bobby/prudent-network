@@ -1,55 +1,72 @@
 //! The Unix Site enrollment service and witnessed offer command.
 
 use std::{
-    fs::{self, File, OpenOptions},
+    collections::HashMap,
+    fs::{self, File, OpenOptions, TryLockError},
     future::IntoFuture,
     io::{self, Read, Write},
+    num::NonZeroU64,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
 use clap::{Parser, Subcommand};
 use futures_util::StreamExt as _;
 use prudent_admission::{
     issuer::oid4vci::{
-        http::{wallet_routes, CredentialMaterial, RequestMaterial, TokenMaterial},
-        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIIssuer,
-        OID4VCIIssuerBuilder,
+        http::{wallet_routes_with_time, CredentialMaterial, RequestMaterial, TokenMaterial},
+        CredentialOffer, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore, OID4VCIError,
+        OID4VCIIssuer, OID4VCIIssuerBuilder,
     },
+    local_time::OPERATOR_TIME_PATH,
     transparency::{HttpContentLog, MemorySTHCache, PinnedContentLog},
+    verifier::{
+        admission_snapshot::build_file_status_provider, HttpsStatusProvider, StatusBucketProvider,
+        StatusHistory, StatusHistoryId,
+    },
 };
 use prudent_core::{
     capability::ScopeSet,
-    clock::{Clock, RegressionCheckedClock, SystemClock},
+    clock::{
+        Clock, ContinuityCheckedClock, DecisionTimeSource, ElapsedClock, RegressionCheckedClock,
+        SystemClock,
+    },
     credentials::{DidUri, StatusListRef},
     identity::{keyfile::load_keyset, PubkeyThumbprint},
     status_list::MAX_BUCKET_SIZE,
     transparency::{AnchorEntropy, CommitmentOpening},
 };
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use zeroize::{Zeroize, Zeroizing};
+
+#[path = "time.rs"]
+mod authenticated_time;
+#[cfg(target_os = "linux")]
+#[path = "receiver_time.rs"]
+mod receiver_time;
 
 const MAX_CONFIG_BYTES: usize = 16 * 1024;
 const MAX_OPERATOR_BODY_BYTES: usize = 1024;
 const MAX_OFFER_BYTES: usize = 8 * 1024;
 const MAX_PIN_BYTES: usize = 64;
 const MAX_VALIDITY_HOURS: u64 = 366 * 24;
+const STATUS_REFRESH_PERIOD: Duration = Duration::from_secs(15);
 const HOUR_MS: u64 = 3_600_000;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Parser)]
-#[command(about = "Serve Prudent Site enrollment and create witnessed offers")]
+#[command(about = "Serve Prudent Site enrollment or authenticated time")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -61,6 +78,34 @@ enum Command {
     Serve {
         #[arg(long)]
         config: PathBuf,
+        /// Require the independently retained issuer state after a supervised restore.
+        #[arg(long, value_parser = parse_fingerprint)]
+        expected_state_fingerprint: Option<[u8; 32]>,
+    },
+    /// Read or compare status history and slot reservations without serving enrollment.
+    EnrollmentStateFingerprint {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_parser = parse_fingerprint)]
+        expected: Option<[u8; 32]>,
+    },
+    /// Inspect the last authenticated observation for the configured issuer bucket.
+    StatusHistoryInspect {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Serve only authenticated time on a private Unix socket.
+    ServeTime {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        socket: PathBuf,
+    },
+    /// Report receiver readiness to systemd while its authority clock is usable.
+    #[cfg(target_os = "linux")]
+    GuardReceiverTime {
+        #[arg(long)]
+        socket: PathBuf,
     },
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
@@ -88,13 +133,25 @@ struct Config {
     slot_directory: PathBuf,
     member_scope: String,
     member_validity_hours: u64,
+    max_clock_deviation_ms: Option<NonZeroU64>,
+    authenticated_time: Option<authenticated_time::Config>,
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
+    status_snapshot: Option<PathBuf>,
+    status_tls_root_der: Option<PathBuf>,
+    status_history: PathBuf,
+    status_history_id: String,
     log_submit_url: String,
     log_tls_root_der: PathBuf,
     log_origin: String,
     log_verifier_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeConfig {
+    authenticated_time: authenticated_time::Config,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -151,8 +208,10 @@ fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
 
 struct OfferPolicy {
     issuer: Arc<OID4VCIIssuer>,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
+    authenticated_clock: Option<Arc<authenticated_time::AuthenticatedClock>>,
     slot_directory: PathBuf,
+    _slot_lock: File,
     scope: ScopeSet,
     lifetime_ms: u64,
     status_url: String,
@@ -162,11 +221,25 @@ struct OfferPolicy {
 
 fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
     Router::new()
+        .route(OPERATOR_TIME_PATH, get(operator_time))
         .route(
             "/offer",
             post(create_offer).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
         )
         .with_state(policy)
+}
+
+async fn operator_time(State(policy): State<Arc<OfferPolicy>>) -> Response {
+    time_response(policy.authenticated_clock.as_deref())
+}
+
+fn time_response(clock: Option<&authenticated_time::AuthenticatedClock>) -> Response {
+    match clock.and_then(|clock| clock.observation().ok()) {
+        Some(observation) => {
+            ([(header::CACHE_CONTROL, "no-store")], Json(observation)).into_response()
+        }
+        None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    }
 }
 
 async fn create_offer(
@@ -195,8 +268,15 @@ impl OfferPolicy {
         let reference =
             StatusListRef::new(&self.status_url, self.status_bucket, request.status_index)
                 .map_err(|_| invalid)?;
-        let now = self.clock.checked_now_ms().map_err(|_| unavailable)?;
+        let time = self.clock.decision();
+        let now = time
+            .started_interval()
+            .map_err(|_| unavailable)?
+            .earliest_ms();
         let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
+        self.issuer
+            .check_offer_status(&reference, &time)
+            .map_err(offer_status)?;
         let code = entropy().map_err(|_| unavailable)?;
         reserve_slot(&self.slot_directory, request.status_index).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -214,9 +294,16 @@ impl OfferPolicy {
                 now,
                 expires,
                 pin.as_ref().cloned(),
-                now,
+                time,
             )
-            .map_err(|_| unavailable)
+            .map_err(offer_status)
+    }
+}
+
+fn offer_status(error: OID4VCIError) -> StatusCode {
+    match error {
+        OID4VCIError::StatusSlotRevoked | OID4VCIError::StatusBucketFrozen => StatusCode::CONFLICT,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 
@@ -235,20 +322,39 @@ fn slot_namespace(
     issuer: &DidUri,
     url: &str,
     bucket: u32,
-) -> Result<PathBuf, Failure> {
+    initialize: bool,
+) -> Result<(PathBuf, [u8; 32]), Failure> {
     require_directory(root, 0o077)?;
     let scope = serde_json::to_vec(&(issuer.as_str(), url, bucket))?;
-    let directory = root.join(hex::encode(Sha256::digest(scope)));
-    match fs::create_dir(&directory) {
-        Ok(()) => {
-            fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
-            File::open(root)?.sync_all()?;
+    let namespace: [u8; 32] = Sha256::digest(scope).into();
+    let directory = root.join(hex::encode(namespace));
+    if initialize {
+        match fs::create_dir(&directory) {
+            Ok(()) => {
+                fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
+                File::open(root)?.sync_all()?;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
         }
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
     }
     require_directory(&directory, 0o077)?;
-    Ok(directory)
+    Ok((directory, namespace))
+}
+
+/// Hold the namespace lock through service startup and until all offer
+/// workers have dropped their shared policy. The inspection command takes
+/// the same lock before opening either store.
+fn lock_slot_namespace(directory: &Path) -> io::Result<File> {
+    let lock = File::open(directory)?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "enrollment slot namespace is already in use",
+        )),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn require_directory(path: &Path, forbidden: u32) -> io::Result<()> {
@@ -284,8 +390,104 @@ fn bind_socket(
     Ok((listener, guard))
 }
 
-async fn serve(config: Config) -> Result<(), Failure> {
-    let issuer = DidUri::new(config.issuer_did)?;
+async fn serve_time(config: TimeConfig, path: PathBuf) -> Result<(), Failure> {
+    let poller = authenticated_time::Poller::new(config.authenticated_time)?;
+    let clock = poller.clock();
+    let router = Router::new()
+        .route(
+            OPERATOR_TIME_PATH,
+            get(
+                |State(clock): State<Arc<authenticated_time::AuthenticatedClock>>| async move {
+                    time_response(Some(clock.as_ref()))
+                },
+            ),
+        )
+        .with_state(clock);
+    let (listener, _guard) = bind_socket(path, 0o600, 0o077)?;
+    tokio::try_join!(
+        axum::serve(listener, router).into_future(),
+        authenticated_time::run(Some(poller)),
+    )?;
+    Ok(())
+}
+
+fn parse_fingerprint(input: &str) -> Result<[u8; 32], &'static str> {
+    let mut fingerprint = [0; 32];
+    hex::decode_to_slice(input, &mut fingerprint)
+        .map_err(|_| "expected a 32-byte enrollment state fingerprint")?;
+    Ok(fingerprint)
+}
+
+fn open_status_history(
+    config: &Config,
+    issuer: DidUri,
+    key: ed25519_dalek::VerifyingKey,
+) -> Result<StatusHistory, Failure> {
+    let mut id = [0; 32];
+    hex::decode_to_slice(&config.status_history_id, &mut id)
+        .map_err(|_| "invalid enrollment status history identifier")?;
+    Ok(StatusHistory::open_existing(
+        &config.status_history,
+        StatusHistoryId::new(id)?,
+        HashMap::from([(issuer, key)]),
+    )?)
+}
+
+/// Compare the issuer's exact status history and reservations with a copy held
+/// independently. Operators quiesce other writers while recording or restoring it.
+fn checked_state_fingerprint(
+    history: &StatusHistory,
+    directory: &Path,
+    namespace: [u8; 32],
+    issuer_key: PubkeyThumbprint,
+    capacity: u32,
+    expected: Option<[u8; 32]>,
+) -> Result<[u8; 32], Failure> {
+    if !(1..=MAX_BUCKET_SIZE).contains(&capacity) {
+        return Err("invalid enrollment status capacity".into());
+    }
+    let mut reservations = vec![0u8; capacity.div_ceil(8) as usize];
+    for (count, entry) in fs::read_dir(directory)?.enumerate() {
+        if count >= capacity as usize {
+            return Err("too many enrollment slot reservation entries".into());
+        }
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or("invalid enrollment slot reservation")?;
+        let index: u32 = name
+            .parse()
+            .map_err(|_| "invalid enrollment slot reservation")?;
+        let metadata = entry.path().symlink_metadata()?;
+        if index >= capacity
+            || index.to_string() != name
+            || !metadata.is_file()
+            || metadata.len() != 0
+            || metadata.permissions().mode() & 0o077 != 0
+        {
+            return Err("invalid enrollment slot reservation".into());
+        }
+        reservations[index as usize / 8] |= 1 << (index % 8);
+    }
+
+    let mut digest = Sha256::new();
+    digest.update(b"prudent-enrollment-state-v1\0");
+    digest.update(namespace);
+    digest.update(issuer_key.0);
+    digest.update(capacity.to_be_bytes());
+    digest.update(history.durable_fingerprint()?);
+    digest.update(reservations);
+    let fingerprint = digest.finalize().into();
+    if expected.is_some_and(|expected| fingerprint != expected) {
+        return Err("enrollment state differs from the independently retained fingerprint".into());
+    }
+    Ok(fingerprint)
+}
+
+async fn serve(
+    config: Config,
+    expected_state_fingerprint: Option<[u8; 32]>,
+) -> Result<(), Failure> {
+    let issuer = DidUri::new(&config.issuer_did)?;
     let scope = ScopeSet::from_strings([&config.member_scope])?;
     if !(1..=MAX_VALIDITY_HOURS).contains(&config.member_validity_hours)
         || !(1..=MAX_BUCKET_SIZE).contains(&config.status_capacity)
@@ -293,14 +495,66 @@ async fn serve(config: Config) -> Result<(), Failure> {
         return Err("invalid member lifetime or status capacity".into());
     }
     https_url(&config.status_url)?;
-    StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
-    let slot_directory = slot_namespace(
+    let status_reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+    let (slot_directory, slot_namespace) = slot_namespace(
         &config.slot_directory,
         &issuer,
         &config.status_url,
         config.status_bucket,
+        expected_state_fingerprint.is_none(),
     )?;
+    let slot_lock = lock_slot_namespace(&slot_directory)?;
     require_directory(&config.site_keys, 0o077)?;
+    let site_keys = load_keyset(&config.site_keys)?;
+    let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
+    if let Some(expected) = expected_state_fingerprint {
+        checked_state_fingerprint(
+            &history,
+            &slot_directory,
+            slot_namespace,
+            site_keys.public_keys().thumbprint(),
+            config.status_capacity,
+            Some(expected),
+        )?;
+    }
+    let time_poller = config
+        .authenticated_time
+        .map(authenticated_time::Poller::new)
+        .transpose()?;
+    let clock = match (time_poller.as_ref(), config.max_clock_deviation_ms) {
+        (Some(poller), None) => DecisionTimeSource::Interval(poller.clock()),
+        (Some(_), Some(_)) => return Err("configure one enrollment authority clock".into()),
+        (None, tolerance) => {
+            let wall: Arc<dyn Clock> = Arc::new(SystemClock);
+            let source: Arc<dyn Clock> = match tolerance {
+                Some(tolerance) => Arc::new(ContinuityCheckedClock::new(
+                    wall,
+                    Arc::new(ProcessElapsed(Instant::now())),
+                    tolerance,
+                )?),
+                None => wall,
+            };
+            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(source)))
+        }
+    };
+    let (status_provider, online): (Arc<dyn StatusBucketProvider>, _) =
+        match (&config.status_snapshot, &config.status_tls_root_der) {
+            (Some(path), None) if path.is_absolute() => {
+                (build_file_status_provider(path, history)?, None)
+            }
+            (None, Some(path)) if path.is_absolute() => {
+                let root = reqwest::Certificate::from_der(&read_bounded(path, MAX_CONFIG_BYTES)?)?;
+                let source = Arc::new(HttpsStatusProvider::for_pinned_bucket(
+                    issuer.clone(),
+                    status_reference,
+                    history,
+                    clock.clone(),
+                    root,
+                )?);
+                (source.clone(), Some(source))
+            }
+            _ => return Err("configure exactly one absolute enrollment status source path".into()),
+        };
     let pins = PinnedContentLog::new(config.log_origin, config.log_verifier_key)?;
     let tls_root =
         reqwest::Certificate::from_der(&read_bounded(&config.log_tls_root_der, MAX_CONFIG_BYTES)?)?;
@@ -313,20 +567,22 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let issuer = Arc::new(
         OID4VCIIssuerBuilder::new(
             issuer,
-            load_keyset(&config.site_keys)?,
+            site_keys,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
             Arc::new(submitter),
         )
         .credential_issuer(https_url(&config.issuer_url)?)?
+        .status_provider(status_provider)
         .build(),
     );
-    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
-    let wallet = wallet_routes(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
+    let wallet = wallet_routes_with_time(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,
         clock,
+        authenticated_clock: time_poller.as_ref().map(authenticated_time::Poller::clock),
         slot_directory,
+        _slot_lock: slot_lock,
         scope,
         lifetime_ms: config.member_validity_hours * HOUR_MS,
         status_url: config.status_url,
@@ -337,9 +593,46 @@ async fn serve(config: Config) -> Result<(), Failure> {
     let (wallet_socket, _wallet_guard) = bind_socket(config.wallet_socket, 0o660, 0o022)?;
     tokio::try_join!(
         axum::serve(wallet_socket, wallet).into_future(),
-        axum::serve(admin_socket, admin).into_future()
+        axum::serve(admin_socket, admin).into_future(),
+        refresh_status(online),
+        authenticated_time::run(time_poller),
     )?;
     Ok(())
+}
+
+#[derive(Debug)]
+struct ProcessElapsed(Instant);
+
+impl ElapsedClock for ProcessElapsed {
+    fn elapsed_ms(&self) -> Option<u64> {
+        Instant::now()
+            .checked_duration_since(self.0)?
+            .as_millis()
+            .try_into()
+            .ok()
+    }
+}
+
+async fn refresh_status(source: Option<Arc<HttpsStatusProvider>>) -> io::Result<()> {
+    let Some(source) = source else {
+        return Ok(());
+    };
+    let mut was_unavailable = false;
+    loop {
+        let unavailable = source.refresh().await.unavailable != 0;
+        if unavailable != was_unavailable {
+            eprintln!(
+                "enrollment status refresh {}",
+                if unavailable {
+                    "unavailable"
+                } else {
+                    "recovered"
+                }
+            );
+            was_unavailable = unavailable;
+        }
+        tokio::time::sleep(STATUS_REFRESH_PERIOD).await;
+    }
 }
 
 fn https_url(value: &str) -> Result<url::Url, Failure> {
@@ -437,13 +730,59 @@ async fn write_offer(
     Ok(())
 }
 
+fn read_config<T: DeserializeOwned>(path: &Path) -> Result<T, Failure> {
+    let bytes = read_bounded(path, MAX_CONFIG_BYTES)?;
+    Ok(toml::from_str(std::str::from_utf8(&bytes)?)?)
+}
+
 pub async fn run() -> Result<(), Failure> {
     match Cli::parse().command {
-        Command::Serve { config } => {
-            let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
-            let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
-            serve(config).await
+        Command::Serve {
+            config,
+            expected_state_fingerprint,
+        } => serve(read_config(&config)?, expected_state_fingerprint).await,
+        Command::EnrollmentStateFingerprint { config, expected } => {
+            let config: Config = read_config(&config)?;
+            let issuer = DidUri::new(&config.issuer_did)?;
+            https_url(&config.status_url)?;
+            let (directory, namespace) = slot_namespace(
+                &config.slot_directory,
+                &issuer,
+                &config.status_url,
+                config.status_bucket,
+                false,
+            )?;
+            let _slot_lock = lock_slot_namespace(&directory)?;
+            require_directory(&config.site_keys, 0o077)?;
+            let keys = load_keyset(&config.site_keys)?;
+            let history = open_status_history(&config, issuer, keys.ed25519.verifying_key())?;
+            let fingerprint = checked_state_fingerprint(
+                &history,
+                &directory,
+                namespace,
+                keys.public_keys().thumbprint(),
+                config.status_capacity,
+                expected,
+            )?;
+            println!("{}", hex::encode(fingerprint));
+            Ok(())
         }
+        Command::StatusHistoryInspect { config } => {
+            let config: Config = read_config(&config)?;
+            let issuer = DidUri::new(&config.issuer_did)?;
+            let reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
+            require_directory(&config.site_keys, 0o077)?;
+            let key = load_keyset(&config.site_keys)?.ed25519.verifying_key();
+            let history = open_status_history(&config, issuer.clone(), key)?;
+            println!(
+                "{}",
+                serde_json::to_string(&history.retained_summary(&issuer, &reference)?)?
+            );
+            Ok(())
+        }
+        Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
+        #[cfg(target_os = "linux")]
+        Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,
         Command::Offer {
             admin_socket,
             witnessed_device,

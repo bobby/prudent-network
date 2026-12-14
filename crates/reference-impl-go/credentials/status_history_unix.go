@@ -10,6 +10,7 @@ import (
 	"slices"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 )
 
 var (
@@ -199,6 +200,15 @@ func (s *StatusHistory) authenticate(row statusHistoryRow, issuer string, ref St
 // resulting floor before using the new history. nowMS comes from trusted time.
 func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer string,
 	ref StatusReference, nowMS uint64) (StatusHistoryFloor, error) {
+	return s.ObserveAtInterval(expected, wire, issuer, ref, roughtime.Interval{EarliestMS: nowMS, LatestMS: nowMS})
+}
+
+// ObserveAtInterval checks both bounds before replacing the retained publication.
+func (s *StatusHistory) ObserveAtInterval(expected StatusHistoryFloor, wire []byte, issuer string,
+	ref StatusReference, now roughtime.Interval) (StatusHistoryFloor, error) {
+	if now.EarliestMS > now.LatestMS {
+		return StatusHistoryFloor{}, ErrTime
+	}
 	key, ok := s.pins[issuer]
 	if !ok || !validText(ref.URL, maxURLBytes) {
 		return StatusHistoryFloor{}, ErrStatusReference
@@ -209,7 +219,7 @@ func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer
 		if err != nil {
 			return err
 		}
-		if nowMS < state.meta.timeFloor {
+		if now.EarliestMS < state.meta.timeFloor {
 			return ErrStatusRollback
 		}
 		i, found := state.find(issuer, ref)
@@ -221,15 +231,18 @@ func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer
 			}
 			previous = &old
 		}
-		next, err := VerifyStatusBucket(wire, issuer, ref, key, nowMS, previous)
+		next, err := VerifyStatusBucket(wire, issuer, ref, key, now.EarliestMS, previous)
 		if err != nil {
 			return err
+		}
+		if now.LatestMS >= next.claim.ValidUntilMS {
+			return ErrTime
 		}
 		if !found && (len(state.rows) == maxStatusHistoryBuckets ||
 			state.meta.inflated+uint32(len(next.bits)) > maxStatusHistoryInflated) {
 			return ErrStatusHistoryCapacity
 		}
-		row := statusHistoryRow{statusHistoryIdentity(issuer, ref), encodeStatusHistoryRecord(key, nowMS, wire)}
+		row := statusHistoryRow{statusHistoryIdentity(issuer, ref), encodeStatusHistoryRecord(key, now.EarliestMS, wire)}
 		if found {
 			state.rows[i] = row
 		} else {
@@ -237,7 +250,7 @@ func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer
 			state.meta.count++
 			state.meta.inflated += uint32(len(next.bits))
 		}
-		state.meta.timeFloor = nowMS
+		state.meta.timeFloor = now.EarliestMS
 		snapshot, err := state.encode()
 		if err != nil {
 			return err
@@ -255,12 +268,25 @@ func (s *StatusHistory) Observe(expected StatusHistoryFloor, wire []byte, issuer
 // It returns only a fresh observation, for use as a membership status source.
 func (s *StatusHistory) CurrentObservation(expected StatusHistoryFloor, issuer string,
 	ref StatusReference, nowMS uint64) (StatusObservation, error) {
-	observation, err := s.selected(expected, issuer, ref, nowMS)
+	return s.CurrentObservationAtInterval(expected, issuer, ref, roughtime.Interval{EarliestMS: nowMS, LatestMS: nowMS})
+}
+
+// CurrentObservationAtInterval returns authenticated status whose signed
+// authority covers the entire interval. It does not update the history.
+func (s *StatusHistory) CurrentObservationAtInterval(expected StatusHistoryFloor, issuer string,
+	ref StatusReference, now roughtime.Interval) (StatusObservation, error) {
+	if now.EarliestMS > now.LatestMS {
+		return StatusObservation{}, ErrTime
+	}
+	observation, err := s.selected(expected, issuer, ref, now.EarliestMS)
 	if err != nil {
 		return StatusObservation{}, err
 	}
-	if _, err := observation.Revoked(issuer, ref, nowMS); err != nil {
+	if _, err := observation.Revoked(issuer, ref, now.EarliestMS); err != nil {
 		return StatusObservation{}, err
+	}
+	if now.LatestMS >= observation.claim.ValidUntilMS {
+		return StatusObservation{}, ErrTime
 	}
 	return observation, nil
 }

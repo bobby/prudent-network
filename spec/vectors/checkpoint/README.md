@@ -34,3 +34,13 @@ independently retained floor. Go retains up to 32 historical checkpoints.
 It verifies their links to the retained head before using an old reference
 for a Site root proof. Complete v1 conformance remains open (#74).
 [C2SP tiled transparency logs](https://c2sp.org/tlog-tiles@v1.0.0)
+
+The recovery fingerprint witness `history-fingerprint.sha256` comes from
+the Go production store and is checked by the Rust production store. Both
+tests separately sign the three checkpoints using the public synthetic
+Ed25519 seed consisting of 32 copies of byte `0x71`, with
+`checkpoint.example/log` as the signing name and log origin. The tree has
+entries `a`, `b`, and `c` observed at sizes 1, 2, and 3 starting at
+1,700,000,000 seconds and advancing one second per size. Both tests preserve
+the two verified consistency links in the final history. ADR-0165 specifies
+the digest encoding.

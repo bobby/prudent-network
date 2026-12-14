@@ -8,39 +8,27 @@ use ed25519_dalek::VerifyingKey;
 use super::authorization::{officer_signing_input, DisasterAuthorization};
 use super::officer_set::DisasterOfficerSet;
 use super::{DisasterError, MAX_DISASTER_AUTH_VALIDITY_MS};
+use crate::clock::TimeInterval;
 use crate::crypto::primitives::verify_ed25519;
 
-/// Verify the officer-signature quorum on a [`DisasterAuthorization`].
-///
-/// Walks the auth's `officer_signatures` list in order, looking up
-/// each by `officer_id` in the supplied `officer_set`. Each signature
-/// is verified against the officer's pinned `ed25519_pub` using the
-/// canonical signing input computed by [`officer_signing_input`].
-///
-/// Validation rules (each surfaces a discriminated error variant per
-/// L11):
-///
-/// 1. The `auth.target.valid_until - valid_from` window must be ≤
-///    [`MAX_DISASTER_AUTH_VALIDITY_MS`] (30 days). Empty/inverted
-///    windows are rejected.
-/// 2. Each `officer_id` in `officer_signatures` MUST be unique. A
-///    duplicate is malformed (caller is trying to double-count the
-///    same officer toward the threshold).
-/// 3. Each `officer_id` MUST resolve to an officer in the set.
-/// 4. The signing officer's validity window MUST include `now_ms`.
-/// 5. The Ed25519 signature MUST verify against the officer's
-///    pinned key.
-/// 6. The count of valid signatures MUST be ≥ `officer_set.quorum_n`.
-///
-/// Note that rule (2) covers the "an attacker re-presents the same
-/// officer's signature N times to fake N-of-M" attack class. Rule (4)
-/// covers replay of a signature from an officer who has since rotated
-/// out of the set.
+/// Verify a quorum at a caller-supplied exact time.
 pub fn verify_officer_quorum(
     auth: &DisasterAuthorization,
     officer_set: &DisasterOfficerSet,
     now_ms: u64,
 ) -> Result<(), DisasterError> {
+    verify_officer_quorum_interval(auth, officer_set, TimeInterval::at(now_ms)).map(|_| ())
+}
+
+/// Verify distinct signing officers against the issuing Site's roster at
+/// both bounds of the decision time. Return the exclusive authority deadline,
+/// limited by the target's validity and each verified officer's validity.
+/// Callers must also require the target to be current at the decision time.
+pub fn verify_officer_quorum_interval(
+    auth: &DisasterAuthorization,
+    officer_set: &DisasterOfficerSet,
+    time: TimeInterval,
+) -> Result<u64, DisasterError> {
     // Rule 1: 30-day validity ceiling.
     if auth.target.valid_until <= auth.target.valid_from {
         return Err(DisasterError::AuthValidityInverted);
@@ -53,9 +41,16 @@ pub fn verify_officer_quorum(
         });
     }
 
+    if auth.site_did != officer_set.site_did {
+        return Err(DisasterError::OfficerSetSiteMismatch);
+    }
+    officer_set.validate()?;
+    auth.verify_subject_binding()?;
+    auth.check_officer_signature_limits()?;
     let signing_input = officer_signing_input(auth);
     let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut valid_count: usize = 0;
+    let mut deadline = auth.target.valid_until;
 
     for sig in &auth.officer_signatures {
         // Rule 2: per-call dedup.
@@ -71,10 +66,14 @@ pub fn verify_officer_quorum(
             .ok_or_else(|| DisasterError::UnknownOfficer(sig.officer_id.clone()))?;
 
         // Rule 4: officer activity window covers now.
-        if now_ms < officer.valid_from || now_ms > officer.valid_until {
+        if time.earliest_ms() < officer.valid_from || time.latest_ms() > officer.valid_until {
             return Err(DisasterError::OfficerNotActive {
                 officer_id: officer.officer_id.clone(),
-                now: now_ms,
+                now: if time.earliest_ms() < officer.valid_from {
+                    time.earliest_ms()
+                } else {
+                    time.latest_ms()
+                },
                 valid_from: officer.valid_from,
                 valid_until: officer.valid_until,
             });
@@ -91,6 +90,7 @@ pub fn verify_officer_quorum(
                 officer_id: officer.officer_id.clone(),
             }
         })?;
+        deadline = deadline.min(officer.valid_until.saturating_add(1));
         valid_count += 1;
     }
 
@@ -102,14 +102,14 @@ pub fn verify_officer_quorum(
             set_size: officer_set.officers.len(),
         });
     }
-    Ok(())
+    Ok(deadline)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::capability::ScopeSet;
-    use crate::credentials::DidUri;
+    use crate::credentials::{CredentialError, DidUri};
     use crate::crypto::primitives::sign_ed25519;
     use crate::disaster::authorization::{IssuanceTarget, OfficerSig};
     use crate::disaster::officer_set::Officer;
@@ -203,6 +203,26 @@ mod tests {
     fn happy_path_two_of_three() {
         let (set, auth, _) = build(NOW_MS - 1000, NOW_MS + 1_000_000);
         verify_officer_quorum(&auth, &set, NOW_MS).expect("quorum must pass");
+    }
+
+    #[test]
+    fn rejects_foreign_roster_and_invalid_in_memory_threshold() {
+        let (mut roster, auth, _) = build(NOW_MS - 1, NOW_MS + 1);
+        let site = roster.site_did.clone();
+        roster.site_did = DidUri::new("did:web:other.example").unwrap();
+        assert!(matches!(
+            verify_officer_quorum(&auth, &roster, NOW_MS),
+            Err(DisasterError::OfficerSetSiteMismatch)
+        ));
+        roster.site_did = site;
+        roster.quorum_n = 0;
+        assert!(matches!(
+            verify_officer_quorum(&auth, &roster, NOW_MS),
+            Err(DisasterError::Credential(CredentialError::WrongField {
+                field: "quorum_N",
+                ..
+            }))
+        ));
     }
 
     #[test]

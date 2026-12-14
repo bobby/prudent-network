@@ -128,6 +128,23 @@ explicitly handles partitioned redemption.
   and normal publication. Keep audit records scoped to authorized auditors
   and publish aggregate operational state without member activity histories.
 
+### Site issuer clock continuity
+
+The Site enrollment service may require a configured maximum difference
+between wall time and elapsed time from the original process anchor. Each
+checked wall sample is bracketed by elapsed-time readings. Both ends of
+the possible displacement must agree within the configured allowance
+before the issuer or status refresher uses the sample. A rejected sample
+does not advance the accepted wall-clock floor. Restoring agreement still
+leaves the original offer, token, and publication deadlines in force.
+
+This check enforces continuity within one process. Its startup anchor
+inherits the host's clock authority. The separate trusted-time profile
+must establish the initial interval, continuity across restart, and the
+approved treatment of suspend and holdover.
+[ADR-0166](ADR-0166-roughtime-observations.md) records the proposed
+authenticated interval source and how the enrollment issuer checks it.
+
 ## Verification before activation
 
 Exercise both acceptance and denial through the selected production consumer.

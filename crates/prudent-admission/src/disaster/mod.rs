@@ -19,8 +19,8 @@
 //!   validated pin. The memory log is a conformance model.
 //! - [`crate::verifier::Verifier::verify_disaster_issued`] extension
 //!   method that validates a disaster-issued credential against the
-//!   supplied officer set + temporal window + trusted roots, and
-//!   flips the STH cache into `disaster_mode = true` on acceptance.
+//!   supplied officer set, bounded clock and trusted roots. A successful
+//!   claim leaves the ordinary checkpoint policy in force.
 //!
 //! # Lifecycle
 //!
@@ -39,18 +39,26 @@
 //!
 //! ```text
 //! auth: DisasterAuthorization  ; presented by member or from the disaster log
-//! officer_set: DisasterOfficerSet  ; fetched from Site's `#disaster-officers`
-//! claim = verifier.verify_disaster_issued(&auth, &officer_set, now_ms)?
+//! signed_roster: Ed25519Envelope
+//! signed_round_open: Ed25519Envelope
+//! claim = verifier.verify_disaster_issued(&auth, &signed_roster, &signed_round_open, time)?
 //! ```
 
 pub mod batch;
 pub mod error;
 pub mod issuer;
 pub mod log;
+mod recovery;
+#[cfg(feature = "durable-status")]
+mod sqlite;
 pub mod verify;
 
-pub use batch::{build_batch, verify_logged_batch};
+pub use batch::{build_batch, reconcile_logged_batch, verify_logged_batch};
 pub use error::DisasterIssuerError;
 pub use issuer::DisasterIssuer;
 pub use log::{DisasterLog, InMemoryDisasterLog};
+pub use recovery::{DisasterLogFloor, RetainedDisasterRound};
 pub use verify::VerifiedDisasterClaim;
+
+#[cfg(feature = "durable-status")]
+pub use sqlite::SqliteDisasterLog;

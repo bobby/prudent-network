@@ -12,7 +12,7 @@ use axum::{
     Form, Json, Router,
 };
 use prudent_core::{
-    clock::{Clock, DecisionTime, RegressionCheckedClock},
+    clock::{Clock, DecisionTimeSource, RegressionCheckedClock},
     transparency::{AnchorEntropy, CommitmentOpening},
 };
 use zeroize::ZeroizeOnDrop;
@@ -48,7 +48,7 @@ pub trait RequestMaterial: Send + Sync {
 struct IssuerState {
     issuer: Arc<OID4VCIIssuer>,
     material: Arc<dyn RequestMaterial>,
-    clock: Arc<RegressionCheckedClock>,
+    clock: DecisionTimeSource,
 }
 
 /// Construct the two Prudent wallet endpoints. The deployment owns TLS,
@@ -57,6 +57,19 @@ pub fn wallet_routes(
     issuer: Arc<OID4VCIIssuer>,
     material: Arc<dyn RequestMaterial>,
     clock: Arc<dyn Clock>,
+) -> Router {
+    wallet_routes_with_time(
+        issuer,
+        material,
+        DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(clock))),
+    )
+}
+
+/// Mount wallet endpoints with the Site's authority clock.
+pub fn wallet_routes_with_time(
+    issuer: Arc<OID4VCIIssuer>,
+    material: Arc<dyn RequestMaterial>,
+    clock: DecisionTimeSource,
 ) -> Router {
     Router::new()
         .route(
@@ -70,7 +83,7 @@ pub fn wallet_routes(
         .with_state(IssuerState {
             issuer,
             material,
-            clock: Arc::new(RegressionCheckedClock::new(clock)),
+            clock,
         })
 }
 
@@ -128,16 +141,17 @@ async fn token(
     let Some(material) = state.material.token() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable");
     };
-    let now_ms = match state.clock.checked_now_ms() {
-        Ok(now_ms) => now_ms,
-        Err(error_value) => return issuer_error(error_value.into()),
-    };
-    match state
-        .issuer
-        .handle_token_request(&request, material.access_token, material.nonce, now_ms)
+    let time = state.clock.decision();
+    match tokio::task::spawn_blocking(move || {
+        state
+            .issuer
+            .handle_token_request(&request, material.access_token, material.nonce, time)
+    })
+    .await
     {
-        Ok(token) => response(StatusCode::OK, token),
-        Err(error_value) => issuer_error(error_value),
+        Ok(Ok(token)) => response(StatusCode::OK, token),
+        Ok(Err(error_value)) => issuer_error(error_value),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
     }
 }
 
@@ -181,7 +195,7 @@ async fn credential(
             material.vc_id,
             material.opening,
             material.anchor_entropy,
-            DecisionTime::new(state.clock),
+            state.clock.decision(),
         )
         .await
     {

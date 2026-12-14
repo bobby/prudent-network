@@ -44,6 +44,7 @@ use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache};
 use prudent_admission::verifier::status::InMemoryStatusProvider;
 use prudent_admission::verifier::{TrustedRoot, Verifier};
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::{DecisionTime, FixedClock};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::crypto::primitives::sign_ed25519;
@@ -56,6 +57,10 @@ use prudent_sim::jsonl_sink::{DemoEvent, JsonlSink};
 use serde_json::json;
 
 const NOW_MS: u64 = 1_700_500_000_000;
+
+fn decision_at(now_ms: u64) -> DecisionTime {
+    DecisionTime::new(Arc::new(FixedClock::new(now_ms)))
+}
 
 fn hex32(b: &[u8]) -> String {
     use std::fmt::Write as _;
@@ -250,9 +255,8 @@ fn disaster_mode_end_to_end_viz() {
             [0x55; 16],
             target.clone(),
             sigs,
-            NOW_MS,
             vec![0xCC; 64],
-            NOW_MS,
+            decision_at(NOW_MS),
         )
         .expect("record_issuance must succeed");
     emit_custom(
@@ -299,13 +303,19 @@ fn disaster_mode_end_to_end_viz() {
     };
     let round_open_env = log
         .snapshot()
+        .unwrap()
         .into_iter()
         .find(|(e, _)| matches!(e.entry_type, EntryType::RoundOpen))
         .map(|(_, env)| env)
         .expect("log must contain a round_open entry");
 
     let claim = verifier
-        .verify_disaster_issued(&auth, &officer_set_env, &round_open_env, NOW_MS)
+        .verify_disaster_issued(
+            &auth,
+            &officer_set_env,
+            &round_open_env,
+            decision_at(NOW_MS),
+        )
         .expect("verifier accepts disaster-issued credential");
     assert_eq!(
         claim.subject_pubkey_thumbprint,

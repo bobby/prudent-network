@@ -1,11 +1,13 @@
 //! Real transactional provider persistence, not shared-memory restart proxies.
 #![cfg(all(feature = "durable-status", unix, not(madsim)))]
 use prudent_admission::verifier::{
-    InMemoryRawStatusProvider, KnownStatusRef, KnownStatusReferences, SignedStatusProvider,
+    build_file_status_provider, AdmissionSnapshot, InMemoryRawStatusProvider, KnownStatusRef,
+    KnownStatusReferences, RawStatusBucketProvider, SignedStatusProvider, SnapshotBucket,
     StatusBucketProvider, StatusError, StatusHistory, StatusHistoryError, StatusHistoryId,
-    StatusRollback,
+    StatusRollback, ADMISSION_SNAPSHOT_VERSION,
 };
 use prudent_core::{
+    clock::TimeInterval,
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{DidUri, StatusListRef},
     identity::{derive_keyset_from_seed, SecretKeyBundle},
@@ -170,7 +172,6 @@ const MAX_HISTORY_RECORD_BYTES_FOR_TEST: usize =
 
 fn publish_window(w: &World, url: &str, generation: u64, until: u64) {
     w.publish_url(url, generation, 0, NOW);
-    use prudent_admission::verifier::RawStatusBucketProvider;
     let env = w.raw.fetch_envelope(url).unwrap();
     let mut bucket = StatusListBucket::decode_payload(&env.payload).unwrap();
     bucket.valid_until = until;
@@ -182,6 +183,71 @@ fn publish_window(w: &World, url: &str, generation: u64, until: u64) {
             &w.key.ed25519,
         )
         .unwrap(),
+    );
+}
+
+#[test]
+fn rejected_file_seed_and_lookup_preserve_the_last_accepted_history_across_reopen() {
+    let w = World::new();
+    let path = w.dir.path().join("status.cbor");
+    let open = || StatusHistory::open_existing(&w.path, w.id, w.pins()).unwrap();
+    let write_snapshot = |generation, deadline| {
+        publish_window(&w, URL, generation, deadline);
+        let snapshot = AdmissionSnapshot {
+            version: ADMISSION_SNAPSHOT_VERSION,
+            log_id: [0x36; 32],
+            captured_at_ms: NOW,
+            buckets: vec![SnapshotBucket {
+                url: URL.into(),
+                envelope_bytes: w.raw.fetch_envelope(URL).unwrap().encode().unwrap(),
+            }],
+        };
+        std::fs::write(&path, snapshot.encode()).unwrap();
+        snapshot
+    };
+    let ready = write_snapshot(1, NOW + 50);
+    let history = open();
+    let provider = build_file_status_provider(&path, history.clone()).unwrap();
+    ready.validate_status_seeds(provider.as_ref(), NOW).unwrap();
+    let accepted = history.durable_fingerprint().unwrap();
+
+    let next = write_snapshot(2, NOW + 10);
+    let overlaps_expiry = TimeInterval::new(NOW + 1, NOW + 10).unwrap();
+    assert!(next
+        .validate_status_seeds_at_interval(provider.as_ref(), overlaps_expiry)
+        .is_err());
+    assert_eq!(history.durable_fingerprint().unwrap(), accepted);
+    let reference = StatusListRef::new(URL, 0, 0).unwrap();
+    assert!(matches!(
+        provider.fetch_at_interval(&World::did(), &reference, overlaps_expiry),
+        Err(StatusError::InvalidBucket(
+            prudent_core::status_list::StatusListBucketError::Expired { .. }
+        ))
+    ));
+    drop(provider);
+    drop(history);
+
+    let reopened = open();
+    assert_eq!(reopened.durable_fingerprint().unwrap(), accepted);
+    assert_eq!(reopened.observation_time_floor().unwrap(), NOW);
+    assert_eq!(
+        reopened
+            .check_known(&known(URL, 0), NOW + 10)
+            .unwrap()
+            .valid_until(),
+        NOW + 50
+    );
+    let provider = build_file_status_provider(&path, reopened.clone()).unwrap();
+    let contained = TimeInterval::new(NOW + 1, NOW + 9).unwrap();
+    next.validate_status_seeds_at_interval(provider.as_ref(), contained)
+        .unwrap();
+    assert_ne!(reopened.durable_fingerprint().unwrap(), accepted);
+    assert_eq!(
+        reopened
+            .check_known(&known(URL, 0), NOW + 1)
+            .unwrap()
+            .valid_until(),
+        NOW + 10
     );
 }
 

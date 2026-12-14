@@ -7,7 +7,7 @@ use std::sync::{
 use std::time::Duration;
 
 use futures_util::{stream, StreamExt};
-use prudent_core::clock::Clock;
+use prudent_core::clock::{Clock, DecisionTimeSource, TimeInterval};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef};
 use prudent_core::status_list::StatusListBucket;
@@ -43,7 +43,7 @@ pub struct HttpsStatusProvider {
     client: Client,
     refresh_lock: Mutex<()>,
     history: StatusHistory,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
     observed_time: Arc<AtomicU64>,
     retain_uncatalogued_denials: bool,
 }
@@ -54,7 +54,7 @@ impl HttpsStatusProvider {
         history: StatusHistory,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, StatusError> {
-        Self::for_catalogue(seeds, history, clock, None)
+        Self::with_time_source(seeds, history, DecisionTimeSource::Point(clock))
     }
 
     /// Use only the supplied TLS root for catalogue requests.
@@ -64,13 +64,51 @@ impl HttpsStatusProvider {
         clock: Arc<dyn Clock>,
         root: Certificate,
     ) -> Result<Self, StatusError> {
-        Self::for_catalogue(seeds, history, clock, Some(root))
+        Self::for_catalogue(seeds, history, DecisionTimeSource::Point(clock), Some(root))
+    }
+
+    /// Refresh the configured catalogue under the same time source as admission.
+    pub fn with_time_source(
+        seeds: &[SnapshotBucket],
+        history: StatusHistory,
+        time: DecisionTimeSource,
+    ) -> Result<Self, StatusError> {
+        Self::for_catalogue(seeds, history, time, None)
+    }
+
+    /// Refresh one operator-configured bucket under the issuer's history pin.
+    /// The reference selects the bucket, while later callers select its slots.
+    #[cfg(feature = "durable-status")]
+    pub fn for_pinned_bucket(
+        issuer: DidUri,
+        mut reference: StatusListRef,
+        history: StatusHistory,
+        clock: DecisionTimeSource,
+        root: Certificate,
+    ) -> Result<Self, StatusError> {
+        if history.pinned_signing_key(&issuer).is_none() {
+            return Err(transport("configured status issuer has no signing pin"));
+        }
+        let url = catalogue_url(&reference.bucket_url)?;
+        let key = reference.bucket_url.clone();
+        reference.bucket_index = 0;
+        let entry = CatalogueEntry {
+            url,
+            expected: KnownStatusRef { issuer, reference },
+        };
+        Self::with_catalogue(
+            BTreeMap::from([(key, entry)]),
+            history,
+            clock,
+            false,
+            Some(root),
+        )
     }
 
     fn for_catalogue(
         seeds: &[SnapshotBucket],
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
         root: Option<Certificate>,
     ) -> Result<Self, StatusError> {
         check_catalogue_size(seeds)?;
@@ -91,7 +129,7 @@ impl HttpsStatusProvider {
     pub fn for_withdrawal_reconciliation(
         seeds: &[SnapshotBucket],
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
     ) -> Result<(Self, usize), StatusError> {
         check_catalogue_size(seeds)?;
         let mut occurrences = BTreeMap::new();
@@ -117,7 +155,7 @@ impl HttpsStatusProvider {
     fn with_catalogue(
         catalogue: BTreeMap<String, CatalogueEntry>,
         history: StatusHistory,
-        clock: Arc<dyn Clock>,
+        clock: DecisionTimeSource,
         retain_uncatalogued_denials: bool,
         root: Option<Certificate>,
     ) -> Result<Self, StatusError> {
@@ -174,7 +212,7 @@ impl HttpsStatusProvider {
         &self,
         entry: &CatalogueEntry,
     ) -> Result<(Ed25519Envelope, u64), StatusError> {
-        let started_at = local_time(self.clock.as_ref(), &self.observed_time, 0)?;
+        let started_at = local_time(&self.clock, &self.observed_time, 0)?.earliest_ms();
         let envelope = fetch_envelope(self.client.clone(), entry.url.clone()).await?;
         Ok((envelope, started_at))
     }
@@ -190,8 +228,13 @@ impl HttpsStatusProvider {
         let clock = self.clock.clone();
         let floor = self.observed_time.clone();
         tokio::task::spawn_blocking(move || {
-            let observed_at = local_time(clock.as_ref(), &floor, started_at)?;
-            history.check_and_observe(envelope, &expected.issuer, &expected.reference, observed_at)
+            let observed_at = local_time(&clock, &floor, started_at)?;
+            history.check_and_observe_interval(
+                envelope,
+                &expected.issuer,
+                &expected.reference,
+                observed_at,
+            )
         })
         .await
         .map_err(|_| StatusError::HistoryUnavailable)?
@@ -233,22 +276,7 @@ fn parse_catalogue_entry(
     seed: &SnapshotBucket,
     history: &StatusHistory,
 ) -> Result<CatalogueEntry, StatusError> {
-    if seed.url.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
-        return Err(transport("configured status URL exceeds size limit"));
-    }
-    let url = Url::parse(&seed.url).map_err(|_| transport("invalid configured URL"))?;
-    if url.scheme() != "https"
-        || !url.has_host()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || url.as_str() != seed.url
-    {
-        return Err(transport(
-            "status URL must be canonical HTTPS without credentials, query or fragment",
-        ));
-    }
+    let url = catalogue_url(&seed.url)?;
     if seed.envelope_bytes.len() > MAX_BUCKET_ENVELOPE_BYTES {
         return Err(transport("configured status envelope exceeds size limit"));
     }
@@ -256,6 +284,26 @@ fn parse_catalogue_entry(
         .map_err(|_| transport("invalid configured status envelope"))?;
     let expected = history.catalogue_entry(envelope, &seed.url)?;
     Ok(CatalogueEntry { url, expected })
+}
+
+fn catalogue_url(value: &str) -> Result<Url, StatusError> {
+    if value.len() > MAX_SNAPSHOT_BUCKET_URL_LEN {
+        return Err(transport("configured status URL exceeds size limit"));
+    }
+    let url = Url::parse(value).map_err(|_| transport("invalid configured URL"))?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.as_str() != value
+    {
+        return Err(transport(
+            "status URL must be canonical HTTPS without credentials, query or fragment",
+        ));
+    }
+    Ok(url)
 }
 
 impl StatusBucketProvider for HttpsStatusProvider {
@@ -273,9 +321,9 @@ impl StatusBucketProvider for HttpsStatusProvider {
         if !self.retain_uncatalogued_denials {
             self.require_configured_identity(issuer, reference)?;
         }
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
         self.history
-            .retained_withdrawals(issuer, reference, now)
+            .retained_withdrawals(issuer, reference, now.earliest_ms())
             .map(Some)
     }
 
@@ -289,8 +337,8 @@ impl StatusBucketProvider for HttpsStatusProvider {
                 "withdrawal reconciliation cannot authorize admission",
             ));
         }
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
-        self.history.check_known(references, now)
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
+        self.history.check_known(references, now.earliest_ms())
     }
 
     fn fetch(
@@ -300,17 +348,22 @@ impl StatusBucketProvider for HttpsStatusProvider {
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError> {
         self.require_configured_identity(issuer, reference)?;
-        let now = local_time(self.clock.as_ref(), &self.observed_time, now_ms)?;
+        let now = local_time(&self.clock, &self.observed_time, now_ms)?;
         self.history.read_current(issuer, reference, now)
     }
 }
 
 // Observe time across operations without making a durable write for each
 // member request. The durable history checks its committed floor separately.
-fn local_time(clock: &dyn Clock, floor: &AtomicU64, minimum: u64) -> Result<u64, StatusError> {
-    let now = clock.checked_now_ms()?;
-    let previous = floor.fetch_max(now, Ordering::SeqCst);
-    if now < minimum.max(previous) {
+fn local_time(
+    clock: &DecisionTimeSource,
+    floor: &AtomicU64,
+    minimum: u64,
+) -> Result<TimeInterval, StatusError> {
+    let now = clock.sample()?;
+    let earliest = now.earliest_ms();
+    let previous = floor.fetch_max(earliest, Ordering::SeqCst);
+    if earliest < minimum.max(previous) {
         return Err(StatusError::Rollback(StatusRollback::ObservationTime));
     }
     Ok(now)
@@ -444,11 +497,11 @@ mod tests {
             StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())]));
         let revoked = signed_bucket(CANONICAL_URL, &issuer, &key, 1);
         history
-            .check_and_observe(
+            .check_and_observe_interval(
                 Ed25519Envelope::decode(&revoked).unwrap(),
                 &issuer,
                 &reference,
-                NOW,
+                TimeInterval::at(NOW),
             )
             .unwrap();
         let valid = "https://status.example/healthy";
@@ -468,8 +521,12 @@ mod tests {
         ];
         let time = Arc::new(FixedClock::new(NOW));
         assert!(HttpsStatusProvider::new(&seeds, history.clone(), time.clone()).is_err());
-        let (provider, rejected) =
-            HttpsStatusProvider::for_withdrawal_reconciliation(&seeds, history, time).unwrap();
+        let (provider, rejected) = HttpsStatusProvider::for_withdrawal_reconciliation(
+            &seeds,
+            history,
+            DecisionTimeSource::Point(time),
+        )
+        .unwrap();
         assert_eq!(rejected, 2);
         assert_eq!(
             provider

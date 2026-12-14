@@ -5,6 +5,7 @@ use std::{path::Path, sync::Mutex};
 use prudent_core::clock::{DecisionTime, DecisionTimeError};
 use prudent_core::transparency::CheckpointRef;
 use rusqlite::{params, Connection, TransactionBehavior};
+use sha2::{Digest, Sha256};
 use sigstore_merkle::verify_consistency_proof;
 use sigstore_types::Sha256Hash;
 
@@ -111,7 +112,7 @@ impl CheckpointHistory {
         }
         let tx = connection.unchecked_transaction()?;
         let head = read(&tx, &pin)?;
-        verify_ancestry(&tx, reference(&head), 0)?;
+        verify_ancestry(&tx, reference(&head), 0, |_, _| {})?;
         tx.commit()?;
         Ok(Self {
             pin,
@@ -133,6 +134,34 @@ impl CheckpointHistory {
             return Err(CheckpointHistoryError::Unavailable);
         }
         read(&store.connection, &self.pin)
+    }
+
+    /// Fingerprint the authenticated logical state for exact recovery comparison.
+    /// The encoding is specified in ADR-0165.
+    pub fn durable_fingerprint(&self) -> Result<[u8; 32], CheckpointHistoryError> {
+        let store = self
+            .store
+            .lock()
+            .map_err(|_| CheckpointHistoryError::Unavailable)?;
+        if store.poisoned {
+            return Err(CheckpointHistoryError::Unavailable);
+        }
+        let tx = store.connection.unchecked_transaction()?;
+        let head = read(&tx, &self.pin)?;
+        let mut digest = Sha256::new();
+        digest.update(b"prudent-checkpoint-history-fingerprint-v1\0");
+        digest.update(self.pin.id().0);
+        digest.update(head.observed_at.to_be_bytes());
+        digest.update((head.note_bytes.len() as u32).to_be_bytes());
+        digest.update(&head.note_bytes);
+        verify_ancestry(&tx, reference(&head), 0, |ancestor, proof| {
+            digest.update(ancestor.tree_size.to_be_bytes());
+            digest.update(ancestor.root_hash);
+            digest.update((proof.len() as u32).to_be_bytes());
+            digest.update(proof);
+        })?;
+        tx.commit()?;
+        Ok(digest.finalize().into())
     }
 
     pub fn lookup(&self, now_secs: u64) -> Result<STHLookup, CheckpointHistoryError> {
@@ -162,7 +191,7 @@ impl CheckpointHistory {
             checkpoint_window(head, now_secs, NOMINAL_TTL_SECS).require_fresh()?;
         let mut proven = reference(&head);
         if requested.tree_size < proven.tree_size {
-            proven = verify_ancestry(&tx, proven, requested.tree_size)?;
+            proven = verify_ancestry(&tx, proven, requested.tree_size, |_, _| {})?;
         }
         check_checkpoint_matches(requested, proven.tree_size, &proven.root_hash)
             .map_err(RekorError::from)?;
@@ -181,7 +210,7 @@ impl CheckpointHistory {
         if consistency_path.len() > MAX_CONSISTENCY_HASHES {
             return Err(CheckpointHistoryError::ProofTooLong);
         }
-        let mut next = authenticate(&self.pin, note, time.now_ms()? / 1_000)?;
+        let mut next = authenticate(&self.pin, note, time.interval()?.earliest_ms() / 1_000)?;
         let mut store = self
             .store
             .lock()
@@ -217,7 +246,10 @@ impl CheckpointHistory {
             )?;
         }
 
-        next.observed_at = time.now_ms()? / 1_000;
+        let interval = time.interval()?;
+        next.observed_at = interval.earliest_ms() / 1_000;
+        checkpoint_window(next.clone(), interval.latest_ms() / 1_000, NOMINAL_TTL_SECS)
+            .require_fresh()?;
         tx.execute(
             "UPDATE prudent_checkpoint SET note = ?1, observed_at = ?2 WHERE id = 1",
             params![next.note_bytes, observation_value(next.observed_at)?],
@@ -299,6 +331,7 @@ fn verify_ancestry(
     connection: &Connection,
     mut proven: CheckpointRef,
     through_size: u64,
+    mut visit: impl FnMut(&CheckpointRef, &[u8]),
 ) -> Result<CheckpointRef, CheckpointHistoryError> {
     let mut statement = connection.prepare(
         "SELECT tree_size, root_hash, proof FROM prudent_checkpoint_ancestor
@@ -335,6 +368,7 @@ fn verify_ancestry(
             root_hash,
         };
         verify_edge(&older, &proven, path)?;
+        visit(&older, &proof);
         proven = older;
     }
     Ok(proven)
@@ -530,6 +564,40 @@ mod tests {
             .observe(&three, &[*c.as_bytes()], clock.decision())
             .unwrap();
         assert_eq!(first.current().unwrap().tree_size, 3);
+    }
+
+    #[test]
+    fn durable_fingerprint_matches_go_history_witness() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("checkpoint.sqlite");
+        let (signer, pin) = signer(0x71);
+        let a = hash_leaf(b"a");
+        let b = hash_leaf(b"b");
+        let c = hash_leaf(b"c");
+        let ab = hash_children(&a, &b);
+        let abc = hash_children(&ab, &c);
+        CheckpointHistory::initialize(&path, &pin, &note(&signer, 1, &a), NOW).unwrap();
+        let store = CheckpointHistory::open_existing(&path, pin).unwrap();
+        store
+            .observe(
+                &note(&signer, 2, &ab),
+                &[*b.as_bytes()],
+                FixedClock::new((NOW + 1) * 1000).decision(),
+            )
+            .unwrap();
+        store
+            .observe(
+                &note(&signer, 3, &abc),
+                &[*c.as_bytes()],
+                FixedClock::new((NOW + 2) * 1000).decision(),
+            )
+            .unwrap();
+        let expected =
+            include_str!("../../../../spec/vectors/checkpoint/history-fingerprint.sha256");
+        assert_eq!(
+            crate::agents::common::hex_lower(&store.durable_fingerprint().unwrap()),
+            expected.trim()
+        );
     }
 
     #[test]

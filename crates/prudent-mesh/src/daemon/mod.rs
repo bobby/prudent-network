@@ -90,6 +90,10 @@ pub enum DaemonError {
     #[cfg(feature = "nebula-enrollment")]
     #[error("Nebula enrollment: {0}")]
     NebulaEnrollment(&'static str),
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    #[error("Nebula authority time: {0}")]
+    NebulaAuthorityTime(#[source] prudent_admission::local_time::LocalTimeError),
+
     #[cfg(feature = "nebula-enrollment")]
     #[error("could not publish the Nebula issuance manifest: {0}")]
     NebulaEnrollmentOutput(#[source] std::io::Error),
@@ -104,6 +108,20 @@ pub enum DaemonError {
         #[source]
         source: Box<prudent_admission::verifier::StatusError>,
     },
+    #[cfg(feature = "admission-trust")]
+    #[error("status history differs from the independently retained fingerprint")]
+    StatusHistoryFingerprintMismatch,
+    #[cfg(feature = "admission-trust")]
+    #[error("invalid issuer or bucket reference for status inspection")]
+    StatusHistoryInspectionReference,
+    #[cfg(feature = "admission-trust")]
+    #[error("could not encode status inspection output: {0}")]
+    StatusHistoryInspectionOutput(#[source] serde_json::Error),
+    #[cfg(feature = "admission-trust")]
+    #[error("checkpoint history differs from the independently retained fingerprint")]
+    CheckpointHistoryFingerprintMismatch,
+    #[error("history restore requires admission trust and a configured admission snapshot")]
+    HistoryRestoreWithoutAdmissionSnapshot,
     #[cfg(feature = "admission-trust")]
     #[error("status history namespace entropy failed: {0}")]
     StatusHistoryEntropy(String),
@@ -404,7 +422,11 @@ pub fn validate_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
 /// with [`runtime::RUNTIME_SHUTDOWN_BUDGET`], runs zeroize drops,
 /// returns `Ok(())`.
 #[cfg(all(unix, not(madsim)))]
-pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), DaemonError> {
+pub async fn run_daemon(
+    config_path: PathBuf,
+    cfg: DaemonConfig,
+    expected_history: Option<trust_anchors::ExpectedHistoryFingerprints>,
+) -> Result<(), DaemonError> {
     let worker_threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -486,7 +508,8 @@ pub async fn run_daemon(config_path: PathBuf, cfg: DaemonConfig) -> Result<(), D
         cfg.status_history.clone(),
         cfg.checkpoint_history.clone(),
         cfg.status_source,
-        clock.clone(),
+        prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
+        expected_history,
     )
     .await?;
 

@@ -263,7 +263,81 @@ fn selected_observation(
     Ok(observation)
 }
 
+fn hash_snapshot_header(hash: &mut Sha256, id: StatusHistoryId, meta: Counters) {
+    // The canonical local snapshot is [metadata bstr, array of rows].
+    hash.update([0x82]);
+    hash.update(CBOR::from(ByteString::from(meta_encode(id, meta).as_slice())).to_cbor_data());
+    match meta.count {
+        0..=23 => hash.update([0x80 | meta.count as u8]),
+        24..=255 => hash.update([0x98, meta.count as u8]),
+        _ => {
+            hash.update([0x99]);
+            hash.update((meta.count as u16).to_be_bytes());
+        }
+    }
+}
+
+fn verify_snapshot(
+    conn: &mut Connection,
+    id: StatusHistoryId,
+    pins: &HashMap<DidUri, VerifyingKey>,
+    mut hash: Option<&mut Sha256>,
+) -> Result<(), StatusError> {
+    // First read fixes the metadata and ordered rows to one transaction.
+    let tx = conn.transaction()?;
+    let expected = meta_read(&tx, id)?;
+    if let Some(hash) = hash.as_deref_mut() {
+        hash_snapshot_header(hash, id, expected);
+    }
+    let mut actual = Counters::default();
+    let mut statement = tx.prepare(
+        "SELECT identity,observation FROM prudent_status_buckets ORDER BY identity LIMIT 1025",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if actual.count >= MAX_TRACKED_STATUS_BUCKETS {
+            return Err(StatusError::HistoryFull);
+        }
+        let identity = blob(row, 0, MAX_HISTORY_KEY_BYTES)?;
+        let bytes = blob(row, 1, MAX_HISTORY_RECORD_BYTES)?;
+        let old = Observation::decode(&bytes, pins)?;
+        if identity != old.identity() {
+            return Err(StatusHistoryError::Format("record identity binding").into());
+        }
+        actual.count += 1;
+        actual.bytes += old.bits.as_bytes().len();
+        actual.time_floor = actual.time_floor.max(old.observed_at);
+        if actual.bytes > MAX_STATUS_HISTORY_BYTES {
+            return Err(StatusError::HistoryFull);
+        }
+        if let Some(hash) = hash.as_deref_mut() {
+            hash.update([0x82]);
+            hash.update(CBOR::from(ByteString::from(identity.as_slice())).to_cbor_data());
+            hash.update(CBOR::from(ByteString::from(bytes.as_slice())).to_cbor_data());
+        }
+    }
+    if actual != expected {
+        return Err(StatusHistoryError::Format("history accounting or time floor").into());
+    }
+    drop(rows);
+    drop(statement);
+    tx.commit()?;
+    Ok(())
+}
+
 impl Store {
+    pub(super) fn fingerprint(
+        &mut self,
+        pins: &HashMap<DidUri, VerifyingKey>,
+    ) -> Result<[u8; 32], StatusError> {
+        if self.poisoned {
+            return Err(StatusError::HistoryUnavailable);
+        }
+        let mut hash = Sha256::new();
+        verify_snapshot(&mut self.connection, self.id, pins, Some(&mut hash))?;
+        Ok(hash.finalize().into())
+    }
+
     pub(super) fn observation_time_floor(&self) -> Result<u64, StatusError> {
         if self.poisoned {
             return Err(StatusError::HistoryUnavailable);
@@ -316,7 +390,7 @@ impl Store {
     pub(super) fn with_selected<T>(
         &mut self,
         query: &KnownStatusRef,
-        now: u64,
+        decision_time: Option<u64>,
         pins: &HashMap<DidUri, VerifyingKey>,
         use_observation: impl FnOnce(&Observation) -> Result<T, StatusError>,
     ) -> Result<T, StatusError> {
@@ -335,7 +409,7 @@ impl Store {
             .connection
             .transaction_with_behavior(TransactionBehavior::Deferred)?;
         let meta = meta_read(&tx, self.id)?;
-        if now < meta.time_floor {
+        if decision_time.is_some_and(|now| now < meta.time_floor) {
             return Err(StatusError::Rollback(StatusRollback::ObservationTime));
         }
         let observation = selected_observation(&tx, &key, query, meta, pins)?;
@@ -369,37 +443,7 @@ impl Store {
         if check != "ok" {
             return Err(StatusHistoryError::Format("database integrity check").into());
         }
-        {
-            // One consistent snapshot while another configured process writes.
-            let tx = conn.transaction()?;
-            let expected = meta_read(&tx, id)?;
-            let mut actual = Counters::default();
-            let mut statement=tx.prepare("SELECT identity,observation FROM prudent_status_buckets ORDER BY identity LIMIT 1025")?;
-            let mut rows = statement.query([])?;
-            while let Some(row) = rows.next()? {
-                if actual.count >= MAX_TRACKED_STATUS_BUCKETS {
-                    return Err(StatusError::HistoryFull);
-                }
-                let identity = blob(row, 0, MAX_HISTORY_KEY_BYTES)?;
-                let bytes = blob(row, 1, MAX_HISTORY_RECORD_BYTES)?;
-                let old = Observation::decode(&bytes, pins)?;
-                if identity != old.identity() {
-                    return Err(StatusHistoryError::Format("record identity binding").into());
-                }
-                actual.count += 1;
-                actual.bytes += old.bits.as_bytes().len();
-                actual.time_floor = actual.time_floor.max(old.observed_at);
-                if actual.bytes > MAX_STATUS_HISTORY_BYTES {
-                    return Err(StatusError::HistoryFull);
-                }
-            }
-            if actual != expected {
-                return Err(StatusHistoryError::Format("history accounting or time floor").into());
-            }
-            drop(rows);
-            drop(statement);
-            tx.commit()?;
-        }
+        verify_snapshot(&mut conn, id, pins, None)?;
         Ok(Self {
             connection: conn,
             id,
@@ -455,5 +499,35 @@ impl Store {
             return Err(sql_error(error));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_snapshot_header_matches_dcbor_at_row_count_boundaries() {
+        let id = StatusHistoryId::new([0x51; 32]).unwrap();
+        for count in [0, 23, 24, 255, 256, MAX_TRACKED_STATUS_BUCKETS] {
+            let meta = Counters {
+                count,
+                ..Counters::default()
+            };
+            // Each dummy row encodes as a single zero byte. This checks the
+            // header against the canonical encoder without constructing records.
+            let encoded = CBOR::from(vec![
+                CBOR::from(ByteString::from(meta_encode(id, meta).as_slice())),
+                CBOR::from(vec![CBOR::from(0u64); count]),
+            ])
+            .to_cbor_data();
+            let mut header = Sha256::new();
+            hash_snapshot_header(&mut header, id, meta);
+            assert_eq!(
+                header.finalize(),
+                Sha256::digest(&encoded[..encoded.len() - count]),
+                "array header at {count} rows",
+            );
+        }
     }
 }

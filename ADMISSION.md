@@ -501,34 +501,33 @@ Who can issue X-Site TCs within a Site, what review is required, how disputes re
 
 ### 6.1 OpenID4VCI Pre-Authorized Code Flow (primary)
 
-Member enrolment uses **OpenID for Verifiable Credential Issuance** (OID4VCI v1.0, Final per OIDF January 2025) in a Prudent-specific Pre-Authorized Code Flow with Prudent CBOR credentials:
+Member enrolment uses a Prudent-specific OpenID for Verifiable Credential
+Issuance pre-authorized code flow.
 
-```
-1. Site admin authorizes a new member (out of band — admin already knows them).
-2. Site generates a Credential Offer:
-   {
-     "credential_issuer": "https://site.example",
-     "credential_configuration_ids": ["MeshMembershipCredential"],
-     "grants": {
-       "urn:ietf:params:oauth:grant-type:pre-authorized_code": {
-         "pre-authorized_code": <32-byte random>,
-         "tx_code": { "length": 6, "input_mode": "numeric" }  // optional PIN
-       }
-     }
-   }
-3. Site encodes the Credential Offer as a URL-safe QR code or short URL.
-4. Member's device opens the QR/URL, fetches issuer metadata from
-   https://site.example/.well-known/openid-credential-issuer
-5. Member generates the hybrid keypair locally on device (Ed25519 + ML-DSA-44 signing;
-   X25519 + ML-KEM-768 KEM). Private keys never leave the device.
-6. Member POSTs a Credential Request including:
-   - Pre-authorized code (from step 2)
-   - tx_code (PIN, if required)
-   - Proof of key possession: COSE_Sign1 over the credential request, signed with member's
-     hybrid signing key
-7. Site validates the proof, signs the VC per §3.2/§4.1, logs its private content
-   commitment per §3.4, and returns the detached logged bundle to the member.
-```
+1. The device creates its hybrid key set locally and retains its private keys.
+   A Site witness verifies the person's identity and the device's full four-key
+   thumbprint before authorizing the credential.
+2. The Site creates a credential offer bound to that thumbprint, the approved
+   scopes, status slot and credential window. The offer carries the approved
+   HTTPS issuer, the `MeshMembershipCredential` configuration, and a
+   single-use 32-byte random pre-authorized code. If the Site requires a PIN,
+   the offer carries its input format and the witness shares the PIN separately.
+3. The wallet presents the pre-authorized code and any required PIN to
+   `/token`. A valid exchange consumes the code and returns a single-use
+   bearer token and challenge.
+4. The wallet presents the token and its four public keys to `/credential`,
+   with an Ed25519 COSE_Sign1 proof over the issuer DID and token challenge.
+   The issuer compares the full thumbprint with the witnessed binding.
+5. The issuer signs the credential per §3.2 and §4.1, commits it to the
+   content-bound log per §3.4, and returns the detached logged bundle.
+
+One issuer clock sets and checks the offer, bearer token and challenge
+deadlines. Offers default to ten minutes and tokens and challenges to five
+minutes. The witnessed credential deadline can shorten either interval.
+Equality with the expiry denies use. The token response reports the
+remaining lifetime in whole seconds. The issuer rechecks time around
+reservation, consumption and logged credential release.
+[Enrollment deadlines](decisions/ADR-0160-enrollment-deadlines.md)
 
 **Interoperability scope.** The current enrollment API uses Prudent-specific credential and COSE proof formats. Standard COSE signature verification does not establish OID4VCI conformance or compatibility with existing wallets; those require separate profile mapping and independent integration evidence.
 
@@ -832,8 +831,15 @@ Its canonical payload includes the officer signatures and excludes
 `site_root_sig`. Verification requires the inline Site root countersignature
 and the officer quorum. The two signature roles sign their tagged bytes
 directly, as specified by [ADR-0143](decisions/ADR-0143-disaster-signing-inputs.md).
-Officer identifiers and Ed25519 public keys are listed in the Site's
-`DisasterOfficerSet` service entry (§9).
+The verifier recomputes the subject thumbprint from the authorized four
+public keys. Each officer signature must come from a distinct identifier in
+the issuing Site's `DisasterOfficerSet` service entry (§9). The roster must
+assign a different Ed25519 public key to each officer. The full current-time
+interval must fit within the authorization's half-open window and each signing
+officer's inclusive window. The issuer samples time before the local audit
+append and again before returning the signed authorization. The verifier
+resamples before returning the claim. A loss of time evidence after the append
+leaves the committed record available for reconciliation and prevents release.
 
 **Local append-only log structure:**
 
@@ -852,6 +858,13 @@ DisasterLogEntry = {
 
 Genesis entry (`seq: 0`) has `prev_hash = SHA-256("disaster-log-v1-genesis")`. Subsequent entries chain by hash. The Site root signs every entry in addition to officer co-signatures on issuance entries.
 
+Sites can persist one signed round in the protected SQLite store provided by
+the `durable-status` feature. On restart the store verifies its signed records
+and checks the independently retained prefix before permitting new appends.
+Operators retain the prefix fingerprint outside the backup of the log itself.
+[ADR-0167](decisions/ADR-0167-durable-disaster-log.md) specifies the floor and
+storage contract.
+
 **Retroactive Rekor submission envelope:**
 
 When connectivity recovers, the Site bundles the disaster log for submission:
@@ -869,7 +882,13 @@ DisasterBatch = {
 }
 ```
 
-The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate all retained original signatures and the hash chain. This is audit inclusion, not renewal or retrospective authorization of an issuance. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
+The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate the original entry signatures and the hash chain. A batch starts with one open record and ends with one close record, both with empty payloads. The timestamps must be nondecreasing. Each intervening entry must contain a canonical, Site-countersigned authorization with a unique issuance ID, the same Site and round, and a record timestamp within the authorization window. Officer changes require a separate round until roster history can be authenticated. Audit inclusion leaves credential validity and issuance authority subject to the original authorization checks. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
+
+An auditor reconciling against retained records pins the expected Site,
+round, and nonempty prefix fingerprint. A validly logged competing history
+fails reconciliation if its original signed records differ within that
+prefix. Both bounds of the decision interval must support the completed
+round and the freshness of the checkpoint that authenticates it.
 
 ### 8.5 What we explicitly do not promise
 

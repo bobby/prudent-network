@@ -2,25 +2,37 @@
 
 use std::{
     fs,
+    io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
     time::Duration,
 };
 
+use axum::{response::IntoResponse as _, routing::get, Router};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use flate2::{write::GzEncoder, Compression};
 use prudent_admission::{
     issuer::oid4vci::{
         wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
         PRE_AUTHORIZED_CODE_GRANT,
     },
     transparency::{verify_signed_checkpoint, PinnedContentLog},
+    verifier::{
+        admission_snapshot::{AdmissionSnapshot, SnapshotBucket, ADMISSION_SNAPSHOT_VERSION},
+        StatusHistory, StatusHistoryId,
+    },
 };
 use prudent_core::{
-    codec::CosePurpose,
+    clock::{Clock, SystemClock},
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{DidUri, MemberVC},
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
+    status_list::StatusListBucket,
     transparency::LoggedEnvelope44,
 };
 use reqwest::StatusCode;
@@ -31,6 +43,14 @@ use tokio::{
     net::TcpListener,
 };
 
+#[path = "support/local_tls.rs"]
+mod local_tls;
+
+#[cfg(target_os = "linux")]
+#[path = "support/roughtime.rs"]
+mod roughtime;
+
+const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
 const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
 
@@ -42,15 +62,23 @@ impl Drop for Server {
     }
 }
 
+fn launch(root: &Path, expected: Option<&str>) -> Server {
+    let mut command = Command::new(BIN);
+    command
+        .args(["serve", "--config"])
+        .arg(root.join("config.toml"));
+    if let Some(expected) = expected {
+        command.args(["--expected-state-fingerprint", expected]);
+    }
+    Server(command.stdin(Stdio::null()).spawn().expect("start service"))
+}
+
 async fn start(root: &Path) -> Server {
-    let mut server = Server(
-        Command::new(BIN)
-            .args(["serve", "--config"])
-            .arg(root.join("config.toml"))
-            .stdin(Stdio::null())
-            .spawn()
-            .expect("start service"),
-    );
+    start_checked(root, None).await
+}
+
+async fn start_checked(root: &Path, expected: Option<&str>) -> Server {
+    let mut server = launch(root, expected);
     tokio::time::timeout(Duration::from_secs(10), async {
         while !root.join("wallet/wallet.sock").exists() || !root.join("private/admin.sock").exists()
         {
@@ -64,6 +92,33 @@ async fn start(root: &Path) -> Server {
     .await
     .expect("issuer startup");
     server
+}
+
+fn state_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Output {
+    let mut command = Command::new(BIN);
+    command
+        .args(["enrollment-state-fingerprint", "--config"])
+        .arg(root.join("config.toml"));
+    if let Some(expected) = expected {
+        command.args(["--expected", expected]);
+    }
+    command.output().expect("read enrollment state fingerprint")
+}
+
+async fn require_restore_refusal(root: &Path, expected: &str) {
+    let mut rejected = launch(root, Some(expected));
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exit) = rejected.0.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the enrollment service must decline to start with older state");
+    assert!(!exit.success());
+    assert!(!root.join("wallet/wallet.sock").exists() && !root.join("private/admin.sock").exists());
 }
 
 fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process::Output {
@@ -93,6 +148,58 @@ fn unix_client(path: &Path) -> reqwest::Client {
         .expect("Unix client")
 }
 
+fn publish_status(
+    path: &Path,
+    issuer: &DidUri,
+    key: &ed25519_dalek::SigningKey,
+    generation: u64,
+    bits: u8,
+    frozen: bool,
+) {
+    let issued_at = SystemClock.now_ms();
+    let envelope = sign_status(STATUS_URL, issuer, key, generation, bits, frozen, issued_at);
+    let snapshot = AdmissionSnapshot {
+        version: ADMISSION_SNAPSHOT_VERSION,
+        log_id: [0x31; 32],
+        captured_at_ms: issued_at,
+        buckets: vec![SnapshotBucket {
+            url: STATUS_URL.into(),
+            envelope_bytes: envelope,
+        }],
+    };
+    let temporary = path.with_extension("next");
+    fs::write(&temporary, snapshot.encode()).expect("new fixture publication");
+    fs::rename(temporary, path).expect("publish fixture status atomically");
+}
+
+fn sign_status(
+    url: &str,
+    issuer: &DidUri,
+    key: &ed25519_dalek::SigningKey,
+    generation: u64,
+    bits: u8,
+    frozen: bool,
+    issued_at: u64,
+) -> Vec<u8> {
+    let mut compressed = GzEncoder::new(Vec::new(), Compression::default());
+    compressed.write_all(&[bits]).expect("fixture status byte");
+    let bucket = StatusListBucket {
+        bucket: 0,
+        bucket_url: url.into(),
+        issuer_did: issuer.clone(),
+        size: 8,
+        frozen,
+        issued_at,
+        valid_until: issued_at + 600_000,
+        generation,
+        bitstring: compressed.finish().expect("compressed status"),
+    };
+    Ed25519Envelope::sign(bucket.encode_payload(), CosePurpose::StatusBucket, key)
+        .expect("signed status")
+        .encode()
+        .expect("encoded status")
+}
+
 #[tokio::test]
 async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let directory = tempfile::tempdir().expect("fixture directory");
@@ -106,6 +213,19 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let (issuer_public, issuer_keys) = derive_keyset_from_seed([0xdb; 32]);
     let issuer_public = KeySetBytes::from(&issuer_public);
     write_keyset(&root.join("keys"), &issuer_keys).expect("save synthetic Site keys");
+    let status_path = root.join("status.cbor");
+    let history_id = StatusHistoryId::new([0xd1; 32]).expect("status history ID");
+    StatusHistory::initialize(&root.join("status.sqlite"), history_id)
+        .expect("initialize protected status history");
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        1,
+        0b0010_0000,
+        false,
+    );
+    let initial_snapshot = fs::read(&status_path).expect("original publication");
     let (_, device_keys) = derive_keyset_from_seed([0xdc; 32]);
     let enrollment = DeviceEnrollment::new(&did, &device_keys);
     let thumbprint = enrollment.thumbprint().expect("device thumbprint");
@@ -134,63 +254,82 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let key = signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
     let pin = PinnedContentLog::new(ORIGIN.into(), key.clone()).expect("log pin");
     let log_id = pin.id();
+    let log_status = status_path.clone();
+    let displaced_status = root.join("displaced-status.cbor");
+    let log_displaced_status = displaced_status.clone();
     let log_task = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("log connection");
-        let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
-        let mut headers = Vec::new();
-        while !headers.ends_with(b"\r\n\r\n") {
-            assert!(headers.len() < 8192);
-            headers.push(stream.read_u8().await.expect("HTTP headers"));
-        }
-        let headers = str::from_utf8(&headers).expect("header text");
-        assert!(headers.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
-        let length = headers
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length: "))
-            .expect("length header")
-            .parse::<usize>()
-            .expect("length");
-        assert!(length < 4096);
-        let mut request = vec![0; length];
-        stream.read_exact(&mut request).await.expect("log request");
-        let payload: Value = serde_json::from_slice(&request).expect("public log request");
-        let anchor = &payload["hashedRekordRequestV002"];
-        assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
-        let canonical_entry = json!({
-            "apiVersion": "0.0.2",
-            "kind": "hashedrekord",
-            "spec": {"hashedRekordV002": {
-                "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
-                "signature": anchor["signature"],
-            }},
-        });
-        let mut leaf = Sha256::new();
-        leaf.update([0]);
-        leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
-        let leaf = leaf.finalize();
-        let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
-        let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
         let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
-        note.add_sigs(&[&signer]).expect("signed checkpoint");
-        let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
-        let body = serde_json::to_vec(&json!({
+        let mut previous_request = None;
+        let mut checked_note = None;
+        for attempt in 0..2 {
+            let (stream, _) = listener.accept().await.expect("log connection");
+            let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                assert!(headers.len() < 8192);
+                headers.push(stream.read_u8().await.expect("HTTP headers"));
+            }
+            let headers = str::from_utf8(&headers).expect("header text");
+            assert!(headers.starts_with("POST /api/v2/log/entries HTTP/1.1\r\n"));
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("length header")
+                .parse::<usize>()
+                .expect("length");
+            assert!(length < 4096);
+            let mut request = vec![0; length];
+            stream.read_exact(&mut request).await.expect("log request");
+            if let Some(previous) = &previous_request {
+                assert_eq!(
+                    previous, &request,
+                    "retry must log the same credential commitment"
+                );
+            }
+            let payload: Value = serde_json::from_slice(&request).expect("public log request");
+            previous_request = Some(request);
+            let anchor = &payload["hashedRekordRequestV002"];
+            assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
+            let canonical_entry = json!({
+                "apiVersion": "0.0.2",
+                "kind": "hashedrekord",
+                "spec": {"hashedRekordV002": {
+                    "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
+                    "signature": anchor["signature"],
+                }},
+            });
+            let mut leaf = Sha256::new();
+            leaf.update([0]);
+            leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
+            let leaf = leaf.finalize();
+            let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
+            let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
+            note.add_sigs(&[&signer]).expect("signed checkpoint");
+            let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
+            let body = serde_json::to_vec(&json!({
             "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
             "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
             "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
         })).expect("log response JSON");
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
+            if attempt == 0 {
+                fs::rename(&log_status, &log_displaced_status)
+                    .expect("isolate status during logging");
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .as_bytes(),
                 )
-                .as_bytes(),
-            )
-            .await
-            .expect("response headers");
-        stream.write_all(&body).await.expect("log response");
-        stream.shutdown().await.expect("close log response");
-        note
+                .await
+                .expect("response headers");
+            stream.write_all(&body).await.expect("log response");
+            stream.shutdown().await.expect("close log response");
+            checked_note = Some(note);
+        }
+        checked_note.expect("logged checkpoint")
     });
     fs::write(
         root.join("config.toml"),
@@ -207,12 +346,16 @@ member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
 status_capacity = 8
+status_snapshot = "{root}/status.cbor"
+status_history = "{root}/status.sqlite"
+status_history_id = "{history_id}"
 log_submit_url = "https://{address}/api/v2/log/entries"
 log_tls_root_der = "{root}/log.der"
 log_origin = "{ORIGIN}"
 log_verifier_key = "{key}"
 "#,
-            root = root.display()
+            root = root.display(),
+            history_id = hex::encode(history_id.as_bytes())
         ),
     )
     .expect("issuer configuration");
@@ -220,6 +363,65 @@ log_verifier_key = "{key}"
     let service = start(root).await;
     let wallet_path = root.join("wallet/wallet.sock");
     let admin_path = root.join("private/admin.sock");
+    let inspect = || {
+        let output = Command::new(BIN)
+            .args(["status-history-inspect", "--config"])
+            .arg(root.join("config.toml"))
+            .output()
+            .expect("inspect retained issuer observation");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    assert_eq!(inspect(), Value::Null);
+    let in_use = state_fingerprint(root, None);
+    assert!(!in_use.status.success() && in_use.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&in_use.stderr).contains("slot namespace is already in use"));
+
+    let competing_wallet = root.join("wallet/other-wallet.sock");
+    let competing_admin = root.join("private/other-admin.sock");
+    let competing_config = root.join("other-config.toml");
+    let config = fs::read_to_string(root.join("config.toml")).unwrap();
+    fs::write(
+        &competing_config,
+        config
+            .replace("wallet/wallet.sock", "wallet/other-wallet.sock")
+            .replace("private/admin.sock", "private/other-admin.sock"),
+    )
+    .unwrap();
+    let mut competitor = Server(
+        Command::new(BIN)
+            .args(["serve", "--config"])
+            .arg(competing_config)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let exit = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(exit) = competitor.0.try_wait().unwrap() {
+                break exit;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the competing service must refuse the occupied slot namespace");
+    assert!(!exit.success() && !competing_wallet.exists() && !competing_admin.exists());
+    let mut error = String::new();
+    competitor
+        .0
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut error)
+        .unwrap();
+    assert!(error.contains("slot namespace is already in use"));
+
     assert_eq!(
         fs::metadata(&wallet_path).unwrap().permissions().mode() & 0o777,
         0o660
@@ -251,6 +453,15 @@ log_verifier_key = "{key}"
     let rejected = run_offer(root, &device_hex, 8, "out-of-range.json");
     assert!(!rejected.status.success());
     assert!(!root.join("private/out-of-range.json").exists());
+    let revoked_offer = run_offer(root, &device_hex, 2, "revoked.json");
+    assert!(!revoked_offer.status.success());
+    assert!(String::from_utf8_lossy(&revoked_offer.stderr).contains("HTTP 409"));
+    fs::rename(&status_path, &displaced_status).expect("isolate status before offer");
+    let missing_offer = run_offer(root, &device_hex, 3, "missing-status.json");
+    assert!(!missing_offer.status.success());
+    assert!(String::from_utf8_lossy(&missing_offer.stderr).contains("HTTP 503"));
+    assert!(!root.join("private/missing-status.json").exists());
+    fs::rename(&displaced_status, &status_path).expect("restore current status");
     let output = run_offer(root, &device_hex, 3, "offer.json");
     assert!(
         output.status.success(),
@@ -265,6 +476,10 @@ log_verifier_key = "{key}"
     let offer: CredentialOffer =
         serde_json::from_slice(&fs::read(offer_path).unwrap()).expect("offer JSON");
     assert_eq!(offer.credential_issuer, "https://site.example/enroll/");
+    let observation = inspect();
+    assert_eq!(observation["generation"], 1);
+    assert!(observation.get("bits").is_none());
+    assert!(observation.get("bucket_url").is_none());
     let code = offer.grants.pre_authorized_code.pre_authorized_code;
     let token_response = || {
         wallet
@@ -274,6 +489,17 @@ log_verifier_key = "{key}"
                 "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={code}&tx_code=174091"
             ))
     };
+    fs::rename(&status_path, &displaced_status).expect("isolate status before token exchange");
+    assert_eq!(
+        inspect(),
+        observation,
+        "inspection must work with the source unavailable"
+    );
+    assert_eq!(
+        token_response().send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    fs::rename(&displaced_status, &status_path).expect("restore status for same offer");
     let result = token_response().send().await.expect("token response");
     assert_eq!(result.status(), StatusCode::OK);
     let token: TokenResponse =
@@ -285,11 +511,22 @@ log_verifier_key = "{key}"
     let proof = enrollment
         .credential_request(&token.c_nonce)
         .expect("device proof");
-    let result = wallet
-        .post("http://localhost/credential")
-        .bearer_auth(&token.access_token)
-        .header("content-type", "application/json")
-        .body(serde_json::to_vec(&proof).unwrap())
+    let credential_response = || {
+        wallet
+            .post("http://localhost/credential")
+            .bearer_auth(&token.access_token)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&proof).unwrap())
+    };
+    let withheld = credential_response()
+        .send()
+        .await
+        .expect("withheld response");
+    assert_eq!(withheld.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let error: Value = serde_json::from_slice(&withheld.bytes().await.unwrap()).unwrap();
+    assert_eq!(error, json!({"error": "temporarily_unavailable"}));
+    fs::rename(&displaced_status, &status_path).expect("restore status for same proof");
+    let result = credential_response()
         .send()
         .await
         .expect("credential response");
@@ -329,9 +566,520 @@ log_verifier_key = "{key}"
     drop(service);
     fs::remove_file(wallet_path).expect("clear stopped fixture socket");
     fs::remove_file(admin_path).expect("clear stopped fixture socket");
-    let _restarted = start(root).await;
+    let database = root.join("status.sqlite");
+    let older_database = root.join("older-status.sqlite");
+    let history = rusqlite::Connection::open(&database).unwrap();
+    let busy: i32 = history
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    drop(history);
+    fs::copy(&database, &older_database).expect("retain the older consistent history");
+    let restarted = start(root).await;
     let duplicate = run_offer(root, &device_hex, 3, "duplicate.json");
     assert!(!duplicate.status.success());
     assert!(String::from_utf8_lossy(&duplicate.stderr).contains("HTTP 409"));
     assert!(!root.join("private/duplicate.json").exists());
+
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        2,
+        0b0010_0000,
+        true,
+    );
+    let frozen = run_offer(root, &device_hex, 4, "frozen.json");
+    assert!(!frozen.status.success());
+    assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
+
+    drop(restarted);
+    fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
+    fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
+    let approved = state_fingerprint(root, None);
+    assert!(approved.status.success());
+    let approved = std::str::from_utf8(&approved.stdout).unwrap().trim();
+    assert_eq!(hex::decode(approved).unwrap().len(), 32);
+    let config_path = root.join("config.toml");
+    let config = fs::read_to_string(&config_path).unwrap();
+    let restored = config.replace(database.to_str().unwrap(), older_database.to_str().unwrap());
+    assert_ne!(config, restored);
+    fs::write(&config_path, restored).unwrap();
+    let old = state_fingerprint(root, None);
+    assert!(old.status.success(), "the old database is valid on its own");
+    assert_ne!(std::str::from_utf8(&old.stdout).unwrap().trim(), approved);
+    let rejected = state_fingerprint(root, Some(approved));
+    assert!(!rejected.status.success() && rejected.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&rejected.stderr).contains("independently retained fingerprint")
+    );
+
+    require_restore_refusal(root, approved).await;
+    fs::write(&config_path, config).unwrap();
+
+    let namespace = fs::read_dir(root.join("slots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let reservation = namespace.join("3");
+    let retained_reservation = root.join("private/slot-3");
+    assert!(reservation.is_file(), "the witnessed offer reserved slot 3");
+    fs::rename(&reservation, &retained_reservation).unwrap();
+    let older = state_fingerprint(root, None);
+    assert!(
+        older.status.success(),
+        "the earlier reservation set is valid on its own"
+    );
+    assert_ne!(std::str::from_utf8(&older.stdout).unwrap().trim(), approved);
+    require_restore_refusal(root, approved).await;
+    fs::rename(&retained_reservation, &reservation).unwrap();
+    let alias = namespace.join("03");
+    fs::write(&alias, []).unwrap();
+    let malformed = state_fingerprint(root, None);
+    assert!(!malformed.status.success());
+    assert!(
+        String::from_utf8_lossy(&malformed.stderr).contains("invalid enrollment slot reservation")
+    );
+    fs::remove_file(alias).unwrap();
+    assert!(state_fingerprint(root, Some(approved)).status.success());
+    fs::write(&status_path, initial_snapshot).expect("put older signed status back");
+    let _restored = start_checked(root, Some(approved)).await;
+    let rollback = run_offer(root, &device_hex, 4, "roll-back.json");
+    assert!(!rollback.status.success());
+    assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_service_refreshes_status_independently_and_retains_it_during_outage() {
+    exercise_online_status(false).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_service_requires_fresh_authenticated_time_after_expiry_and_restart() {
+    exercise_online_status(true).await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expired_time() {
+    use prudent_admission::local_time::{load_operator_time, OPERATOR_TIME_PATH};
+
+    let sources = roughtime::TimeServers::start().await;
+    let directory = tempfile::tempdir().expect("private receiver directory");
+    let config = directory.path().join("time.toml");
+    let socket = directory.path().join("time.sock");
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&config, sources.config()).unwrap();
+    sources.set_available(false);
+    let mut service = Server(
+        Command::new(BIN)
+            .arg("serve-time")
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .expect("start time-only service"),
+    );
+    let client = unix_client(&socket);
+    let endpoint = format!("http://localhost{OPERATOR_TIME_PATH}");
+    let unavailable = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(response) = client.get(&endpoint).send().await {
+                break response;
+            }
+            assert!(
+                service.0.try_wait().unwrap().is_none(),
+                "time service exited"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("time-only service starts without upstream time");
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for route in ["offer", "token", "credential"] {
+        let response = client
+            .post(format!("http://localhost/{route}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    sources.set_available(true);
+    let imported = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(clock) = load_operator_time(&socket).await {
+                break clock;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("receiver obtains the first authenticated observation");
+    sources.set_available(false);
+    assert!(
+        imported.sample().is_ok(),
+        "retained observation still usable"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        imported.sample().is_err(),
+        "importing time cannot reset its age"
+    );
+    assert_eq!(
+        client.get(&endpoint).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_guard_notifies_only_while_time_has_shutdown_margin() {
+    use prudent_admission::local_time::load_operator_time;
+    use tokio::net::UnixDatagram;
+
+    let sources = roughtime::TimeServers::start().await;
+    let directory = tempfile::tempdir().expect("private receiver directory");
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let config = directory.path().join("time.toml");
+    let socket = directory.path().join("time.sock");
+    fs::write(&config, sources.config().replace("3500", "5500")).unwrap();
+    let _time = Server(
+        Command::new(BIN)
+            .args(["serve-time", "--config"])
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .unwrap(),
+    );
+    let spawn_guard = |notify: &Path| {
+        Server(
+            Command::new(BIN)
+                .arg("guard-receiver-time")
+                .arg("--socket")
+                .arg(&socket)
+                .env("NOTIFY_SOCKET", notify)
+                .spawn()
+                .unwrap(),
+        )
+    };
+    let notify = directory.path().join("notify-first.sock");
+    let reader = UnixDatagram::bind(&notify).unwrap();
+    let mut guard = spawn_guard(&notify);
+    let mut message = [0; 32];
+    let size = tokio::time::timeout(Duration::from_secs(6), reader.recv(&mut message))
+        .await
+        .expect("guard confirms startup")
+        .unwrap();
+    assert_eq!(&message[..size], b"READY=1");
+    let original = load_operator_time(&socket).await.unwrap();
+    sources.set_available(false);
+    let size = tokio::time::timeout(Duration::from_secs(1), reader.recv(&mut message))
+        .await
+        .expect("usable holdover keeps the guard running")
+        .unwrap();
+    assert_eq!(&message[..size], b"WATCHDOG=1");
+    let status = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if let Some(status) = guard.0.try_wait().unwrap() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("guard stops before the original time authority ends");
+    assert!(!status.success());
+    assert!(
+        original.sample().is_ok(),
+        "the stop margin preserves time to shut down"
+    );
+
+    let notify = directory.path().join("notify-restart.sock");
+    let reader = UnixDatagram::bind(&notify).unwrap();
+    let _guard = spawn_guard(&notify);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), reader.recv(&mut message))
+            .await
+            .is_err()
+    );
+    sources.set_available(true);
+    let size = tokio::time::timeout(Duration::from_secs(6), reader.recv(&mut message))
+        .await
+        .expect("restart waits for a fresh observation")
+        .unwrap();
+    assert_eq!(&message[..size], b"READY=1");
+}
+
+async fn exercise_online_status(use_authenticated_time: bool) {
+    #[cfg(target_os = "linux")]
+    let time_servers = if use_authenticated_time {
+        Some(roughtime::TimeServers::start().await)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let time_config = time_servers.as_ref().map(roughtime::TimeServers::config);
+    #[cfg(not(target_os = "linux"))]
+    let time_config: Option<String> = None;
+    let continuity_config = if time_config.is_some() {
+        ""
+    } else {
+        "max_clock_deviation_ms = 1000"
+    };
+    let directory = tempfile::tempdir().expect("fixture directory");
+    let root = directory.path();
+    for name in ["private", "wallet", "slots", "keys"] {
+        let path = root.join(name);
+        fs::create_dir(&path).expect("fixture directory");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).expect("private directory");
+    }
+    let issuer = DidUri::new("did:web:site.example").expect("issuer DID");
+    let (_, keys) = derive_keyset_from_seed([0xdb; 32]);
+    write_keyset(&root.join("keys"), &keys).expect("save fixture Site keys");
+    let history_id = StatusHistoryId::new([0xda; 32]).expect("history identifier");
+    StatusHistory::initialize(&root.join("status.sqlite"), history_id).expect("status history");
+    let (device, _) = derive_keyset_from_seed([0xdc; 32]);
+    let thumbprint = hex::encode(device.thumbprint().0);
+    fs::write(
+        root.join("private/pin"),
+        "174091
+",
+    )
+    .expect("fixture PIN");
+
+    let tcp = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("status listener");
+    let address = tcp.local_addr().expect("status address");
+    let status_url = format!("https://{address}/status/0.cbor");
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()])
+        .expect("status TLS certificate");
+    fs::write(root.join("tls.der"), certificate.cert.der()).expect("configured TLS root");
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("protocols")
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
+    )
+    .expect("status TLS server");
+    let body = Arc::new(Mutex::new(None::<Vec<u8>>));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let replies = body.clone();
+    let observed = requests.clone();
+    let router = Router::new().route(
+        "/status/0.cbor",
+        get(move || {
+            let body = replies.lock().expect("fixture response").clone();
+            observed.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match body {
+                    Some(bytes) => (StatusCode::OK, bytes).into_response(),
+                    None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }
+        }),
+    );
+    let listener = local_tls::LocalTls {
+        tcp,
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    };
+    let status_task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("fixture publisher");
+    });
+
+    let log_key = ed25519_dalek::SigningKey::from_bytes(&[0xdd; 32]);
+    let name = signed_note::KeyName::new(ORIGIN.to_owned()).expect("log name");
+    let log_pin = signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
+    fs::write(
+        root.join("config.toml"),
+        format!(
+            r#"
+issuer_did = "did:web:site.example"
+issuer_url = "https://site.example/enroll/"
+site_keys = "{root}/keys"
+wallet_socket = "{root}/wallet/wallet.sock"
+admin_socket = "{root}/private/admin.sock"
+slot_directory = "{root}/slots"
+member_scope = "mesh.peer"
+member_validity_hours = 24
+status_url = "{status_url}"
+status_bucket = 0
+status_capacity = 8
+status_tls_root_der = "{root}/tls.der"
+{continuity_config}
+status_history = "{root}/status.sqlite"
+status_history_id = "{history_id}"
+log_submit_url = "https://{address}/api/v2/log/entries"
+log_tls_root_der = "{root}/tls.der"
+log_origin = "{ORIGIN}"
+log_verifier_key = "{log_pin}"
+{time_config}
+"#,
+            root = root.display(),
+            history_id = hex::encode(history_id.as_bytes()),
+            time_config = time_config.as_deref().unwrap_or(""),
+        ),
+    )
+    .expect("issuer configuration");
+
+    let wait_for_requests = |expected| {
+        let requests = &requests;
+        async move {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while requests.load(Ordering::SeqCst) < expected {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("background status request");
+        }
+    };
+    let service = start(root).await;
+    if !use_authenticated_time {
+        wait_for_requests(1).await;
+    }
+    let admin = unix_client(&root.join("private/admin.sock"));
+    let submit = |slot: u32| {
+        admin
+            .post("http://localhost/offer")
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(json!({"device": device.thumbprint().0, "status_index": slot}).to_string())
+            .send()
+    };
+    assert_eq!(
+        submit(1).await.expect("cold-start offer").status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    if !use_authenticated_time {
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            1,
+            "offers do not fetch status"
+        );
+    }
+
+    *body.lock().expect("fixture response") = Some(sign_status(
+        &status_url,
+        &issuer,
+        &keys.ed25519,
+        1,
+        0b0001_0000, // Slot 3, with bit 0 at the most significant position.
+        false,
+        SystemClock.now_ms(),
+    ));
+    let offer = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let response = submit(1).await.expect("offer after refresh");
+            if response.status() == StatusCode::OK {
+                let bytes = response.bytes().await.expect("offer body");
+                break serde_json::from_slice::<CredentialOffer>(&bytes).expect("offer document");
+            }
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("background refresh enables the unused slot");
+    assert_eq!(
+        submit(3).await.expect("revoked slot").status(),
+        StatusCode::CONFLICT
+    );
+    if !use_authenticated_time {
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the catalogue request stays independent"
+        );
+    }
+
+    if use_authenticated_time {
+        use prudent_admission::local_time::{load_operator_time, OPERATOR_TIME_PATH};
+        let path = root.join("private/admin.sock");
+        let imported = load_operator_time(&path)
+            .await
+            .expect("operator time from the running service");
+        let observation = imported.sample().unwrap();
+        assert!(observation.earliest_ms() < observation.latest_ms());
+        assert_eq!(
+            unix_client(&root.join("wallet/wallet.sock"))
+                .get(format!("http://localhost{OPERATOR_TIME_PATH}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND,
+        );
+        #[cfg(target_os = "linux")]
+        time_servers.as_ref().unwrap().set_available(false);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(imported.sample().is_err());
+        assert!(load_operator_time(&path).await.is_err());
+        assert_eq!(
+            submit(2).await.expect("offer after holdover").status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        let code = offer.grants.pre_authorized_code.pre_authorized_code;
+        let token = unix_client(&root.join("wallet/wallet.sock"))
+            .post("http://localhost/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!(
+                "grant_type={PRE_AUTHORIZED_CODE_GRANT}&pre-authorized_code={code}"
+            ))
+            .send()
+            .await
+            .expect("token request after holdover");
+        assert_eq!(token.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+    drop(service);
+    for socket in ["wallet/wallet.sock", "private/admin.sock"] {
+        fs::remove_file(root.join(socket)).expect("remove socket after process exit");
+    }
+    *body.lock().expect("fixture response") = None;
+    let _restarted = start(root).await;
+    #[cfg(target_os = "linux")]
+    if let Some(time_servers) = &time_servers {
+        assert_eq!(
+            submit(2)
+                .await
+                .expect("offer after time-less restart")
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+        );
+        time_servers.set_available(true);
+        tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                let status = submit(2).await.expect("offer after time recovery").status();
+                if status == StatusCode::OK {
+                    break;
+                }
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("authenticated time permits use of retained status");
+    }
+    if !use_authenticated_time {
+        wait_for_requests(3).await;
+        assert!(run_offer(root, &thumbprint, 2, "retained.json")
+            .status
+            .success());
+    }
+    assert_eq!(
+        submit(3).await.expect("retained revocation").status(),
+        StatusCode::CONFLICT
+    );
+    status_task.abort();
 }

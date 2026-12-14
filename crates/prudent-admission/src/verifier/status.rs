@@ -14,7 +14,7 @@ use super::known_status::{
     KnownStatusCeiling, KnownStatusRef, KnownStatusReferences, MAX_KNOWN_STATUS_REFERENCES,
 };
 use super::status_history::{StatusHistory, StatusHistoryError};
-use prudent_core::clock::{DecisionTime, DecisionTimeError};
+use prudent_core::clock::{DecisionTime, DecisionTimeError, TimeInterval};
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, StatusListRef, MAX_BUCKET_URL_LEN};
 use prudent_core::status_list::{DecompressedBucket, StatusListBucket, StatusListBucketError};
@@ -104,7 +104,7 @@ pub enum StatusError {
 /// Trait the verifier consumes to fetch + cache W3C BSL 2025 buckets.
 ///
 /// Implementations choose their own caching strategy. The verifier
-/// calls `fetch` once per `(bucket_url)` per `verify()` call; the
+/// calls `fetch_at_interval` once per bucket URL per verification. The
 /// provider is responsible for any cross-call caching.
 ///
 /// # Implementor contract — MUST verify bucket signature
@@ -145,6 +145,19 @@ pub trait StatusBucketProvider: Send + Sync {
         reference: &StatusListRef,
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError>;
+
+    /// Read a bucket for a bounded clock sample. Providers that record a new
+    /// observation must validate both bounds before committing the observation.
+    fn fetch_at_interval(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
+        let bucket = self.fetch(issuer, reference, now.earliest_ms())?;
+        bucket.validate_at(now.latest_ms())?;
+        Ok(bucket)
+    }
 
     /// Read previously authenticated revocation bits for this precise
     /// bucket, including after the signed interval expires. A clear bit
@@ -198,7 +211,8 @@ pub(crate) enum StatusCheckError {
 pub(crate) struct CheckedStatusBucket {
     issuer: DidUri,
     number: u32,
-    valid_until: u64,
+    pub(crate) valid_until: u64,
+    pub(crate) frozen: bool,
     bits: DecompressedBucket,
 }
 
@@ -208,25 +222,42 @@ impl CheckedStatusBucket {
         issuer: &DidUri,
         reference: &StatusListRef,
         time: &DecisionTime,
-        now_ms: u64,
+        now: TimeInterval,
     ) -> Result<Self, StatusCheckError> {
-        let bucket = provider
-            .fetch(issuer, reference, now_ms)
-            .map_err(|error| match error {
-                StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
-                other => StatusCheckError::Fetch(other),
-            })?;
+        let bucket =
+            provider
+                .fetch_at_interval(issuer, reference, now)
+                .map_err(|error| match error {
+                    StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
+                    other => StatusCheckError::Fetch(other),
+                })?;
         bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
+        let interval = time.interval().map_err(StatusCheckError::Time)?;
         bucket
-            .validate_at(time.now_ms().map_err(StatusCheckError::Time)?)
+            .validate_at(interval.earliest_ms())
             .map_err(StatusCheckError::Bucket)?;
+        if interval.latest_ms() != interval.earliest_ms() {
+            bucket
+                .validate_at(interval.latest_ms())
+                .map_err(StatusCheckError::Bucket)?;
+        }
         let bits = bucket.decompress().map_err(StatusCheckError::Bucket)?;
-        time.check_until(bucket.valid_until)
+        let interval = time
+            .check_interval_until(bucket.valid_until)
             .map_err(StatusCheckError::Time)?;
+        if interval.earliest_ms() < bucket.issued_at {
+            return Err(StatusCheckError::Bucket(
+                StatusListBucketError::NotYetValid {
+                    issued_at: bucket.issued_at,
+                    now: interval.earliest_ms(),
+                },
+            ));
+        }
         Ok(Self {
             issuer: bucket.issuer_did,
             number: bucket.bucket,
             valid_until: bucket.valid_until,
+            frozen: bucket.frozen,
             bits,
         })
     }
@@ -280,8 +311,8 @@ impl<'a> StatusChecks<'a> {
     }
 
     /// Authenticate/inflate once per URL, bind the issuer at every use, then
-    /// query the credential's own bucket and bit. Check signed expiry even for typed
-    /// provider implementations; restart-safe history remains #80.
+    /// query the credential's own bucket and bit. Verify signed expiry again
+    /// after the provider returns and before using its result.
     pub(crate) fn bucket(
         &mut self,
         issuer: &DidUri,
@@ -292,20 +323,15 @@ impl<'a> StatusChecks<'a> {
                 reference.bucket_url.len(),
             )));
         }
-        let now_ms = self
+        let now = self
             .time
-            .check_until(self.valid_until)
+            .check_interval_until(self.valid_until)
             .map_err(StatusCheckError::Time)?;
         let bucket = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let bucket = CheckedStatusBucket::fetch(
-                    self.provider,
-                    issuer,
-                    reference,
-                    &self.time,
-                    now_ms,
-                )?;
+                let bucket =
+                    CheckedStatusBucket::fetch(self.provider, issuer, reference, &self.time, now)?;
                 self.valid_until = self.valid_until.min(bucket.valid_until);
                 entry.insert(bucket)
             }
@@ -535,12 +561,21 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
         reference: &StatusListRef,
         now_ms: u64,
     ) -> Result<StatusListBucket, StatusError> {
+        self.fetch_at_interval(issuer, reference, TimeInterval::at(now_ms))
+    }
+
+    fn fetch_at_interval(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
         if reference.bucket_url.len() > MAX_BUCKET_URL_LEN {
             return Err(StatusError::ReferenceTooLong(reference.bucket_url.len()));
         }
         let envelope = self.inner.fetch_envelope(&reference.bucket_url)?;
         self.history
-            .check_and_observe(envelope, issuer, reference, now_ms)
+            .check_and_observe_interval(envelope, issuer, reference, now)
     }
 }
 

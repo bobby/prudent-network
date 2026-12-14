@@ -1,0 +1,16 @@
+[Unit]
+Description=Publish authenticated time for Prudent Nebula withdrawal reconciliation
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=prudent-nebula-publisher
+Group=prudent-nebula-publisher
+RuntimeDirectory=prudent-nebula-publisher-time
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/prudent-enrollmentd serve-time --config /etc/prudent-nebula-publisher/time.toml --socket /run/prudent-nebula-publisher-time/time.sock
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077

@@ -14,7 +14,7 @@
 ; Invariants checked at decode:
 ;   - 1 <= quorum_N <= quorum_M
 ;   - quorum_M == len(officers)
-;   - officer_id values are unique within the set
+;   - officer_id values and ed25519_pub values are each unique within the set
 
 did_uri = tstr
 epoch_ms = uint .size 8
@@ -31,7 +31,7 @@ disaster_officer_set_claim = {
   "v":          1,
   "type":       "disaster_officer_set",
   "site_did":   did_uri,
-  "officers":   [* officer],
+  "officers":   [1*64 officer],
   "quorum_M":   uint .size 1,
   "quorum_N":   uint .size 1,
   "issued_at":  epoch_ms

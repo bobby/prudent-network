@@ -31,11 +31,12 @@
 
 use std::sync::Arc;
 
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::disaster::{
-    verify_officer_quorum, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet, EntryType,
-    IssuanceTarget, OfficerSig,
+    verify_officer_quorum_interval, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet,
+    EntryType, IssuanceTarget, OfficerSig,
 };
 use prudent_core::identity::SecretKeyBundle;
 
@@ -84,23 +85,28 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         timestamp_ms: u64,
         roughtime_proof: Vec<u8>,
     ) -> Result<u64, DisasterIssuerError> {
-        if self.log.is_round_open() {
-            return Err(DisasterIssuerError::RoundAlreadyOpen);
-        }
-        let secrets = self.site_secrets.clone();
-        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
-            let entry = DisasterLogEntry {
-                seq,
-                prev_hash,
-                round_id,
-                timestamp: timestamp_ms,
-                roughtime_proof: roughtime_proof.clone(),
-                entry_type: EntryType::RoundOpen,
-                payload: vec![],
-            };
-            let envelope = sign_entry_envelope(&entry, &secrets)?;
-            Ok((entry, envelope))
-        })?;
+        let seq = self
+            .log
+            .append_with_links(&mut |seq, prev_hash, previous| {
+                if let Some(previous) = previous {
+                    return Err(if previous.entry_type == EntryType::RoundClose {
+                        DisasterIssuerError::RoundAlreadyClosed
+                    } else {
+                        DisasterIssuerError::RoundAlreadyOpen
+                    });
+                }
+                let entry = DisasterLogEntry {
+                    seq,
+                    prev_hash,
+                    round_id,
+                    timestamp: timestamp_ms,
+                    roughtime_proof: roughtime_proof.clone(),
+                    entry_type: EntryType::RoundOpen,
+                    payload: vec![],
+                };
+                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                Ok((entry, envelope))
+            })?;
         Ok(seq)
     }
 
@@ -108,6 +114,12 @@ impl<L: DisasterLog> DisasterIssuer<L> {
     /// signatures, validate the quorum against the issuer's configured
     /// officer set, then append an `Issuance` log entry whose payload
     /// is the canonical encoding of the authorization.
+    ///
+    /// The log entry uses the earliest bound of the injected decision clock.
+    /// If time expires during the append, the committed audit record remains
+    /// available for reconciliation and the authorization is withheld. The
+    /// error reports its committed sequence to distinguish it from a failed
+    /// append.
     ///
     /// Returns `(authorization, log_seq)`. The caller can then
     /// independently mint a [`prudent_core::credentials::MemberVC`]
@@ -120,17 +132,15 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         issuance_id: [u8; 16],
         target: IssuanceTarget,
         officer_signatures: Vec<OfficerSig>,
-        timestamp_ms: u64,
         roughtime_proof: Vec<u8>,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<(DisasterAuthorization, u64), DisasterIssuerError> {
-        if !self.log.is_round_open() {
-            return Err(DisasterIssuerError::RoundNotOpen);
-        }
         let round_id = self
             .log
-            .current_round_id()
-            .ok_or(DisasterIssuerError::RoundNotOpen)?;
+            .head()?
+            .filter(|entry| entry.entry_type != EntryType::RoundClose)
+            .ok_or(DisasterIssuerError::RoundNotOpen)?
+            .round_id;
         let mut authorization = DisasterAuthorization {
             issuance_id,
             target,
@@ -139,8 +149,13 @@ impl<L: DisasterLog> DisasterIssuer<L> {
             officer_signatures,
             site_root_sig: None,
         };
-        verify_officer_quorum(&authorization, &self.officer_set, now_ms)
+        let now = time.check_interval_until(authorization.target.valid_until)?;
+        if now.earliest_ms() < authorization.target.valid_from {
+            return Err(DisasterIssuerError::AuthorizationNotYetValid);
+        }
+        let deadline = verify_officer_quorum_interval(&authorization, &self.officer_set, now)
             .map_err(DisasterIssuerError::QuorumInvalid)?;
+        time.check_interval_until(deadline)?;
 
         // Per ADMISSION.md §8.4 line 429: after the officer quorum
         // attests, the Site root countersigns the authorization. The
@@ -158,19 +173,36 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         authorization.site_root_sig = Some(hybrid);
 
         let payload = authorization.encode_payload();
-        let secrets = self.site_secrets.clone();
-        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
-            let entry = DisasterLogEntry {
-                seq,
-                prev_hash,
-                round_id,
-                timestamp: timestamp_ms,
-                roughtime_proof: roughtime_proof.clone(),
-                entry_type: EntryType::Issuance,
-                payload: payload.clone(),
-            };
-            let envelope = sign_entry_envelope(&entry, &secrets)?;
-            Ok((entry, envelope))
+        let seq = self
+            .log
+            .append_with_links(&mut |seq, prev_hash, previous| {
+                let previous = previous
+                    .filter(|entry| {
+                        entry.entry_type != EntryType::RoundClose && entry.round_id == round_id
+                    })
+                    .ok_or(DisasterIssuerError::RoundNotOpen)?;
+                let timestamp = time.check_interval_until(deadline)?.earliest_ms();
+                if timestamp < previous.timestamp {
+                    return Err(DisasterIssuerError::RoundClockRegression);
+                }
+                let entry = DisasterLogEntry {
+                    seq,
+                    prev_hash,
+                    round_id,
+                    timestamp,
+                    roughtime_proof: roughtime_proof.clone(),
+                    entry_type: EntryType::Issuance,
+                    payload: payload.clone(),
+                };
+                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                time.check_interval_until(deadline)?;
+                Ok((entry, envelope))
+            })?;
+        time.check_interval_until(deadline).map_err(|source| {
+            DisasterIssuerError::IssuanceRecorded {
+                sequence: seq,
+                source,
+            }
         })?;
         Ok((authorization, seq))
     }
@@ -181,27 +213,27 @@ impl<L: DisasterLog> DisasterIssuer<L> {
         timestamp_ms: u64,
         roughtime_proof: Vec<u8>,
     ) -> Result<u64, DisasterIssuerError> {
-        if !self.log.is_round_open() {
-            return Err(DisasterIssuerError::RoundNotOpen);
-        }
-        let round_id = self
+        let seq = self
             .log
-            .current_round_id()
-            .ok_or(DisasterIssuerError::RoundNotOpen)?;
-        let secrets = self.site_secrets.clone();
-        let seq = self.log.append_with_links(&mut |seq, prev_hash| {
-            let entry = DisasterLogEntry {
-                seq,
-                prev_hash,
-                round_id,
-                timestamp: timestamp_ms,
-                roughtime_proof: roughtime_proof.clone(),
-                entry_type: EntryType::RoundClose,
-                payload: vec![],
-            };
-            let envelope = sign_entry_envelope(&entry, &secrets)?;
-            Ok((entry, envelope))
-        })?;
+            .append_with_links(&mut |seq, prev_hash, previous| {
+                let previous = previous
+                    .filter(|entry| entry.entry_type != EntryType::RoundClose)
+                    .ok_or(DisasterIssuerError::RoundNotOpen)?;
+                if timestamp_ms < previous.timestamp {
+                    return Err(DisasterIssuerError::RoundClockRegression);
+                }
+                let entry = DisasterLogEntry {
+                    seq,
+                    prev_hash,
+                    round_id: previous.round_id,
+                    timestamp: timestamp_ms,
+                    roughtime_proof: roughtime_proof.clone(),
+                    entry_type: EntryType::RoundClose,
+                    payload: vec![],
+                };
+                let envelope = sign_entry_envelope(&entry, &self.site_secrets)?;
+                Ok((entry, envelope))
+            })?;
         Ok(seq)
     }
 }

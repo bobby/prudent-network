@@ -74,7 +74,7 @@ async fn witnessed_offer_redeems_over_http_once() {
         NOW,
         NOW + 60_000,
         Some("184475".into()),
-        NOW,
+        FixedClock::new(NOW).decision(),
     );
     let offer = offer.expect("witnessed offer");
     let witness_code = offer.grants.pre_authorized_code.pre_authorized_code;
@@ -124,6 +124,8 @@ async fn witnessed_offer_redeems_over_http_once() {
     assert_eq!(token.headers()[header::CACHE_CONTROL], "no-store");
     let token: TokenResponse =
         serde_json::from_slice(&token.bytes().await.expect("token body")).expect("token response");
+    assert_eq!(token.expires_in, 60);
+    assert_eq!(token.c_nonce_expires_in, 60);
 
     let credential_post = |body: Vec<u8>| {
         client
@@ -360,7 +362,7 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         NOW,
         NOW + 60_000,
         None,
-        NOW,
+        FixedClock::new(NOW).decision(),
     );
     let offer = offer.expect("witnessed offer");
     let destination = issuer_url.join("/site/token").expect("token URL");
@@ -463,4 +465,121 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
     );
     assert_eq!(log.log.len().expect("entry count"), 1);
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "launches against the independent Go HTTPS fixture"]
+async fn wallet_redeems_go_https_fixture() {
+    use prudent_admission::{
+        issuer::oid4vci::{
+            wallet_https::{WalletHttps, WalletHttpsError},
+            CredentialOffer,
+        },
+        transparency::{MemorySTHCache, STHCache, SignedCheckpoint},
+        verifier::{InMemoryStatusProvider, TrustedRoot, Verifier},
+    };
+    use prudent_core::{capability::Scope, status_list::StatusListBucket};
+    use std::io::Write as _;
+
+    const NOW_MS: u64 = 1_700_500_000_200;
+    const STATUS_URL: &str = "https://test-issuer.example/status/0.cbor";
+    let base = std::env::var("PRUDENT_TEST_GO_ISSUER_URL").expect("Go fixture URL");
+    let cert = std::fs::read(
+        std::env::var_os("PRUDENT_TEST_GO_ISSUER_TLS_DER").expect("Go fixture TLS pin path"),
+    )
+    .expect("Go fixture TLS pin bytes");
+    let offer: CredentialOffer = serde_json::from_value(serde_json::json!({
+        "credential_issuer": base,
+        "credential_configuration_ids": ["MeshMembershipCredential"],
+        "grants": {
+            PRE_AUTHORIZED_CODE_GRANT: {
+                "pre-authorized_code":
+                    std::env::var("PRUDENT_TEST_GO_ISSUER_OFFER").expect("witnessed offer"),
+                "tx_code": {"length": 6, "input_mode": "numeric"}
+            }
+        }
+    }))
+    .expect("wallet offer");
+    let wallet = WalletHttps::new(
+        url::Url::parse(&base).expect("issuer URL"),
+        reqwest::Certificate::from_der(&cert).expect("Go fixture TLS pin"),
+    )
+    .expect("wallet");
+
+    let did = DidUri::new("did:web:test-issuer.example").expect("DID");
+    let (issuer_public, _) = derive_keyset_from_seed([0x10; 32]);
+    let (_, device_keys) = derive_keyset_from_seed([0x20; 32]);
+    let device = DeviceEnrollment::new(&did, &device_keys);
+    let log_id = LogId([0xab; 32]);
+    let expected = include_bytes!("../../../spec/vectors/oid4vci-enrollment/logged-member.cbor");
+    let fixture = LoggedEnvelope44::decode(expected).expect("locked Rust issuer fixture");
+    let checkpoint = fixture.receipt.inclusion.checkpoint;
+    let cache = Arc::new(MemorySTHCache::new());
+    cache
+        .advance(
+            &log_id,
+            SignedCheckpoint {
+                origin: "synthetic".into(),
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
+                note_bytes: Vec::new(),
+                observed_at: NOW_MS / 1_000,
+            },
+        )
+        .expect("pre-provisioned synthetic log floor");
+    let status = Arc::new(InMemoryStatusProvider::new());
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gzip.write_all(&[0]).expect("fixture status bits");
+    status.insert(
+        STATUS_URL,
+        StatusListBucket {
+            bucket: 0,
+            bucket_url: STATUS_URL.into(),
+            issuer_did: did.clone(),
+            size: 8,
+            frozen: false,
+            issued_at: NOW_MS - 200,
+            valid_until: NOW_MS + 60_000,
+            generation: 1,
+            bitstring: gzip.finish().expect("fixture bitstring"),
+        },
+    );
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: did.clone(),
+            root_pubkeys: KeySetBytes::from(&issuer_public),
+        }],
+        status,
+        cache,
+        log_id,
+    );
+
+    assert!(matches!(
+        wallet
+            .request_credential(&device, &offer, Some("234567"))
+            .await,
+        Err(WalletHttpsError::Status(StatusCode::BAD_REQUEST))
+    ));
+    let (wire, verified) = wallet
+        .redeem(
+            &device,
+            &offer,
+            Some("123456"),
+            &verifier,
+            Scope::admission("mesh.peer").expect("required scope"),
+            FixedClock::new(NOW_MS).decision(),
+        )
+        .await
+        .expect("Go-issued credential passes the Rust wallet's admission decision");
+    assert_eq!(wire.encode().expect("encode verified credential"), expected);
+    assert_eq!(
+        verified.claim.subject_pubkey_thumbprint,
+        device.thumbprint().unwrap()
+    );
+    assert!(matches!(
+        wallet
+            .request_credential(&device, &offer, Some("123456"))
+            .await,
+        Err(WalletHttpsError::Status(StatusCode::BAD_REQUEST))
+    ));
 }

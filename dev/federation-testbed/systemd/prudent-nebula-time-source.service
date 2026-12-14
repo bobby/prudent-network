@@ -1,0 +1,14 @@
+[Unit]
+Description=Publish authenticated time on the Nebula receiver host
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=prudent-nebula-time
+RuntimeDirectory=prudent-receiver-time
+RuntimeDirectoryMode=0700
+ExecStart=/usr/local/bin/prudent-enrollmentd serve-time --config /etc/prudent/receiver-time.toml --socket /run/prudent-receiver-time/time.sock
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077

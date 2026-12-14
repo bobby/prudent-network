@@ -41,6 +41,8 @@ use prudent_mesh::daemon::{generate_keys, validate_config, DaemonError};
 
 #[cfg(all(unix, not(madsim)))]
 use prudent_mesh::daemon::run_daemon;
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+use prudent_mesh::daemon::trust_anchors::ExpectedHistoryFingerprints;
 
 #[cfg(all(unix, not(madsim)))]
 #[path = "prudent-meshd/nebula_withdrawals.rs"]
@@ -83,6 +85,34 @@ enum Cmd {
     InitStatusHistory {
         #[arg(long, value_name = "ABSOLUTE_FILE")]
         out: PathBuf,
+    },
+    /// Fingerprint authenticated retained status, optionally comparing it to an independent copy.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    StatusHistoryFingerprint {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+        expected: Option<[u8; 32]>,
+    },
+    /// Read the last authenticated observation for one retained status bucket.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    StatusHistoryInspect {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long)]
+        issuer: String,
+        #[arg(long)]
+        bucket_url: String,
+        #[arg(long)]
+        bucket: u32,
+    },
+    /// Fingerprint the retained checkpoint and ancestry for recovery comparison.
+    #[cfg(feature = "admission-trust")]
+    CheckpointHistoryFingerprint {
+        #[arg(long, value_name = "FILE")]
+        config: PathBuf,
+        #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+        expected: Option<[u8; 32]>,
     },
     /// Initialize the configured history with a trusted checkpoint observation.
     #[cfg(feature = "admission-trust")]
@@ -152,23 +182,7 @@ enum Cmd {
     },
     /// Project a witnessed device's verified admission into a Nebula issuance manifest.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-    ProjectNebulaEnrollment {
-        #[arg(long, value_name = "FILE")]
-        config: PathBuf,
-        #[arg(long, value_name = "FILE")]
-        presentation: PathBuf,
-        /// Full device thumbprint obtained independently during enrollment.
-        #[arg(long, value_name = "HEX32")]
-        witnessed_device: String,
-        #[arg(long, value_name = "HEX32")]
-        deployment: String,
-        #[arg(long, value_name = "PRIVATE_FILE")]
-        withdrawal_record: PathBuf,
-        #[arg(long, value_name = "AUTHORIZATION")]
-        host_key_authorization: PathBuf,
-        #[arg(long, value_name = "NEW_FILE")]
-        out: PathBuf,
-    },
+    ProjectNebulaEnrollment(NebulaProjection),
     /// Check the recorded device for an authenticated withdrawal and spool its marker.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
     ReconcileNebulaWithdrawal {
@@ -189,6 +203,9 @@ enum Cmd {
         check_inventory_roster: bool,
         #[arg(long)]
         spool: PathBuf,
+        /// Refresh only with usable authenticated time from this private socket.
+        #[arg(long, value_name = "SOCKET")]
+        authority_time_socket: Option<PathBuf>,
     },
     /// Sign a local inventory for a configured Nebula deployment.
     #[cfg(all(unix, not(madsim)))]
@@ -220,6 +237,9 @@ enum Cmd {
     Run {
         #[arg(long, value_name = "FILE")]
         config: PathBuf,
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        #[command(flatten)]
+        recovery: RecoveryFingerprints,
     },
     /// Generate a fresh four-algorithm PEM keyset into `--out-dir`.
     /// Files: `{ed25519,mldsa,x25519,mlkem}.pem`, each mode 0600.
@@ -307,12 +327,65 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
+struct NebulaProjection {
+    #[arg(long, value_name = "FILE")]
+    config: PathBuf,
+    #[arg(long, value_name = "FILE")]
+    presentation: PathBuf,
+    /// Full device thumbprint obtained independently during enrollment.
+    #[arg(long, value_name = "HEX32")]
+    witnessed_device: String,
+    #[arg(long, value_name = "HEX32")]
+    deployment: String,
+    #[arg(long, value_name = "PRIVATE_FILE")]
+    withdrawal_record: PathBuf,
+    #[arg(long, value_name = "AUTHORIZATION")]
+    host_key_authorization: PathBuf,
+    #[arg(long, value_name = "NEW_FILE")]
+    out: PathBuf,
+    /// Private enrollment operator socket on this host for authenticated time.
+    #[arg(long, value_name = "SOCKET")]
+    authority_time_socket: Option<PathBuf>,
+    #[command(flatten)]
+    recovery: RecoveryFingerprints,
+}
+
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
+struct RecoveryFingerprints {
+    /// Independently retained fingerprint of the restored status history.
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint, requires = "expected_checkpoint_fingerprint")]
+    expected_status_fingerprint: Option<[u8; 32]>,
+    /// Independently retained fingerprint of the restored checkpoint history.
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint, requires = "expected_status_fingerprint")]
+    expected_checkpoint_fingerprint: Option<[u8; 32]>,
+}
+
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+impl RecoveryFingerprints {
+    fn expected(self) -> Option<ExpectedHistoryFingerprints> {
+        self.expected_status_fingerprint
+            .zip(self.expected_checkpoint_fingerprint)
+            .map(|(status, checkpoint)| ExpectedHistoryFingerprints { status, checkpoint })
+    }
+}
+
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
+}
+
+#[cfg(feature = "admission-trust")]
+fn parse_history_fingerprint(value: &str) -> Result<[u8; 32], &'static str> {
+    let mut digest = [0; 32];
+    hex::decode_to_slice(value, &mut digest)
+        .map_err(|_| "expected a 64-character hexadecimal SHA-256 digest")?;
+    Ok(digest)
 }
 
 fn dispatch(cli: Cli) -> Result<(), DaemonError> {
@@ -363,6 +436,60 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 "initialized status history at {}\nstore_id={id}",
                 out.display()
             );
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::StatusHistoryFingerprint { config, expected } => {
+            use prudent_core::clock::{DecisionTime, SystemClock};
+
+            let config = validate_config(&config)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let digest =
+                prudent_mesh::daemon::trust_anchors::status_history_fingerprint(&config, &time)?;
+            if expected.is_some_and(|expected| expected != digest) {
+                return Err(DaemonError::StatusHistoryFingerprintMismatch);
+            }
+            println!("{}", hex::encode(digest));
+            Ok(())
+        }
+        #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+        Cmd::StatusHistoryInspect {
+            config,
+            issuer,
+            bucket_url,
+            bucket,
+        } => {
+            use prudent_core::{
+                clock::{DecisionTime, SystemClock},
+                credentials::{DidUri, StatusListRef},
+            };
+
+            let config = validate_config(&config)?;
+            let issuer =
+                DidUri::new(&issuer).map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
+            let reference = StatusListRef::new(&bucket_url, bucket, 0)
+                .map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
+            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let summary = prudent_mesh::daemon::trust_anchors::retained_status_summary(
+                &config, &time, &issuer, &reference,
+            )?;
+            println!(
+                "{}",
+                serde_json::to_string(&summary)
+                    .map_err(DaemonError::StatusHistoryInspectionOutput)?
+            );
+            Ok(())
+        }
+        #[cfg(feature = "admission-trust")]
+        Cmd::CheckpointHistoryFingerprint { config, expected } => {
+            use prudent_mesh::daemon::checkpoint;
+
+            let config = validate_config(&config)?;
+            let digest = checkpoint::fingerprint(checkpoint::configured_history(&config)?)?;
+            if expected.is_some_and(|expected| expected != digest) {
+                return Err(DaemonError::CheckpointHistoryFingerprintMismatch);
+            }
+            println!("{}", hex::encode(digest));
             Ok(())
         }
         #[cfg(feature = "admission-trust")]
@@ -458,23 +585,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             out,
         } => nebula_host_key::authorize(&deployment, &member_keys_dir, &nebula_public_key, &out),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-        Cmd::ProjectNebulaEnrollment {
-            config,
-            presentation,
-            witnessed_device,
-            deployment,
-            withdrawal_record,
-            host_key_authorization,
-            out,
-        } => cmd_project_nebula_enrollment(
-            &config,
-            presentation,
-            &witnessed_device,
-            &deployment,
-            &withdrawal_record,
-            &host_key_authorization,
-            &out,
-        ),
+        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(request),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
         Cmd::ReconcileNebulaWithdrawal {
             config,
@@ -483,6 +594,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             records_dir,
             check_inventory_roster,
             spool,
+            authority_time_socket,
         } => {
             use prudent_mesh::daemon::nebula_reconcile::RecordSource;
             let records = match (withdrawal_record, records_dir) {
@@ -500,6 +612,7 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 records,
                 check_inventory_roster,
                 spool,
+                authority_time_socket,
             )
         }
         #[cfg(all(unix, not(madsim)))]
@@ -516,7 +629,15 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             deployment,
             publisher,
         } => nebula_withdrawals::verify(&snapshot, &deployment, &publisher),
-        Cmd::Run { config } => cmd_run(&config),
+        Cmd::Run {
+            config,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            recovery,
+        } => cmd_run(
+            &config,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            recovery.expected(),
+        ),
         Cmd::Genkey { out_dir, force } => cmd_genkey(&out_dir, force),
         Cmd::CheckConfig { config } => cmd_check_config(&config),
         Cmd::Stats { socket, query } => cmd_stats(&socket, &query.join(" ")),
@@ -553,66 +674,82 @@ fn cmd_build_credential_presentation(
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-fn cmd_project_nebula_enrollment(
-    config: &std::path::Path,
-    presentation: PathBuf,
-    witnessed_device: &str,
-    deployment: &str,
-    withdrawal_record: &std::path::Path,
-    host_key_authorization: &std::path::Path,
-    out: &std::path::Path,
-) -> Result<(), DaemonError> {
+fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
+    let NebulaProjection {
+        config,
+        presentation,
+        witnessed_device,
+        deployment,
+        withdrawal_record,
+        host_key_authorization,
+        out,
+        authority_time_socket,
+        recovery,
+    } = request;
     use prudent_admission::agents::{
         nebula::{NebulaAgent, NebulaAgentConfig},
         MemberView,
     };
     use prudent_core::{
-        clock::{RegressionCheckedClock, SystemClock},
+        clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
         identity::PubkeyThumbprint,
     };
     use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
     use std::sync::Arc;
 
     let mut device = [0u8; 32];
-    hex::decode_to_slice(witnessed_device, &mut device).map_err(|_| {
+    hex::decode_to_slice(&witnessed_device, &mut device).map_err(|_| {
         DaemonError::NebulaEnrollment("expected a full hexadecimal device thumbprint")
     })?;
-    let clock = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
-    let deployment = nebula_deployment(deployment)?;
+    let clock = match authority_time_socket {
+        Some(path) => runtime
+            .block_on(prudent_admission::local_time::load_operator_time(&path))
+            .map_err(DaemonError::NebulaAuthorityTime)?,
+        None => {
+            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))))
+        }
+    };
+    let deployment = nebula_deployment(&deployment)?;
     if withdrawal_record == out {
         return Err(DaemonError::NebulaEnrollment(
             "manifest and withdrawal record require different paths",
         ));
     }
-    let config = validate_config(config)?;
+    let config = validate_config(&config)?;
     let verified = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
         PubkeyThumbprint(device),
         clock,
+        recovery.expected(),
     ))?;
     let host_key = nebula_host_key::verify(
-        host_key_authorization,
+        &host_key_authorization,
         &deployment,
         &verified.claim.subject_keys,
     )?;
     let now = verified
-        .check_time()
+        .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;
+
     let manifest = NebulaAgent::for_deployment(NebulaAgentConfig::new("."), deployment)
-        .manifest_for_host_key(&MemberView::from_verified(&verified), now, &host_key)
+        .manifest_for_host_key(
+            &MemberView::from_verified(&verified),
+            now.earliest_ms(),
+            &host_key,
+        )
         .map_err(|_| DaemonError::NebulaEnrollment("cannot project an issuable certificate"))?;
     let bytes = serde_json::to_vec(&manifest)
         .map_err(|_| DaemonError::NebulaEnrollment("cannot encode the issuance manifest"))?;
     let record = nebula_reconcile::encode_record(&config, deployment, &verified)?;
-    match publish_new_file(withdrawal_record, &record) {
+    match publish_new_file(&withdrawal_record, &record) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let previous = nebula_reconcile::read_private_record(withdrawal_record)
+            let previous = nebula_reconcile::read_private_record(&withdrawal_record)
                 .map_err(DaemonError::NebulaEnrollmentOutput)?;
             if previous != record {
                 return Err(DaemonError::NebulaEnrollment(
@@ -629,10 +766,15 @@ fn cmd_project_nebula_enrollment(
     std::fs::File::open(record_directory)
         .and_then(|directory| directory.sync_all())
         .map_err(DaemonError::NebulaEnrollmentOutput)?;
-    verified
-        .check_time()
+    let release_time = verified
+        .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before publication"))?;
-    publish_new_file(out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
+    if release_time.latest_ms() >= manifest.not_after_ms {
+        return Err(DaemonError::NebulaEnrollment(
+            "manifest expired before publication",
+        ));
+    }
+    publish_new_file(&out, &bytes).map_err(DaemonError::NebulaEnrollmentOutput)
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
@@ -656,8 +798,9 @@ fn cmd_reconcile_nebula_withdrawal(
     records: prudent_mesh::daemon::nebula_reconcile::RecordSource,
     check_inventory_roster: bool,
     spool: PathBuf,
+    authority_time_socket: Option<PathBuf>,
 ) -> Result<(), DaemonError> {
-    use prudent_core::clock::{RegressionCheckedClock, SystemClock};
+    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
     use prudent_mesh::daemon::nebula_reconcile::EnrollmentRoster;
     use std::sync::Arc;
 
@@ -669,13 +812,21 @@ fn cmd_reconcile_nebula_withdrawal(
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
+    let clock = match authority_time_socket {
+        Some(path) => runtime
+            .block_on(prudent_admission::local_time::load_operator_time(&path))
+            .ok(),
+        None => Some(DecisionTimeSource::Point(Arc::new(
+            RegressionCheckedClock::new(Arc::new(SystemClock)),
+        ))),
+    };
     let report = runtime.block_on(prudent_mesh::daemon::nebula_reconcile::reconcile(
         validate_config(config)?,
         nebula_deployment(deployment)?,
         records,
         roster,
         spool,
-        Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))),
+        clock,
     ))?;
     println!(
         "{}",
@@ -705,13 +856,18 @@ fn publish_new_file(out: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> 
 }
 
 #[cfg(all(unix, not(madsim)))]
-fn cmd_run(config_path: &std::path::Path) -> Result<(), DaemonError> {
+fn cmd_run(
+    config_path: &std::path::Path,
+    #[cfg(feature = "admission-trust")] expected: Option<ExpectedHistoryFingerprints>,
+) -> Result<(), DaemonError> {
+    #[cfg(not(feature = "admission-trust"))]
+    let expected = None;
     let cfg = validate_config(config_path)?;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
-    rt.block_on(run_daemon(config_path.to_path_buf(), cfg))
+    rt.block_on(run_daemon(config_path.to_path_buf(), cfg, expected))
 }
 
 #[cfg(not(all(unix, not(madsim))))]

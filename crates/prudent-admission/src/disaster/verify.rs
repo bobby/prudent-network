@@ -16,13 +16,15 @@
 //!    change any checkpoint freshness profile (ADR-0147).
 //!
 //! The caller supplies the inline-countersigned authorization, the signed
-//! officer roster and round-open record, and the current epoch time.
+//! officer roster and round-open record, and a decision clock with bounded time.
 
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::disaster::{
-    verify_officer_quorum, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet, EntryType,
+    verify_officer_quorum_interval, DisasterAuthorization, DisasterLogEntry, DisasterOfficerSet,
+    EntryType,
 };
 
 use crate::verifier::{Verifier, VerifierError};
@@ -60,11 +62,10 @@ impl Verifier {
     /// 4. `auth.site_root_sig` MUST be present AND its hybrid signature
     ///    MUST verify against the trusted-root hybrid pubkeys for
     ///    `auth.site_did`. → [`VerifierError::DisasterSiteRootSigFailed`].
-    /// 5. `now_ms` MUST lie within `auth.target.valid_from..valid_until`. →
-    ///    [`VerifierError::DisasterAuthOutOfWindow`].
-    /// 6. The officer quorum on `auth` MUST validate against the
-    ///    NOW-AUTHENTICATED `officer_set` at `now_ms` (via
-    ///    [`verify_officer_quorum`]). → [`VerifierError::DisasterQuorumFailed`].
+    /// 5. The full decision interval must lie within the authorization window.
+    ///    A time bound outside the window yields [`VerifierError::DisasterAuthOutOfWindow`].
+    /// 6. Validate the officer quorum over the full interval and recheck its
+    ///    original authority deadline before returning the verified claim.
     ///
     /// Success returns the subject, capabilities and issuing Site of this
     /// authorization. Other claims retain their configured checkpoint policy.
@@ -73,9 +74,9 @@ impl Verifier {
         auth: &DisasterAuthorization,
         signed_officer_set: &Ed25519Envelope,
         signed_round_open: &Ed25519Envelope,
-        now_ms: u64,
+        time: DecisionTime,
     ) -> Result<VerifiedDisasterClaim, VerifierError> {
-        self.check_active_root(now_ms)?;
+        self.check_active_root(time.interval()?.earliest_ms())?;
         // Step 1: pin the trusted root for the claimed issuing Site.
         let root = self
             .trusted_roots()
@@ -107,7 +108,7 @@ impl Verifier {
         // round (the auth alone is insufficient — an attacker
         // attempting to drive a verifier into disaster mode could
         // mint a single auth without ever declaring a round).
-        verify_round_open_evidence(signed_round_open, &ed_pk, auth.round_id)?;
+        let opened_at = verify_round_open_evidence(signed_round_open, &ed_pk, auth.round_id)?;
 
         // Step 4: authenticate the Site root countersignature on the
         // authorization. Per ADMISSION.md §8.4 line 429 this is the
@@ -117,20 +118,29 @@ impl Verifier {
         auth.verify_site_root_sig(&root.root_pubkeys)
             .map_err(VerifierError::DisasterSiteRootSigFailed)?;
 
-        // Step 5: temporal window.
-        if now_ms < auth.target.valid_from || now_ms >= auth.target.valid_until {
+        let now = time.interval()?;
+        if opened_at > now.earliest_ms() {
+            return Err(VerifierError::DisasterRoundOpenInvalid {
+                reason: "signed round opening is in the future",
+            });
+        }
+        if now.earliest_ms() < auth.target.valid_from || now.latest_ms() >= auth.target.valid_until
+        {
             return Err(VerifierError::DisasterAuthOutOfWindow {
-                now: now_ms,
+                now: if now.earliest_ms() < auth.target.valid_from {
+                    now.earliest_ms()
+                } else {
+                    now.latest_ms()
+                },
                 valid_from: auth.target.valid_from,
                 valid_until: auth.target.valid_until,
             });
         }
-
-        // Step 6: officer quorum, against the now-authenticated set.
-        verify_officer_quorum(auth, &officer_set, now_ms)
+        let deadline = verify_officer_quorum_interval(auth, &officer_set, now)
             .map_err(VerifierError::DisasterQuorumFailed)?;
 
-        self.check_active_root(now_ms)?;
+        self.check_active_root(time.check_interval_until(deadline)?.earliest_ms())?;
+        time.check_interval_until(deadline)?;
         Ok(VerifiedDisasterClaim {
             subject_pubkey_thumbprint: auth.target.subject_pubkey_thumbprint,
             effective_capabilities: auth.target.capabilities.clone(),
@@ -148,7 +158,7 @@ fn verify_round_open_evidence(
     envelope: &Ed25519Envelope,
     site_root_ed25519_pk: &ed25519_dalek::VerifyingKey,
     expected_round_id: [u8; 8],
-) -> Result<(), VerifierError> {
+) -> Result<u64, VerifierError> {
     // Use the strict RFC COSE signing/verification API with the operation-selected
     // expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
     let entry = DisasterLogEntry::decode_from_envelope(envelope).map_err(|_| {
@@ -165,9 +175,14 @@ fn verify_round_open_evidence(
         .map_err(|_| VerifierError::DisasterRoundOpenInvalid {
             reason: "round_open envelope signature did not verify under trusted root",
         })?;
-    if entry.entry_type != EntryType::RoundOpen {
+    if entry.entry_type != EntryType::RoundOpen
+        || entry.seq != 0
+        || entry.prev_hash != DisasterLogEntry::genesis_prev_hash()
+        || !entry.payload.is_empty()
+        || entry.encode_payload() != envelope.payload
+    {
         return Err(VerifierError::DisasterRoundOpenInvalid {
-            reason: "log entry is not of type round_open",
+            reason: "log entry is not a canonical round genesis",
         });
     }
     if entry.round_id != expected_round_id {
@@ -175,5 +190,5 @@ fn verify_round_open_evidence(
             reason: "round_open round_id does not match the authorization",
         });
     }
-    Ok(())
+    Ok(entry.timestamp)
 }

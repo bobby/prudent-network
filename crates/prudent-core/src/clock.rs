@@ -31,8 +31,8 @@
 //! it reads `std::time::SystemTime`.
 
 use alloc::sync::Arc;
-use core::fmt::Debug;
 use core::sync::atomic::{AtomicU64, Ordering};
+use core::{fmt::Debug, num::NonZeroU64};
 
 /// Source of wall-clock epoch milliseconds. Held behind
 /// `Arc<dyn Clock>` so swapping implementations doesn't force generics
@@ -47,16 +47,86 @@ pub trait Clock: Debug + Send + Sync {
     }
 }
 
+/// Inclusive UTC bounds supplied by the decision's clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeInterval {
+    earliest_ms: u64,
+    latest_ms: u64,
+}
+
+impl TimeInterval {
+    pub const fn new(earliest_ms: u64, latest_ms: u64) -> Result<Self, DecisionTimeError> {
+        if earliest_ms > latest_ms {
+            return Err(DecisionTimeError::InvalidInterval);
+        }
+        Ok(Self {
+            earliest_ms,
+            latest_ms,
+        })
+    }
+
+    pub const fn at(now_ms: u64) -> Self {
+        Self {
+            earliest_ms: now_ms,
+            latest_ms: now_ms,
+        }
+    }
+
+    pub const fn earliest_ms(self) -> u64 {
+        self.earliest_ms
+    }
+
+    pub const fn latest_ms(self) -> u64 {
+        self.latest_ms
+    }
+
+    fn check_until(self, valid_until: u64) -> Result<Self, DecisionTimeError> {
+        if self.latest_ms >= valid_until {
+            return Err(DecisionTimeError::Expired {
+                now: self.latest_ms,
+                valid_until,
+            });
+        }
+        Ok(self)
+    }
+}
+
+/// Supplies bounded evidence for a decision that explicitly handles uncertainty.
+pub trait IntervalClock: Debug + Send + Sync {
+    fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError>;
+}
+
 /// Per-operation time samples shared across blocking workers and result leases.
-/// This detects observed regression, not time authenticity or uncertainty.
+/// The source supplies time evidence and the operation checks its validity.
 #[derive(Debug, Clone)]
 pub struct DecisionTime(Arc<DecisionClock>);
 
 #[derive(Debug)]
 struct DecisionClock {
-    clock: Arc<dyn Clock>,
-    started_at: Result<u64, DecisionTimeError>,
+    clock: DecisionTimeSource,
+    started_at: Result<TimeInterval, DecisionTimeError>,
+    last_earliest: AtomicU64,
     last: AtomicU64,
+}
+
+/// Clock selection shared by all entry points for an authority.
+#[derive(Debug, Clone)]
+pub enum DecisionTimeSource {
+    Point(Arc<dyn Clock>),
+    Interval(Arc<dyn IntervalClock>),
+}
+
+impl DecisionTimeSource {
+    pub fn decision(&self) -> DecisionTime {
+        DecisionTime::from_source(self.clone())
+    }
+
+    pub fn sample(&self) -> Result<TimeInterval, DecisionTimeError> {
+        match self {
+            Self::Point(clock) => clock.checked_now_ms().map(TimeInterval::at),
+            Self::Interval(clock) => clock.checked_interval(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -65,6 +135,14 @@ pub enum DecisionTimeError {
     Regression { now: u64, last: u64 },
     #[error("decision authority expired: now={now} >= valid_until={valid_until}")]
     Expired { now: u64, valid_until: u64 },
+    #[error("wall clock disagrees with the process elapsed-time bound")]
+    ClockDiscontinuity,
+    #[error("decision time interval is inverted")]
+    InvalidInterval,
+    #[error("this authority check requires a point clock")]
+    IntervalUnsupported,
+    #[error("holdover time evidence has expired or exceeded the allowed uncertainty")]
+    HoldoverUnavailable,
 }
 
 /// Share an observed wall-clock floor across authority decisions in one process.
@@ -95,6 +173,95 @@ impl Clock for RegressionCheckedClock {
     }
 }
 
+/// Monotonic milliseconds from a process-local origin, supplied by the runtime.
+/// A source that cannot establish elapsed time returns `None`.
+pub trait ElapsedClock: Debug + Send + Sync {
+    fn elapsed_ms(&self) -> Option<u64>;
+}
+
+/// Checks wall-clock continuity against an elapsed-time source and the original
+/// process anchor. The caller is responsible for the startup clock's provenance.
+#[derive(Debug)]
+pub struct ContinuityCheckedClock {
+    wall: Arc<dyn Clock>,
+    elapsed: Arc<dyn ElapsedClock>,
+    anchor: ClockObservation,
+    max_deviation_ms: NonZeroU64,
+}
+
+#[derive(Debug)]
+struct ClockObservation {
+    wall_ms: u64,
+    before_ms: u64,
+    after_ms: u64,
+}
+
+impl ClockObservation {
+    fn sample(wall: &dyn Clock, elapsed: &dyn ElapsedClock) -> Result<Self, DecisionTimeError> {
+        let before_ms = elapsed
+            .elapsed_ms()
+            .ok_or(DecisionTimeError::ClockDiscontinuity)?;
+        let wall_ms = wall.checked_now_ms()?;
+        let after_ms = elapsed
+            .elapsed_ms()
+            .ok_or(DecisionTimeError::ClockDiscontinuity)?;
+        if after_ms < before_ms {
+            return Err(DecisionTimeError::ClockDiscontinuity);
+        }
+        Ok(Self {
+            wall_ms,
+            before_ms,
+            after_ms,
+        })
+    }
+}
+
+impl ContinuityCheckedClock {
+    pub fn new(
+        wall: Arc<dyn Clock>,
+        elapsed: Arc<dyn ElapsedClock>,
+        max_deviation_ms: NonZeroU64,
+    ) -> Result<Self, DecisionTimeError> {
+        let anchor = ClockObservation::sample(wall.as_ref(), elapsed.as_ref())?;
+        if anchor.after_ms - anchor.before_ms > max_deviation_ms.get() {
+            return Err(DecisionTimeError::ClockDiscontinuity);
+        }
+        Ok(Self {
+            wall,
+            elapsed,
+            anchor,
+            max_deviation_ms,
+        })
+    }
+}
+
+impl Clock for ContinuityCheckedClock {
+    fn now_ms(&self) -> u64 {
+        self.wall.now_ms()
+    }
+
+    fn checked_now_ms(&self) -> Result<u64, DecisionTimeError> {
+        let sample = ClockObservation::sample(self.wall.as_ref(), self.elapsed.as_ref())?;
+        let earliest = sample
+            .before_ms
+            .checked_sub(self.anchor.after_ms)
+            .and_then(|elapsed| self.anchor.wall_ms.checked_add(elapsed))
+            .ok_or(DecisionTimeError::ClockDiscontinuity)?;
+        let latest = sample
+            .after_ms
+            .checked_sub(self.anchor.before_ms)
+            .and_then(|elapsed| self.anchor.wall_ms.checked_add(elapsed))
+            .ok_or(DecisionTimeError::ClockDiscontinuity)?;
+        let tolerance = self.max_deviation_ms.get();
+        if sample.wall_ms.abs_diff(earliest) > tolerance
+            || sample.wall_ms.abs_diff(latest) > tolerance
+        {
+            return Err(DecisionTimeError::ClockDiscontinuity);
+        }
+        Ok(sample.wall_ms)
+    }
+}
+
 fn observe_sample(
     last: &AtomicU64,
     sample: impl FnOnce() -> Result<u64, DecisionTimeError>,
@@ -111,32 +278,95 @@ fn observe_sample(
 impl DecisionTime {
     /// Sample before any work or worker dispatch. Callers supply the live clock.
     pub fn new(clock: Arc<dyn Clock>) -> Self {
-        let started_at = clock.checked_now_ms();
+        Self::from_source(DecisionTimeSource::Point(clock))
+    }
+
+    pub fn from_interval_clock(clock: Arc<dyn IntervalClock>) -> Self {
+        Self::from_source(DecisionTimeSource::Interval(clock))
+    }
+
+    fn from_source(clock: DecisionTimeSource) -> Self {
+        let started_at = clock.sample();
         Self(Arc::new(DecisionClock {
             clock,
             started_at,
-            last: AtomicU64::new(started_at.unwrap_or_default()),
+            last_earliest: AtomicU64::new(started_at.map_or(0, TimeInterval::earliest_ms)),
+            last: AtomicU64::new(started_at.map_or(0, TimeInterval::latest_ms)),
         }))
     }
 
     pub fn started_at(&self) -> Result<u64, DecisionTimeError> {
+        self.require_point()?;
+        self.started_interval().map(TimeInterval::latest_ms)
+    }
+
+    pub fn started_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
         self.0.started_at
     }
 
-    /// A later sample cannot lower the floor observed by any operation clone.
-    /// An operation that started under a rejected sample stays rejected.
+    fn require_point(&self) -> Result<(), DecisionTimeError> {
+        match self.0.clock {
+            DecisionTimeSource::Point(_) => Ok(()),
+            DecisionTimeSource::Interval(_) => Err(DecisionTimeError::IntervalUnsupported),
+        }
+    }
+
+    /// An operation that started under rejected time stays rejected.
+    /// An interval reader can never discard uncertainty through a point API.
     pub fn now_ms(&self) -> Result<u64, DecisionTimeError> {
-        self.started_at()?;
-        observe_sample(&self.0.last, || self.0.clock.checked_now_ms())
+        self.require_point()?;
+        self.interval().map(TimeInterval::latest_ms)
+    }
+
+    pub fn interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+        self.started_interval()?;
+        match &self.0.clock {
+            DecisionTimeSource::Point(clock) => {
+                observe_sample(&self.0.last, || clock.checked_now_ms()).map(TimeInterval::at)
+            }
+            DecisionTimeSource::Interval(clock) => {
+                let floor = self.0.last.load(Ordering::SeqCst);
+                let mut sample = clock.checked_interval()?;
+                if sample.latest_ms < floor {
+                    return Err(DecisionTimeError::Regression {
+                        now: sample.latest_ms,
+                        last: floor,
+                    });
+                }
+                // Regressing the lower bound could invalidate an earlier not-before check.
+                let earliest = self
+                    .0
+                    .last_earliest
+                    .fetch_max(sample.earliest_ms, Ordering::SeqCst);
+                if sample.earliest_ms < earliest {
+                    return Err(DecisionTimeError::Regression {
+                        now: sample.earliest_ms,
+                        last: earliest,
+                    });
+                }
+                // A concurrent upper bound can only widen the interval.
+                sample.latest_ms = self
+                    .0
+                    .last
+                    .fetch_max(sample.latest_ms, Ordering::SeqCst)
+                    .max(sample.latest_ms);
+                Ok(sample)
+            }
+        }
     }
 
     /// Recheck at the last blocking/publication boundary; expiry is exclusive.
     pub fn check_until(&self, valid_until: u64) -> Result<u64, DecisionTimeError> {
-        let now = self.now_ms()?;
-        if now >= valid_until {
-            return Err(DecisionTimeError::Expired { now, valid_until });
-        }
-        Ok(now)
+        self.require_point()?;
+        self.check_interval_until(valid_until)
+            .map(TimeInterval::latest_ms)
+    }
+
+    pub fn check_interval_until(
+        &self,
+        valid_until: u64,
+    ) -> Result<TimeInterval, DecisionTimeError> {
+        self.interval()?.check_until(valid_until)
     }
 }
 
@@ -152,15 +382,23 @@ impl DecisionValidity {
         time.check_until(valid_until)?;
         Ok(Self { time, valid_until })
     }
+    /// Bind a deadline after checking the entire supplied interval.
+    pub fn new_interval(time: DecisionTime, valid_until: u64) -> Result<Self, DecisionTimeError> {
+        time.check_interval_until(valid_until)?;
+        Ok(Self { time, valid_until })
+    }
     pub fn check(&self) -> Result<u64, DecisionTimeError> {
         self.time.check_until(self.valid_until)
+    }
+    pub fn check_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+        self.time.check_interval_until(self.valid_until)
     }
     pub fn valid_until(&self) -> u64 {
         self.valid_until
     }
     /// Tighten the original deadline; no refresh or replacement clock is used.
     pub fn restrict(&self, deadline: u64) -> Result<Self, DecisionTimeError> {
-        Self::new(self.time.clone(), self.valid_until.min(deadline))
+        Self::new_interval(self.time.clone(), self.valid_until.min(deadline))
     }
 }
 
@@ -220,6 +458,112 @@ impl Clock for SystemClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct FixedElapsed(FixedClock);
+
+    impl ElapsedClock for FixedElapsed {
+        fn elapsed_ms(&self) -> Option<u64> {
+            Some(self.0.now_ms())
+        }
+    }
+
+    #[test]
+    fn continuity_requires_agreement_with_elapsed_time() {
+        let wall = FixedClock::new(1_000);
+        let elapsed = FixedClock::new(10);
+        let guarded = RegressionCheckedClock::new(Arc::new(
+            ContinuityCheckedClock::new(
+                Arc::new(wall.clone()),
+                Arc::new(FixedElapsed(elapsed.clone())),
+                NonZeroU64::new(5).unwrap(),
+            )
+            .unwrap(),
+        ));
+
+        elapsed.set(110);
+        wall.set(1_105);
+        assert_eq!(guarded.checked_now_ms(), Ok(1_105));
+        wall.set(1_106);
+        assert_eq!(
+            guarded.checked_now_ms(),
+            Err(DecisionTimeError::ClockDiscontinuity)
+        );
+        wall.set(1_500);
+        assert_eq!(
+            guarded.checked_now_ms(),
+            Err(DecisionTimeError::ClockDiscontinuity)
+        );
+        elapsed.set(120);
+        wall.set(1_100);
+        assert_eq!(
+            guarded.checked_now_ms(),
+            Err(DecisionTimeError::ClockDiscontinuity)
+        );
+        wall.set(1_110);
+        assert_eq!(guarded.checked_now_ms(), Ok(1_110));
+        elapsed.set(9);
+        assert_eq!(
+            guarded.checked_now_ms(),
+            Err(DecisionTimeError::ClockDiscontinuity)
+        );
+    }
+
+    #[test]
+    fn continuity_checks_both_ends_of_the_elapsed_observation() {
+        #[derive(Debug)]
+        struct ScriptedElapsed {
+            samples: [u64; 4],
+            index: AtomicU64,
+        }
+        impl ElapsedClock for ScriptedElapsed {
+            fn elapsed_ms(&self) -> Option<u64> {
+                self.samples
+                    .get(self.index.fetch_add(1, Ordering::SeqCst) as usize)
+                    .copied()
+            }
+        }
+        for (actual, expected) in [
+            (1_100, Err(DecisionTimeError::ClockDiscontinuity)),
+            (1_101, Ok(1_101)),
+        ] {
+            let wall = FixedClock::new(1_000);
+            let clock = ContinuityCheckedClock::new(
+                Arc::new(wall.clone()),
+                Arc::new(ScriptedElapsed {
+                    samples: [10, 14, 110, 116],
+                    index: AtomicU64::new(0),
+                }),
+                NonZeroU64::new(5).unwrap(),
+            )
+            .unwrap();
+            wall.set(actual);
+            assert_eq!(clock.checked_now_ms(), expected);
+            assert_eq!(
+                clock.checked_now_ms(),
+                Err(DecisionTimeError::ClockDiscontinuity)
+            );
+        }
+    }
+
+    #[test]
+    fn an_interval_cannot_undo_a_prior_not_before_check() {
+        #[derive(Debug)]
+        struct WideningClock(AtomicU64);
+        impl IntervalClock for WideningClock {
+            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+                let sample = self.0.fetch_add(1, Ordering::SeqCst);
+                TimeInterval::new(100 - sample, 200 + sample)
+            }
+        }
+
+        let decision =
+            DecisionTime::from_interval_clock(Arc::new(WideningClock(AtomicU64::new(0))));
+        assert_eq!(
+            decision.check_interval_until(300),
+            Err(DecisionTimeError::Regression { now: 99, last: 100 }),
+        );
+    }
 
     #[test]
     fn decision_leases_share_regression_floor_and_do_not_resurrect_after_expiry() {

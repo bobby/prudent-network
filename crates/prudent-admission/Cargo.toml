@@ -54,7 +54,8 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = []
 issuer-http = ["dep:axum"]
-enrollment-service = ["issuer-http", "dep:clap", "dep:getrandom", "dep:hex", "dep:tempfile", "dep:toml"]
+authority-time = ["dep:rustix"]
+enrollment-service = ["issuer-http", "authority-time", "durable-status", "dep:clap", "dep:getrandom", "dep:hex", "dep:tempfile", "dep:toml"]
 # Persistent status, checkpoint and offline offer state. Memory-only callers need no SQLite.
 durable-status = ["dep:rusqlite"]
 # Phase 1C consumer-agent features. Each per-agent module under
@@ -149,6 +150,9 @@ base32          = { workspace = true, optional = true }
 # so the cfg(madsim) lane gets the deterministic runtime; the multi-
 # seed coverage (ADR-0009) then exercises every async test path 20
 # times per CI run.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1.1.6", features = ["time"], optional = true }
+
 [target.'cfg(not(madsim))'.dependencies]
 axum = { version = "=0.8.9", default-features = false, features = ["form", "http1", "json", "tokio"], optional = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }

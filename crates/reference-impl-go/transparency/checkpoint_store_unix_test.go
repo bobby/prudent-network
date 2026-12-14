@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -122,6 +123,69 @@ func TestCheckpointStoreRestartsAndRejectsARestoredOlderFile(t *testing.T) {
 			restored.Close()
 		}
 		t.Fatalf("a restored lower checkpoint passed the independent floor: %v", err)
+	}
+}
+
+func TestCheckpointStoreRecoveryFingerprint(t *testing.T) {
+	const origin = "checkpoint.example/log"
+	const observed = 1700000000
+	signer, key := checkpointSigner(t, origin)
+	pin, err := NewCheckpointPin(origin, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b, c := Leaf([]byte("a")), Leaf([]byte("b")), Leaf([]byte("c"))
+	ab := [32]byte(tlog.NodeHash(tlog.Hash(a), tlog.Hash(b)))
+	abc := [32]byte(tlog.NodeHash(tlog.Hash(ab), tlog.Hash(c)))
+	seed := CheckpointFloor{origin, pin.LogID(), a, 1, observed}
+	directory := privateCheckpointTestDir(t)
+	if err := InitializeCheckpointStore(directory, pin, signedCheckpoint(t, signer, origin, 1, a), seed); err != nil {
+		t.Fatal(err)
+	}
+	store, err := OpenCheckpointStore(directory, pin, seed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	second, err := store.Advance(seed, signedCheckpoint(t, signer, origin, 2, ab), [][32]byte{b}, observed+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	note := signedCheckpoint(t, signer, origin, 3, abc)
+	third, err := store.Advance(second.Floor(), note, [][32]byte{c}, observed+2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	floor := third.Floor()
+	digest, err := store.DurableFingerprint(floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	witness, err := os.ReadFile("../../../spec/vectors/checkpoint/history-fingerprint.sha256")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := hex.EncodeToString(digest[:]); got != string(bytes.TrimSpace(witness)) {
+		t.Fatalf("checkpoint history fingerprint = %s, want %s", got, witness)
+	}
+	if err := store.VerifyRecovery(floor, digest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DurableFingerprint(second.Floor()); !errors.Is(err, ErrCheckpointContinuity) {
+		t.Fatalf("fingerprint accepted a mismatched floor: %v", err)
+	}
+
+	headOnlyDir := privateCheckpointTestDir(t)
+	if err := InitializeCheckpointStore(headOnlyDir, pin, note, floor); err != nil {
+		t.Fatal(err)
+	}
+	headOnly, err := OpenCheckpointStore(headOnlyDir, pin, floor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer headOnly.Close()
+	if err := headOnly.VerifyRecovery(floor, digest); !errors.Is(err, ErrCheckpointFingerprint) {
+		t.Fatalf("recovery accepted the current head without retained consistency links: %v", err)
 	}
 }
 

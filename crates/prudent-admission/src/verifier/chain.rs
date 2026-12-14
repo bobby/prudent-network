@@ -44,6 +44,7 @@
 //!   discovery (walking did:web service entries) is Phase 1B.
 
 use prudent_core::capability::ScopeSet;
+use prudent_core::clock::TimeInterval;
 use prudent_core::credentials::{DidUri, XSiteTC};
 use prudent_core::identity::KeySetBytes;
 use prudent_core::transparency::LoggedEnvelope44;
@@ -126,6 +127,14 @@ pub fn walk_chain(
     trusted_roots: &[TrustedRoot],
     now_ms: u64,
 ) -> Result<ChainOutcome, VerifierError> {
+    walk_chain_interval(chain, trusted_roots, TimeInterval::at(now_ms))
+}
+
+pub(crate) fn walk_chain_interval(
+    chain: &[ChainLink],
+    trusted_roots: &[TrustedRoot],
+    now: TimeInterval,
+) -> Result<ChainOutcome, VerifierError> {
     if chain.is_empty() {
         return Err(VerifierError::ChainBreak(
             "empty chain presented".to_string(),
@@ -162,7 +171,7 @@ pub fn walk_chain(
         let tc = decode_link(link, idx)?;
 
         // Temporal.
-        if now_ms < tc.valid_from || now_ms > tc.valid_until {
+        if now.earliest_ms() < tc.valid_from || now.latest_ms() > tc.valid_until {
             return Err(VerifierError::ChainTemporal { hop: idx });
         }
 

@@ -113,17 +113,20 @@ jobs:
           PROFILE
           aa-exec -p prudent-consumer-lab -- unshare --user --map-root-user --net -- \
             ip tuntap add dev test-tun mode tun
+          cargo build --locked --release -p prudent-admission --features agent-nebula,enrollment-service \
+            --example prudent-nebula-lab-authority --bin prudent-enrollmentd
           unit_bins=$(mktemp -d)
           ln -s "$RUNNER_TEMP/caddy-v2.11.9/caddy" "$unit_bins/caddy"
+          ln -s "$PWD/target/release/prudent-enrollmentd" "$unit_bins/prudent-enrollmentd"
           aa-exec -p prudent-consumer-lab -- unshare --user --map-root-user --mount --propagation private -- \
             sh -ec 'mount --bind "$1" /usr/local/bin; shift; systemd-analyze verify --man=no "$@"' verify \
-            "$unit_bins" dev/federation-testbed/systemd/prudent-nebula-withdrawals-{origin,publish}.service
-          cargo build --locked --release -p prudent-admission --features agent-nebula \
-            --example prudent-nebula-lab-authority
+            "$unit_bins" dev/federation-testbed/systemd/prudent-nebula-withdrawals-{origin,publish}.service \
+            dev/federation-testbed/systemd/prudent-nebula-publisher-time.service
           export PRUDENT_NEBULA_LAB_BIN_DIR="$RUNNER_TEMP/nebula-v1.12.0"
           export PRUDENT_NEBULA_LAB_CADDY="$RUNNER_TEMP/caddy-v2.11.9/caddy"
           export PRUDENT_SIMPLEX_LAB_BIN_DIR="$RUNNER_TEMP/simplex-pilot-assets"
           export PRUDENT_NEBULA_LAB_AUTHORITY="$PWD/target/release/examples/prudent-nebula-lab-authority"
+          export PRUDENT_NEBULA_LAB_TIME_GUARD="$PWD/target/release/prudent-enrollmentd"
           export PRUDENT_NEBULA_LAB_PYTHON="$RUNNER_TEMP/consumer-evidence-python/bin/python"
           # The signed probe checks the SimpleX asset hashes before running them.
           aa-exec -p prudent-consumer-lab -- cargo test --locked --release -p prudent-mesh \

@@ -1,10 +1,13 @@
 [Unit]
 Description=Publish the signed Prudent Nebula inventory
+Wants=prudent-nebula-publisher-time.service
+After=prudent-nebula-publisher-time.service
 
 [Service]
 Type=oneshot
 User=prudent-nebula-publisher
 Group=prudent-nebula-publisher
+Environment=NEBULA_AUTHORITY_TIME_SOCKET=/run/prudent-nebula-publisher-time/time.sock
 EnvironmentFile=/etc/prudent-nebula-publisher/publisher.env
 ExecStart=/usr/bin/python3 -B /usr/local/lib/prudent-nebula/nebula-publish-withdrawals.py --prudent-meshd /usr/local/bin/prudent-meshd --inventory /var/lib/prudent-nebula-publisher/issuance/inventory.sqlite --withdrawal-dir /var/lib/prudent-nebula-publisher/markers --deployment ${NEBULA_WITHDRAWAL_DEPLOYMENT} --publisher /etc/prudent-nebula-publisher/publisher.cbor --keys-dir /etc/prudent-nebula-publisher/keys --out /srv/prudent-nebula-withdrawals/withdrawals.cose --enrollment-config /etc/prudent-nebula-publisher/issuer.toml --enrollment-records-dir /var/lib/prudent-nebula-publisher/enrollments
 TimeoutStartSec=150s
