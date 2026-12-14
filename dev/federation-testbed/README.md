@@ -507,9 +507,13 @@ The gate checks the host clock used by stock Nebula. Measure the actual stop
 times, including resume from suspend where applicable, and record traffic
 outcomes in the [field worksheet](../../docs/pilot-field-acceptance.md#record-the-measured-two-site-outage).
 
-For a publisher that reconciles enrollment records under the approved time
-policy, set `NEBULA_AUTHORITY_TIME_SOCKET` to its private authenticated
-time socket in `publisher.env`. Use the same Linux time namespace as the
+Install the [publisher time unit](systemd/prudent-nebula-publisher-time.service)
+and put the approved `[authenticated_time]` policy in
+`/etc/prudent-nebula-publisher/time.toml`. The withdrawal publisher starts
+that service and defaults to its private
+`/run/prudent-nebula-publisher-time/time.sock` socket. Set
+`NEBULA_AUTHORITY_TIME_SOCKET` in `publisher.env` to select a different
+private socket. Use the same Linux time namespace as the
 publisher. A separate publishing account can run `serve-time` with the
 approved public time policy and its own private socket. Keep the issuer's
 offer-creation socket under the issuer account. The publisher passes the
