@@ -1,0 +1,60 @@
+{
+  "now_ms": 1750000000000,
+  "sweeps": [
+    {
+      "name": "initial",
+      "earliest_offset_ms": 0,
+      "latest_offset_ms": 0,
+      "responses": ["base-a.cose", "base-b.cose"],
+      "observed": 2,
+      "a_current": "clear",
+      "b_generation": 0,
+      "b_expiry_offset_ms": 10000,
+      "a_retained_revocation": false
+    },
+    {
+      "name": "unavailable_neighbor_does_not_block_revocation",
+      "earliest_offset_ms": 100,
+      "latest_offset_ms": 100,
+      "responses": ["revoked-a.cose", "unavailable"],
+      "observed": 1,
+      "a_current": "revoked",
+      "b_generation": 0,
+      "b_expiry_offset_ms": 10000,
+      "a_retained_revocation": true
+    },
+    {
+      "name": "reject_substituted_response_and_redirect",
+      "earliest_offset_ms": 200,
+      "latest_offset_ms": 200,
+      "responses": ["base-b.cose", "redirect"],
+      "observed": 0,
+      "a_current": "revoked",
+      "b_generation": 0,
+      "b_expiry_offset_ms": 10000,
+      "a_retained_revocation": true
+    },
+    {
+      "name": "upper_time_bound_denies_expired_candidate",
+      "earliest_offset_ms": 300,
+      "latest_offset_ms": 10000,
+      "responses": ["next-a.cose", "next-b.cose"],
+      "observed": 1,
+      "a_current": "expired",
+      "b_generation": 1,
+      "b_expiry_offset_ms": 20000,
+      "a_retained_revocation": true
+    },
+    {
+      "name": "failed_refresh_retains_expired_denial_and_fresh_neighbor",
+      "earliest_offset_ms": 10000,
+      "latest_offset_ms": 10000,
+      "responses": ["base-a.cose", "oversized"],
+      "observed": 0,
+      "a_current": "expired",
+      "b_generation": 1,
+      "b_expiry_offset_ms": 20000,
+      "a_retained_revocation": true
+    }
+  ]
+}

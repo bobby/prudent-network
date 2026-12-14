@@ -126,7 +126,7 @@ jobs:
           cargo test --locked -p prudent-admission --test did_document_signature_vectors --test did_discovery_vectors
           cargo test --locked -p prudent-admission --lib did_resolver::
           cargo test --locked -p prudent-admission --test federation_revocation_e2e --test federation_publication_vectors
-          cargo test --locked -p prudent-admission --lib verifier::status_https::tests
+          cargo test --locked -p prudent-admission --lib verifier::status_https::
           cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
           cargo test --locked -p prudent-admission --test admission_snapshot_vectors
           cargo test --locked -p prudent-mesh --test site_root_pin_vectors
@@ -134,9 +134,11 @@ jobs:
             -run '^Test(XSiteTrustBundle|DIDDocumentSignature|SiteRootPin|StatusSnapshot|AdmissionSnapshot)Vectors$' \
             -args -regenerate-trust-bundle -regenerate-did-companion -regenerate-site-root-pin \
             -regenerate-status-index -regenerate-admission-snapshot
-      - name: Regenerate the shared federation publication corpus
+      - name: Regenerate shared federation publication and HTTPS status corpora
         working-directory: crates/reference-impl-go
-        run: go test -mod=readonly ./credentials -run '^TestFederationPublicationCorpus$' -count=1 -args -regenerate-federation-publication
+        run: |
+          go test -mod=readonly ./credentials -run '^Test(FederationPublicationCorpus|HTTPSStatusSweepCorpus)$' -count=1 \
+            -args -regenerate-federation-publication -regenerate-https-status
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:
