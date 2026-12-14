@@ -766,10 +766,14 @@ StatusSnapshot = {
     { "bucket": 2, "frozen": false, "merkle_root": <32 B>, "url": "..." }
   ],
   "snapshot_at": <epoch ms>,
-  "roughtime_proof": <bytes>,              // Roughtime attestation per §8.2
-  "site_sig": <COSE_Sign1>
+  "roughtime_proof": <bytes>               // Roughtime attestation per §8.2
 }
 ```
+
+The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot` and
+empty external binding. The receiver checks the configured Site key and issuer
+DID. Each bucket number occurs once at most. Admission still checks the signed
+bucket and current bounded time.
 
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains
