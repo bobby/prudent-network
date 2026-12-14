@@ -244,6 +244,30 @@ maintained checkpoint history to stage the complete replacement bundle.
 When the Site config specifies authenticated time, the command reads it from
 the Site's private operator socket.
 
+Prepare issuance from the canonical, unsigned credential payload approved
+by the Site operator. For a cross-Site trust link, pass the approved
+issuer-side parent scopes and cite the subject Site's independently
+authenticated key snapshot in the claim. Use `federation-group` or
+`capability-delta` for the corresponding claims, with their own allocated
+status entries and approved scope. Only `x-site-trust` takes parent scopes.
+
+```sh
+prudent-enrollmentd federation-prepare \
+  --config "$site_config" --kind x-site-trust \
+  --claim "$approved_link_claim" --parent-scope mesh.peer \
+  --out "$private_pending"
+prudent-enrollmentd federation-submit \
+  --config "$site_config" --kind x-site-trust \
+  --pending "$private_pending" --out "$retained_logged_trust_link"
+```
+
+Use absolute paths in private directories for pending requests and issued
+carriers. Repeat `--parent-scope` for each approved parent scope. If
+submission fails, retry `federation-submit` with the same pending file to send
+the identical blinded request. Keep the pending file private. Update the
+independently maintained checkpoint history before staging inclusion evidence
+that it has yet to authenticate.
+
 ```sh
 prudent-enrollmentd federation-bundle \
   --config "$site_config" \

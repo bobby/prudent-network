@@ -56,6 +56,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 #[path = "time.rs"]
 mod authenticated_time;
+#[path = "federation.rs"]
+mod federation;
 #[cfg(target_os = "linux")]
 #[path = "receiver_time.rs"]
 mod receiver_time;
@@ -107,6 +109,31 @@ enum Command {
         /// Exact retained logged trust credential. Repeat for each current link.
         #[arg(long = "carrier")]
         carriers: Vec<PathBuf>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Prepare a private, retryable federation issuance request without contacting the log.
+    FederationPrepare {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_enum)]
+        kind: federation::Kind,
+        #[arg(long)]
+        claim: PathBuf,
+        /// Trusted parent capability scope for a cross-Site link. Repeat for each scope.
+        #[arg(long = "parent-scope")]
+        parent_scopes: Vec<String>,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Submit a retained federation request and stage its logged credential.
+    FederationSubmit {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long, value_enum)]
+        kind: federation::Kind,
+        #[arg(long)]
+        pending: PathBuf,
         #[arg(long)]
         out: PathBuf,
     },
@@ -885,6 +912,19 @@ pub async fn run() -> Result<(), Failure> {
             stage_federation_bundle(read_config(&config)?, &checkpoint_history, &carriers, &out)
                 .await
         }
+        Command::FederationPrepare {
+            config,
+            kind,
+            claim,
+            parent_scopes,
+            out,
+        } => federation::prepare(read_config(&config)?, kind, &claim, &parent_scopes, &out).await,
+        Command::FederationSubmit {
+            config,
+            kind,
+            pending,
+            out,
+        } => federation::submit(read_config(&config)?, kind, &pending, &out).await,
         Command::ServeTime { config, socket } => serve_time(read_config(&config)?, socket).await,
         #[cfg(target_os = "linux")]
         Command::GuardReceiverTime { socket } => receiver_time::guard(&socket).await,

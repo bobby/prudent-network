@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    future::IntoFuture as _,
     io::{Read as _, Write as _},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -21,9 +22,8 @@ use prudent_admission::{
         wallet::DeviceEnrollment, CredentialOffer, CredentialResponse, TokenResponse,
         PRE_AUTHORIZED_CODE_GRANT,
     },
-    issuer::x_site_tc::{prepare_x_site_tc, XSiteTCIssuanceInput},
     transparency::{
-        verify_signed_checkpoint, CheckpointHistory, MemoryContentLog, PinnedContentLog,
+        verify_signed_checkpoint, CheckpointHistory, LogId, PendingLogged44, PinnedContentLog,
     },
     verifier::{
         admission_snapshot::{AdmissionSnapshot, SnapshotBucket, ADMISSION_SNAPSHOT_VERSION},
@@ -34,10 +34,13 @@ use prudent_core::{
     capability::ScopeSet,
     clock::{Clock, SystemClock},
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef, XSiteTrustBundle},
+    credentials::{
+        AdmissionAudience, CapabilityDelta, DidUri, FederationGroup, MemberVC, StatusListRef,
+        XSiteTC, XSiteTrustBundle,
+    },
     identity::{derive_keyset_from_seed, keyfile::write_keyset, KeySetBytes},
     status_list::StatusListBucket,
-    transparency::{AnchorEntropy, CommitmentOpening, LoggedEnvelope44},
+    transparency::LoggedEnvelope44,
 };
 use reqwest::StatusCode;
 use serde_json::{json, Value};
@@ -58,10 +61,44 @@ const STATUS_URL: &str = "https://site.example/status/0.cbor";
 const ORIGIN: &str = "fixture.example/site";
 const BIN: &str = env!("CARGO_BIN_EXE_prudent-enrollmentd");
 
+fn fixture_log_response(
+    request: &[u8],
+    log_id: LogId,
+    signer: &signed_note::Ed25519NoteSigner,
+) -> (Vec<u8>, String) {
+    let payload: Value = serde_json::from_slice(request).expect("public log request");
+    let anchor = &payload["hashedRekordRequestV002"];
+    assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
+    let canonical_entry = json!({
+        "apiVersion": "0.0.2",
+        "kind": "hashedrekord",
+        "spec": {"hashedRekordV002": {
+            "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
+            "signature": anchor["signature"],
+        }},
+    });
+    let mut leaf = Sha256::new();
+    leaf.update([0]);
+    leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
+    let leaf = leaf.finalize();
+    let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
+    let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
+    note.add_sigs(&[signer]).expect("signed checkpoint");
+    let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
+    let body = serde_json::to_vec(&json!({
+        "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
+        "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
+        "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
+    }))
+    .expect("log response JSON");
+    (body, note)
+}
+
 #[tokio::test]
-async fn federation_bundle_stages_only_the_configured_audience() {
+async fn federation_commands_retry_the_exact_request_and_stage_only_the_configured_audience() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     let did = DidUri::new("did:web:site.example").unwrap();
     let (_, site_keys) = derive_keyset_from_seed([0x71; 32]);
     let (peer_keys, _) = derive_keyset_from_seed([0x72; 32]);
@@ -74,45 +111,70 @@ async fn federation_bundle_stages_only_the_configured_audience() {
     let verifier_key =
         signed_note::new_encoded_ed25519_verifier_key(&name, &log_key.verifying_key());
     let pin = PinnedContentLog::new(ORIGIN.to_owned(), verifier_key.clone()).unwrap();
-    let log = MemoryContentLog::new(pin.id());
-    let capacities = ScopeSet::from_strings(["mesh.peer"]).unwrap();
-    let now = SystemClock.now_ms();
-    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
-    let pending = prepare_x_site_tc(
-        XSiteTCIssuanceInput {
-            tc_id: [0x75; 16],
-            issuer_did: did.clone(),
-            subject_did: DidUri::new("did:web:peer.example").unwrap(),
-            subject_root_pubkeys: KeySetBytes::from(&peer_keys),
-            recognised_capabilities: capacities.clone(),
-            issuer_parent_caps: capacities,
-            valid_from: now - 1_000,
-            valid_until: now + 60_000,
-            status_list_ref: StatusListRef::new("https://site.example/federation-status", 0, 1)
-                .unwrap(),
-        },
-        &site_keys,
-        &audience,
-        pin.id(),
-        CommitmentOpening::new([0x76; 32]),
-        AnchorEntropy::new([0x77; 32]),
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = tcp.local_addr().unwrap();
+    let certificate = rcgen::generate_simple_self_signed(vec![address.ip().to_string()]).unwrap();
+    fs::write(root.join("log.der"), certificate.cert.der()).unwrap();
+    let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![certificate.cert.der().clone()],
+        rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der()).into(),
     )
     .unwrap();
-    let logged = pending.submit(&log, now / 1_000).await.unwrap();
-    let carrier = logged.encode().unwrap();
-    let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
-    let checkpoint = &logged.receipt.inclusion.checkpoint;
-    let text = format!(
-        "{ORIGIN}\n{}\n{}\n",
-        checkpoint.tree_size,
-        STANDARD.encode(checkpoint.root_hash)
+    let listener = local_tls::LocalTls {
+        tcp,
+        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(tls)),
+    };
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let signer = Arc::new(signed_note::Ed25519NoteSigner::new(name, log_key));
+    let log_id = pin.id();
+    let log_task = tokio::spawn(
+        axum::serve(
+            listener,
+            Router::new().route(
+                "/api/v2/log/entries",
+                axum::routing::post({
+                    let requests = requests.clone();
+                    let signer = signer.clone();
+                    move |body: axum::body::Bytes| {
+                        let requests = requests.clone();
+                        let signer = signer.clone();
+                        async move {
+                            let mut requests = requests.lock().unwrap();
+                            requests.push(body.to_vec());
+                            if requests.len() == 1 {
+                                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                            }
+                            let (response, _) =
+                                fixture_log_response(&body, log_id, signer.as_ref());
+                            (StatusCode::OK, response).into_response()
+                        }
+                    }
+                }),
+            ),
+        )
+        .into_future(),
     );
-    let mut note = signed_note::Note::new(text.as_bytes(), &[]).unwrap();
-    note.add_sigs(&[&signer]).unwrap();
-    let history = root.join("checkpoint.sqlite");
-    CheckpointHistory::initialize(&history, &pin, &note.to_bytes(), now / 1_000).unwrap();
-    let input = root.join("link.cbor");
-    fs::write(&input, &carrier).unwrap();
+    let now = SystemClock.now_ms();
+    let audience = AdmissionAudience::new([0x21; 32]).unwrap();
+    let unsigned = XSiteTC {
+        tc_id: [0x75; 16],
+        issuer: did.clone(),
+        subject: DidUri::new("did:web:peer.example").unwrap(),
+        subject_root_pubkeys: KeySetBytes::from(&peer_keys),
+        recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        valid_from: now - 1_000,
+        valid_until: now + 150_000,
+        status_list_ref: StatusListRef::new("https://site.example/federation-status", 0, 1)
+            .unwrap(),
+    };
+    let claim = root.join("claim.cbor");
+    fs::write(&claim, unsigned.encode_payload()).unwrap();
 
     let configuration = |audience: &str| {
         format!(
@@ -131,7 +193,7 @@ status_bucket = 0
 status_capacity = 8
 status_history = "{root}/status.sqlite"
 status_history_id = "{audience}"
-log_submit_url = "https://fixture.example/log/entries"
+log_submit_url = "https://{address}/api/v2/log/entries"
 log_tls_root_der = "{root}/log.der"
 log_origin = "{ORIGIN}"
 log_verifier_key = "{verifier_key}"
@@ -142,6 +204,147 @@ log_verifier_key = "{verifier_key}"
     };
     let config = root.join("site.toml");
     fs::write(&config, configuration(&hex::encode(audience.as_bytes()))).unwrap();
+    let group = FederationGroup {
+        group_id: [0x79; 16],
+        member_sites: vec![did.clone(), unsigned.subject.clone()],
+        unified_capabilities: unsigned.recognised_capabilities.clone(),
+        valid_from: unsigned.valid_from,
+        valid_until: unsigned.valid_until,
+        issuer: did.clone(),
+        status_list_ref: StatusListRef::new(STATUS_URL, 0, 4).unwrap(),
+    };
+    let delta = CapabilityDelta {
+        delta_id: [0x7a; 16],
+        vc_id_ref: [0x7b; 16],
+        added_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        removed_capabilities: ScopeSet::from_strings(["audit.read"]).unwrap(),
+        valid_from: unsigned.valid_from,
+        valid_until: unsigned.valid_until,
+        issuer: did.clone(),
+        status_list_ref: StatusListRef::new(STATUS_URL, 0, 5).unwrap(),
+    };
+    let issuer_keys = KeySetBytes::from(&site_keys.public_keys());
+    for (kind, purpose, payload) in [
+        (
+            "federation-group",
+            CosePurpose::FederationGroup,
+            group.encode_payload(),
+        ),
+        (
+            "capability-delta",
+            CosePurpose::CapabilityDelta,
+            delta.encode_payload(),
+        ),
+    ] {
+        let claim = root.join(format!("{kind}.cbor"));
+        let pending = root.join(format!("{kind}.pending"));
+        fs::write(&claim, &payload).unwrap();
+        let result = Command::new(BIN)
+            .args(["federation-prepare", "--config"])
+            .arg(&config)
+            .args(["--kind", kind, "--claim"])
+            .arg(&claim)
+            .arg("--out")
+            .arg(&pending)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let retained = fs::read(pending).unwrap();
+        let pending = PendingLogged44::restore_private(
+            &retained,
+            audience.context(purpose),
+            &issuer_keys,
+            pin.id(),
+        )
+        .unwrap();
+        assert_eq!(pending.artifact().payload, payload);
+    }
+    let pending = root.join("pending.bin");
+    let prepare = |scope| {
+        Command::new(BIN)
+            .args(["federation-prepare", "--config"])
+            .arg(&config)
+            .args(["--kind", "x-site-trust", "--parent-scope", scope, "--claim"])
+            .arg(&claim)
+            .arg("--out")
+            .arg(&pending)
+            .output()
+            .unwrap()
+    };
+    assert!(!prepare("audit.read").status.success());
+    assert!(!pending.exists());
+    let result = prepare("mesh.peer");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let prepared = fs::read(&pending).unwrap();
+    assert_eq!(
+        fs::metadata(&pending).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(requests.lock().unwrap().is_empty());
+
+    let input = root.join("link.cbor");
+    let submit = || {
+        let mut command = Command::new(BIN);
+        command
+            .args(["federation-submit", "--config"])
+            .arg(&config)
+            .args(["--kind", "x-site-trust", "--pending"])
+            .arg(&pending)
+            .arg("--out")
+            .arg(&input);
+        tokio::task::spawn_blocking(move || command.output().unwrap())
+    };
+
+    let mut wrong_audience = *audience.as_bytes();
+    wrong_audience[31] ^= 1;
+    fs::write(&config, configuration(&hex::encode(wrong_audience))).unwrap();
+    assert!(!submit().await.unwrap().status.success());
+    assert!(!input.exists());
+    assert!(requests.lock().unwrap().is_empty());
+    fs::write(&config, configuration(&hex::encode(audience.as_bytes()))).unwrap();
+
+    let mut damaged = prepared.clone();
+    damaged[8] ^= 1;
+    fs::write(&pending, damaged).unwrap();
+    assert!(!submit().await.unwrap().status.success());
+    assert!(requests.lock().unwrap().is_empty());
+    fs::write(&pending, &prepared).unwrap();
+
+    let failed = submit().await.unwrap();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("HTTP 503"));
+    assert!(!input.exists());
+    assert_eq!(fs::read(&pending).unwrap(), prepared);
+    let result = submit().await.unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let (_, note) = {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], requests[1]);
+        fixture_log_response(&requests[0], log_id, signer.as_ref())
+    };
+    log_task.abort();
+    let carrier = fs::read(&input).unwrap();
+    let logged = LoggedEnvelope44::decode(&carrier).unwrap();
+    assert_eq!(
+        XSiteTC::decode_from_envelope(&logged.envelope).unwrap(),
+        unsigned
+    );
+    let history = root.join("checkpoint.sqlite");
+    CheckpointHistory::initialize(&history, &pin, note.as_bytes(), now / 1_000).unwrap();
+
     let run = |history: &Path, output: &Path| {
         Command::new(BIN)
             .args(["federation-bundle", "--config"])
@@ -430,31 +633,8 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
                     "retry must log the same credential commitment"
                 );
             }
-            let payload: Value = serde_json::from_slice(&request).expect("public log request");
+            let (body, note) = fixture_log_response(&request, log_id, &signer);
             previous_request = Some(request);
-            let anchor = &payload["hashedRekordRequestV002"];
-            assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
-            let canonical_entry = json!({
-                "apiVersion": "0.0.2",
-                "kind": "hashedrekord",
-                "spec": {"hashedRekordV002": {
-                    "data": {"algorithm": "SHA2_512", "digest": anchor["digest"]},
-                    "signature": anchor["signature"],
-                }},
-            });
-            let mut leaf = Sha256::new();
-            leaf.update([0]);
-            leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
-            let leaf = leaf.finalize();
-            let text = format!("{ORIGIN}\n1\n{}\n", STANDARD.encode(leaf));
-            let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
-            note.add_sigs(&[&signer]).expect("signed checkpoint");
-            let note = String::from_utf8(note.to_bytes()).expect("signed note bytes");
-            let body = serde_json::to_vec(&json!({
-            "logIndex": "0", "logId": {"keyId": STANDARD.encode(log_id.0)},
-            "kindVersion": {"kind": "hashedrekord", "version": "0.0.2"},
-            "integratedTime": "0", "inclusionProof": {"hashes": [], "checkpoint": {"envelope": note}},
-        })).expect("log response JSON");
             if attempt == 0 {
                 fs::rename(&log_status, &log_displaced_status)
                     .expect("isolate status during logging");
