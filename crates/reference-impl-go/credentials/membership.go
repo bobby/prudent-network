@@ -24,6 +24,7 @@ var (
 	ErrMembershipGroup   = errors.New("federation group lacks a trusted administrator or required path coverage")
 	ErrMembershipRevoked = errors.New("membership evidence is revoked")
 	ErrChainPublication  = errors.New("federation link is absent from its current Site publication")
+	ErrNoLivePublication = errors.New("federation admission requires at least one live publication")
 )
 
 // MembershipSources supplies authenticated local state for one decision.
@@ -99,6 +100,22 @@ type TrustBundleSource interface {
 // decision clock so the authority is checked again after the network work.
 func (v *MembershipVerifier) VerifyWithLivePublication(ctx context.Context, wire []byte, deltas [][]byte,
 	sources MembershipSources, publication TrustBundleSource, clock func() (uint64, error)) (VerifiedMembership, error) {
+	return v.verifyPublications(ctx, wire, deltas, sources, publication, nil, clock)
+}
+
+// VerifyWithCachedPublication requires at least one live pull and permits
+// fresh, exact publication observations for other links from the same source.
+func (v *MembershipVerifier) VerifyWithCachedPublication(ctx context.Context, wire []byte, deltas [][]byte,
+	sources MembershipSources, cache *PublicationCache, clock func() (uint64, error)) (VerifiedMembership, error) {
+	if cache == nil {
+		return VerifiedMembership{}, ErrPublicationCache
+	}
+	return v.verifyPublications(ctx, wire, deltas, sources, cache.source, cache, clock)
+}
+
+func (v *MembershipVerifier) verifyPublications(ctx context.Context, wire []byte, deltas [][]byte,
+	sources MembershipSources, publication TrustBundleSource, cache *PublicationCache,
+	clock func() (uint64, error)) (VerifiedMembership, error) {
 	if clock == nil {
 		return VerifiedMembership{}, ErrMembershipPolicy
 	}
@@ -109,7 +126,19 @@ func (v *MembershipVerifier) VerifyWithLivePublication(ctx context.Context, wire
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
-	started, err := clock()
+	var lastTime uint64
+	readTime := func() (uint64, error) {
+		now, err := clock()
+		if err != nil {
+			return 0, err
+		}
+		if now < lastTime {
+			return 0, ErrTime
+		}
+		lastTime = now
+		return now, nil
+	}
+	started, err := readTime()
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
@@ -124,6 +153,8 @@ func (v *MembershipVerifier) VerifyWithLivePublication(ctx context.Context, wire
 	for i, delta := range deltas {
 		savedDeltas[i] = bytes.Clone(delta)
 	}
+	live := false
+	var issuers []string
 	for hop, carrier := range presentation.Chain {
 		logged, err := decodeLoggedHybrid44(carrier, maxCarrierCredential)
 		if err != nil {
@@ -133,26 +164,64 @@ func (v *MembershipVerifier) VerifyWithLivePublication(ctx context.Context, wire
 		if err != nil {
 			return VerifiedMembership{}, err
 		}
-		bundle, err := publication.FetchTrustBundle(ctx, claim.Issuer)
+		if cache == nil {
+			bundle, err := publication.FetchTrustBundle(ctx, claim.Issuer)
+			if err != nil {
+				return VerifiedMembership{}, fmt.Errorf("link %d publication: %w", hop, err)
+			}
+			if !matchesPublication(bundle, claim.Issuer, carrier) {
+				return VerifiedMembership{}, fmt.Errorf("link %d: %w", hop, ErrChainPublication)
+			}
+			live = true
+			continue
+		}
+
+		issuers = append(issuers, claim.Issuer)
+		at, err := readTime()
+		if err != nil {
+			return VerifiedMembership{}, err
+		}
+		cached := cache.cachedMatch(claim.Issuer, carrier, at)
+		if live && cached {
+			continue
+		}
+		matched, err := cache.pull(ctx, claim.Issuer, carrier, at)
+		if errors.Is(err, ErrPublicationUnavailable) && cached {
+			continue
+		}
 		if err != nil {
 			return VerifiedMembership{}, fmt.Errorf("link %d publication: %w", hop, err)
 		}
-		if bundle.Issuer != claim.Issuer || len(bundle.TCs) > maxTrustBundleTCs ||
-			!slices.ContainsFunc(bundle.TCs, func(published []byte) bool { return bytes.Equal(published, carrier) }) {
+		if !matched {
 			return VerifiedMembership{}, fmt.Errorf("link %d: %w", hop, ErrChainPublication)
 		}
+		live = true
+	}
+	if !live {
+		return VerifiedMembership{}, ErrNoLivePublication
 	}
 	if err := ctx.Err(); err != nil {
 		return VerifiedMembership{}, err
 	}
-	finished, err := clock()
+	finished, err := readTime()
 	if err != nil {
 		return VerifiedMembership{}, err
 	}
-	if finished < started {
+	member, err = v.verifyPresentation(presentation, savedDeltas, sources, finished)
+	if err != nil || cache == nil {
+		return member, err
+	}
+	final, err := readTime()
+	if err != nil {
+		return VerifiedMembership{}, err
+	}
+	if final >= member.ValidUntilMS {
 		return VerifiedMembership{}, ErrTime
 	}
-	return v.verifyPresentation(presentation, savedDeltas, sources, finished)
+	if hop, missing := cache.firstMissing(issuers, presentation.Chain, final); missing {
+		return VerifiedMembership{}, fmt.Errorf("link %d: %w", hop, ErrChainPublication)
+	}
+	return member, nil
 }
 
 func (v *MembershipVerifier) verifyPresentation(presentation Presentation, deltas [][]byte, sources MembershipSources,

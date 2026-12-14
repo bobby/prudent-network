@@ -34,6 +34,10 @@ pub enum ResolverError {
     #[error("HTTPS fetch failed: {0}")]
     Http(String),
 
+    /// A transfer timed out or the service temporarily could not serve it.
+    #[error("HTTPS discovery publication is temporarily unavailable")]
+    PublicationUnavailable,
+
     /// Document body exceeded the L7 size cap before parsing started.
     /// Caught by the fetch layer to avoid spending parse cycles on
     /// adversarial inputs.
@@ -177,12 +181,10 @@ impl DidResolver {
         url: reqwest::Url,
         limit: usize,
     ) -> Result<Vec<u8>, ResolverError> {
-        let mut resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| ResolverError::Http(format!("{e}")))?;
+        let mut resp = self.client.get(url).send().await.map_err(fetch_error)?;
+        if matches!(resp.status().as_u16(), 502..=504) {
+            return Err(ResolverError::PublicationUnavailable);
+        }
         if !resp.status().is_success() {
             return Err(ResolverError::Http(format!(
                 "non-success status {}",
@@ -198,11 +200,7 @@ impl DidResolver {
             return Err(ResolverError::BodyTooLarge);
         }
         let mut body = Vec::new();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| ResolverError::Http(format!("body read: {e}")))?
-        {
+        while let Some(chunk) = resp.chunk().await.map_err(fetch_error)? {
             if chunk.len() > limit - body.len() {
                 return Err(ResolverError::BodyTooLarge);
             }
@@ -287,6 +285,27 @@ impl DidResolver {
     pub(crate) fn lookup_fresh(&self, did_uri: &str) -> Option<DidDocument> {
         self.cache_get(did_uri).map(|cached| cached.document)
     }
+}
+
+fn fetch_error(error: reqwest::Error) -> ResolverError {
+    if error.is_timeout() {
+        return ResolverError::PublicationUnavailable;
+    }
+    let mut cause = std::error::Error::source(&error);
+    while let Some(current) = cause {
+        if current.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::HostUnreachable
+                    | std::io::ErrorKind::NetworkUnreachable
+            )
+        }) {
+            return ResolverError::PublicationUnavailable;
+        }
+        cause = current.source();
+    }
+    ResolverError::Http(error.without_url().to_string())
 }
 
 /// Map a `did:web:host` URI to its `.well-known/did.json` HTTPS URL.

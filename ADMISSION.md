@@ -456,7 +456,17 @@ procedure is not evidence that those gates have already been met.
    using a discovered credential. The fresh-publication verifier pulls every
    presented federation link and rechecks authority after the pulls. Directly
    trusted issuers do not require a federation link.
-3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
+3. **Caching:** The mixed publication verifier requires at least one successful
+   live pull per federated decision. It may reuse a source-local observation of
+   the exact carrier bytes for other links. Each successful pull replaces the
+   Site's cached publication, so a carrier absent from a newer bundle is
+   immediately unavailable from that cache. A transport timeout or temporary
+   service unavailability may use fresh cache evidence if another link is
+   confirmed live. An invalid publication is a rejection. Cache age uses the
+   caller's bounded decision time and is checked again before approval.
+   The nominal cache duration is 24 hours and the maximum Disaster Mode
+   duration is 30 days. All links still require current authenticated
+   status, signatures and transparency receipts.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
 
