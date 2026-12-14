@@ -71,13 +71,16 @@ pub enum EnrollmentWalletError {
 
 /// Opaque device-bound credential response awaiting Site verification.
 #[derive(uniffi::Object)]
-pub struct PendingMobileEnrollment(PendingEnrollment);
+pub struct PendingMobileEnrollment {
+    response: PendingEnrollment,
+    wallet_context: Arc<()>,
+}
 
 #[uniffi::export]
 impl PendingMobileEnrollment {
     /// Encode the response for app-private retry storage.
     pub fn retry_bytes(&self) -> Result<Vec<u8>, EnrollmentWalletError> {
-        self.0
+        self.response
             .retry_bytes()
             .map_err(|_| EnrollmentWalletError::IssuerResponse)
     }
@@ -86,6 +89,7 @@ impl PendingMobileEnrollment {
 /// Wallet for one operator-approved Site. Run its I/O methods on an app worker.
 #[derive(uniffi::Object)]
 pub struct EnrollmentWallet {
+    context: Arc<()>,
     issuer: DidUri,
     wallet: WalletHttps,
     status: Arc<HttpsStatusProvider>,
@@ -174,17 +178,23 @@ impl EnrollmentWallet {
     }
 
     /// Refresh the two independently pinned sources and verify this response.
-    /// Reusing `pending` after a refresh error makes no new issuer request.
+    /// Reusing `pending` on this wallet after a refresh error makes no new
+    /// issuer request. After reopening the wallet, restore the saved response
+    /// with the retained signer before refreshing either source.
     /// Returns the existing canonical logged member credential format.
     pub fn verify_pending(
         &self,
         pending: Arc<PendingMobileEnrollment>,
     ) -> Result<Vec<u8>, EnrollmentWalletError> {
+        if !Arc::ptr_eq(&self.context, &pending.wallet_context) {
+            return Err(EnrollmentWalletError::IssuerResponse);
+        }
+        let time = DecisionTime::new(self.clock.clone());
+        time.interval().map_err(|_| EnrollmentWalletError::Clock)?;
         self.runtime.block_on(async {
-            let time = DecisionTime::new(self.clock.clone());
             let (status, checkpoint) = tokio::join!(
                 self.status.refresh(),
-                pending.0.refresh_checkpoint(
+                pending.response.refresh_checkpoint(
                     &self.checkpoints,
                     &self.trusted_root,
                     self.log_id,
@@ -205,7 +215,7 @@ impl EnrollmentWallet {
                 self.log_id,
             );
             let (credential, _) = pending
-                .0
+                .response
                 .verify(&verifier, self.scope.clone(), time)
                 .await
                 .map_err(|_| EnrollmentWalletError::Verification)?;
@@ -224,7 +234,10 @@ impl EnrollmentWallet {
         pending
             .check_retry_binding(&self.trusted_root, self.log_id)
             .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
-        Ok(Arc::new(PendingMobileEnrollment(pending)))
+        Ok(Arc::new(PendingMobileEnrollment {
+            response: pending,
+            wallet_context: self.context.clone(),
+        }))
     }
 
     fn open_with_clock(
@@ -333,6 +346,7 @@ impl EnrollmentWallet {
             .build()
             .map_err(|_| EnrollmentWalletError::IssuerConnection)?;
         Ok(Self {
+            context: Arc::new(()),
             issuer,
             wallet,
             status,

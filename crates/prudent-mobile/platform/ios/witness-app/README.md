@@ -51,8 +51,9 @@ provisioned build for installation.
    witnessed offer**, select it, and enter the PIN if supplied. Choose **Verify
    credential**. If authority is unavailable or the app restarts, open the
    same identity and retry verification. The app protects one pending response
-   with iOS Complete Protection and excludes it from backups. It checks the
-   device, Site, and log binding before refreshing authority. A verified save
+   with iOS Complete Protection and excludes it from backups. It restores the
+   response into the current wallet and checks its device, Site and log binding
+   before refreshing authority. A verified save
    clears the pending copy. Discard it explicitly to request a new offer.
 4. Save the verified member credential. Then choose **Authorize Mobile Nebula
    public key** and select the exact public PEM from the original setup. Send

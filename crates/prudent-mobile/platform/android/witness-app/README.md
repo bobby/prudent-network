@@ -74,8 +74,8 @@ to create witnessed offers and present the approved HTTPS wallet routes.
    Choose **Verify credential**. If the Site sources are temporarily
    unavailable, retry verification. After an app restart, open the same
    identity to resume the saved response. The app holds one pending response
-   in private storage outside backups and verifies its device, Site, and log
-   binding before refreshing authority. A verified save clears the pending
+   in private storage outside backups. It restores the response into the current
+   wallet and checks its device, Site and log binding before refreshing authority. A verified save clears the pending
    copy. Discard it explicitly to request a new offer.
 4. Choose **Save verified member credential**. Then choose **Authorize Mobile
    Nebula public key**, select the original public PEM, and save the signed

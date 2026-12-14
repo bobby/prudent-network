@@ -162,6 +162,8 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         }],
     };
     let status_available = Arc::new(AtomicBool::new(false));
+    let status_requests = Arc::new(AtomicUsize::new(0));
+    let checkpoint_requests = Arc::new(AtomicUsize::new(0));
     let material = Arc::new(FixtureMaterial::default());
     let routes = axum::Router::new()
         .nest(
@@ -172,7 +174,9 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             "/status/0.cbor",
             get({
                 let available = status_available.clone();
+                let requests = status_requests.clone();
                 move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
                     let ready = available.load(Ordering::SeqCst);
                     let bytes = status_wire.clone();
                     async move {
@@ -190,7 +194,9 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             get({
                 let log = log.clone();
                 let signer = note_signer.clone();
+                let requests = checkpoint_requests.clone();
                 move || {
+                    requests.fetch_add(1, Ordering::SeqCst);
                     let log = log.clone();
                     let signer = signer.clone();
                     async move {
@@ -222,6 +228,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     )
     .expect("initialize wallet log floor");
 
+    let clock = Arc::new(FixedClock::new(NOW));
     let open_wallet = || {
         EnrollmentWallet::open_with_clock(
             EnrollmentSite {
@@ -244,7 +251,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
                 log_tls_root_der: root_der.clone(),
             },
             directory.path(),
-            Arc::new(FixedClock::new(NOW)),
+            clock.clone(),
         )
         .expect("open protected mobile wallet")
     };
@@ -269,9 +276,24 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         pending.retry_bytes().expect("save pending response"),
     )
     .unwrap();
-    drop(pending);
     drop(wallet);
     let wallet = open_wallet();
+    let reads = (
+        status_requests.load(Ordering::SeqCst),
+        checkpoint_requests.load(Ordering::SeqCst),
+    );
+    assert!(reads.0 > 0 && reads.1 > 0);
+    assert!(matches!(
+        wallet.verify_pending(pending),
+        Err(EnrollmentWalletError::IssuerResponse)
+    ));
+    assert_eq!(
+        reads,
+        (
+            status_requests.load(Ordering::SeqCst),
+            checkpoint_requests.load(Ordering::SeqCst),
+        )
+    );
     let saved = std::fs::read(stored).unwrap();
     let other_signer = Arc::new(EnrollmentSigner::new(vec![0xa7; 32]).unwrap());
     assert!(matches!(
@@ -287,6 +309,19 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let pending = wallet
         .restore_pending(wallet_signer.clone(), saved)
         .expect("resume the original response");
+    clock.set(NOW - 1);
+    assert!(matches!(
+        wallet.verify_pending(pending.clone()),
+        Err(EnrollmentWalletError::Clock)
+    ));
+    assert_eq!(
+        reads,
+        (
+            status_requests.load(Ordering::SeqCst),
+            checkpoint_requests.load(Ordering::SeqCst),
+        )
+    );
+    clock.set(NOW);
     assert!(matches!(
         wallet.verify_pending(pending.clone()),
         Err(EnrollmentWalletError::AuthorityRefresh)
@@ -305,6 +340,10 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     assert_eq!(member.issuer, did);
     status_available.store(false, Ordering::SeqCst);
     let wallet = open_wallet();
+    let reads = (
+        status_requests.load(Ordering::SeqCst),
+        checkpoint_requests.load(Ordering::SeqCst),
+    );
     wallet
         .check_saved_credential(wallet_signer.clone(), verified.clone())
         .expect("the same saved credential remains exportable offline");
@@ -328,6 +367,13 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         wallet.check_saved_credential(wallet_signer, vec![0xf6]),
         Err(EnrollmentWalletError::IssuerResponse)
     ));
+    assert_eq!(
+        reads,
+        (
+            status_requests.load(Ordering::SeqCst),
+            checkpoint_requests.load(Ordering::SeqCst),
+        )
+    );
     assert_eq!(log.len().expect("issued count after retry"), 1);
     assert_eq!(material.token_requests.load(Ordering::SeqCst), 1);
     assert_eq!(material.credential_requests.load(Ordering::SeqCst), 1);
