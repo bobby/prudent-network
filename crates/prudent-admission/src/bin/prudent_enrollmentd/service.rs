@@ -63,7 +63,7 @@ const HOUR_MS: u64 = 3_600_000;
 type Failure = Box<dyn std::error::Error + Send + Sync>;
 
 #[derive(Parser)]
-#[command(about = "Serve Prudent Site enrollment and create witnessed offers")]
+#[command(about = "Serve Prudent Site enrollment or authenticated time")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -75,6 +75,13 @@ enum Command {
     Serve {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Serve only authenticated time on a private Unix socket.
+    ServeTime {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        socket: PathBuf,
     },
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
@@ -115,6 +122,12 @@ struct Config {
     log_tls_root_der: PathBuf,
     log_origin: String,
     log_verifier_key: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeConfig {
+    authenticated_time: authenticated_time::Config,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -192,11 +205,11 @@ fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
 }
 
 async fn operator_time(State(policy): State<Arc<OfferPolicy>>) -> Response {
-    match policy
-        .authenticated_clock
-        .as_ref()
-        .and_then(|clock| clock.observation().ok())
-    {
+    time_response(policy.authenticated_clock.as_deref())
+}
+
+fn time_response(clock: Option<&authenticated_time::AuthenticatedClock>) -> Response {
+    match clock.and_then(|clock| clock.observation().ok()) {
         Some(observation) => {
             ([(header::CACHE_CONTROL, "no-store")], Json(observation)).into_response()
         }
@@ -331,6 +344,27 @@ fn bind_socket(
     let guard = SocketPath(path);
     fs::set_permissions(&guard.0, fs::Permissions::from_mode(mode))?;
     Ok((listener, guard))
+}
+
+async fn serve_time(config: TimeConfig, path: PathBuf) -> Result<(), Failure> {
+    let poller = authenticated_time::Poller::new(config.authenticated_time)?;
+    let clock = poller.clock();
+    let router = Router::new()
+        .route(
+            OPERATOR_TIME_PATH,
+            get(
+                |State(clock): State<Arc<authenticated_time::AuthenticatedClock>>| async move {
+                    time_response(Some(clock.as_ref()))
+                },
+            ),
+        )
+        .with_state(clock);
+    let (listener, _guard) = bind_socket(path, 0o600, 0o077)?;
+    tokio::try_join!(
+        axum::serve(listener, router).into_future(),
+        authenticated_time::run(Some(poller)),
+    )?;
+    Ok(())
 }
 
 async fn serve(config: Config) -> Result<(), Failure> {
@@ -577,6 +611,11 @@ pub async fn run() -> Result<(), Failure> {
             let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
             let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
             serve(config).await
+        }
+        Command::ServeTime { config, socket } => {
+            let bytes = read_bounded(&config, MAX_CONFIG_BYTES)?;
+            let config = toml::from_str(std::str::from_utf8(&bytes)?)?;
+            serve_time(config, socket).await
         }
         Command::Offer {
             admin_socket,

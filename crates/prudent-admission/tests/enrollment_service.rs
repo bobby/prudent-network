@@ -502,6 +502,80 @@ async fn stock_service_requires_fresh_authenticated_time_after_expiry_and_restar
     exercise_online_status(true).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expired_time() {
+    use prudent_admission::local_time::{load_operator_time, OPERATOR_TIME_PATH};
+
+    let sources = roughtime::TimeServers::start().await;
+    let directory = tempfile::tempdir().expect("private receiver directory");
+    let config = directory.path().join("time.toml");
+    let socket = directory.path().join("time.sock");
+    fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&config, sources.config()).unwrap();
+    sources.set_available(false);
+    let mut service = Server(
+        Command::new(BIN)
+            .arg("serve-time")
+            .arg("--config")
+            .arg(&config)
+            .arg("--socket")
+            .arg(&socket)
+            .spawn()
+            .expect("start time-only service"),
+    );
+    let client = unix_client(&socket);
+    let endpoint = format!("http://localhost{OPERATOR_TIME_PATH}");
+    let unavailable = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(response) = client.get(&endpoint).send().await {
+                break response;
+            }
+            assert!(
+                service.0.try_wait().unwrap().is_none(),
+                "time service exited"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("time-only service starts without upstream time");
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    for route in ["offer", "token", "credential"] {
+        let response = client
+            .post(format!("http://localhost/{route}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    sources.set_available(true);
+    let imported = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(clock) = load_operator_time(&socket).await {
+                break clock;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("receiver obtains the first authenticated observation");
+    sources.set_available(false);
+    assert!(
+        imported.sample().is_ok(),
+        "retained observation still usable"
+    );
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        imported.sample().is_err(),
+        "importing time cannot reset its age"
+    );
+    assert_eq!(
+        client.get(&endpoint).send().await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+    );
+}
+
 async fn exercise_online_status(use_authenticated_time: bool) {
     #[cfg(target_os = "linux")]
     let time_servers = if use_authenticated_time {

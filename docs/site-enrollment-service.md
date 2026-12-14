@@ -207,6 +207,27 @@ authenticated bounds and checks the resulting signed times. Inventory
 withdrawal recording remains available when time is unavailable. Running
 Nebula receivers still use their local clocks.
 
+### Publish authenticated time on a receiver host
+
+Run the time-only mode on a Linux receiver that needs a local authenticated
+observation. Its TOML file contains only the `[authenticated_time]` table
+and the three approved server entries shown above. It uses the same polling,
+holdover and uncertainty checks as the Site service. This mode needs no Site
+keys, credential stores or enrollment sockets.
+
+```sh
+prudent-enrollmentd serve-time \
+  --config /etc/prudent/receiver-time.toml \
+  --socket /run/prudent-receiver-time/time.sock
+```
+
+Create the socket directory with mode `0700` for the local account that will
+read the observation. The socket is mode `0600` and serves `GET /authority-time`.
+The endpoint is unavailable until the host obtains a usable observation. A
+consumer in the same Linux time namespace can project the original observation
+until its holdover or uncertainty limit is reached. Stock Nebula still needs
+a receiver-side gate to stop traffic when time becomes unusable.
+
 
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
 the operator can prove an older issuance receipt against the current signed
