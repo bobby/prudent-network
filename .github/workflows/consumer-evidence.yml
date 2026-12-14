@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "dev/federation-testbed/**"
+      - "crates/reference-impl-go/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-core/src/nebula_withdrawals.rs"
       - "crates/prudent-mesh/src/bin/prudent-meshd.rs"
@@ -19,6 +20,7 @@ on:
   pull_request:
     paths:
       - "dev/federation-testbed/**"
+      - "crates/reference-impl-go/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-core/src/nebula_withdrawals.rs"
       - "crates/prudent-mesh/src/bin/prudent-meshd.rs"
@@ -63,6 +65,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.89.0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: crates/reference-impl-go/go.mod
+          cache: false
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: consumer-evidence
@@ -124,6 +130,8 @@ jobs:
             sh -ec 'mount --bind "$1" /usr/local/bin; shift; systemd-analyze verify --man=no "$@"' verify \
             "$unit_bins" dev/federation-testbed/systemd/prudent-nebula-withdrawals-{origin,publish}.service \
             dev/federation-testbed/systemd/prudent-nebula-publisher-time.service
+          export PRUDENT_NEBULA_GO_WITNESS="$RUNNER_TEMP/prudent-nebula-go-witness"
+          go -C crates/reference-impl-go test -mod=readonly -c -o "$PRUDENT_NEBULA_GO_WITNESS" ./credentials
           export PRUDENT_NEBULA_LAB_BIN_DIR="$RUNNER_TEMP/nebula-v1.12.0"
           export PRUDENT_NEBULA_LAB_CADDY="$RUNNER_TEMP/caddy-v2.11.9/caddy"
           export PRUDENT_SIMPLEX_LAB_BIN_DIR="$RUNNER_TEMP/simplex-pilot-assets"

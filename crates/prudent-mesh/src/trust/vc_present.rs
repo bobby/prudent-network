@@ -444,6 +444,19 @@ pub(crate) async fn verify_peer_vc(
     required_scope: &Scope,
     time: prudent_core::clock::DecisionTime,
 ) -> Result<VerifiedClaim, TrustError> {
+    let input = peer_verifier_input(peer_vc, required_scope, time)?;
+    verifier
+        .verify_async(input)
+        .await
+        .map_err(|_| TrustError::PeerVcInvalid)
+}
+
+#[cfg(feature = "admission-trust")]
+pub(crate) fn peer_verifier_input(
+    peer_vc: &VcPresentation,
+    required_scope: &Scope,
+    time: prudent_core::clock::DecisionTime,
+) -> Result<VerifierInput, TrustError> {
     let envelope =
         LoggedEnvelope44::decode(&peer_vc.vc_cbor).map_err(|e| TrustError::Codec(e.to_string()))?;
 
@@ -457,7 +470,7 @@ pub(crate) async fn verify_peer_vc(
         })
         .collect::<Result<_, _>>()?;
 
-    let input = VerifierInput {
+    Ok(VerifierInput {
         evidence: prudent_admission::verifier::MembershipEvidence {
             envelope,
             chain,
@@ -472,12 +485,7 @@ pub(crate) async fn verify_peer_vc(
         },
         required_capability: required_scope.clone(),
         time,
-    };
-
-    verifier
-        .verify_async(input)
-        .await
-        .map_err(|_| TrustError::PeerVcInvalid)
+    })
 }
 
 // --- dCBOR decode helpers ---------------------------------------------------

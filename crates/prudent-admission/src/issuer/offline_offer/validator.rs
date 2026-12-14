@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 
 use ed25519_dalek::VerifyingKey;
+use prudent_core::clock::DecisionTime;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::{DidUri, OfflineCredentialOffer};
 use thiserror::Error;
@@ -103,32 +104,77 @@ pub fn validate_offer(
     now_ms: u64,
     replay_cache: &dyn ReplayCache,
 ) -> Result<ValidatedOffer, OfferError> {
+    let offer = authenticate_offer(
+        envelope_bytes,
+        expected_issuer_did,
+        expected_issuer_root_pubkey,
+        |expires_at| {
+            if now_ms > expires_at {
+                return Err(OfferError::Expired {
+                    now: now_ms,
+                    expires_at,
+                });
+            }
+            Ok(())
+        },
+    )?;
+    redeem(offer, replay_cache)
+}
+
+/// Redeem under the bounded outage policy. Both clock bounds must remain
+/// valid through release. A claim that commits before a clock failure stays
+/// recorded even when the credential cannot be released.
+pub fn validate_offer_with_time(
+    envelope_bytes: &[u8],
+    expected_issuer_did: &DidUri,
+    expected_issuer_root_pubkey: &VerifyingKey,
+    time: DecisionTime,
+    replay_cache: &dyn ReplayCache,
+) -> Result<ValidatedOffer, OfferError> {
+    let check = |expires_at| {
+        time.check_interval_until(expires_at)
+            .map(|_| ())
+            .map_err(OfferError::from)
+    };
+    let offer = authenticate_offer(
+        envelope_bytes,
+        expected_issuer_did,
+        expected_issuer_root_pubkey,
+        check,
+    )?;
+    check(offer.expires_at)?;
+    let validated = redeem(offer, replay_cache)?;
+    check(validated.offer.expires_at)?;
+    Ok(validated)
+}
+
+fn authenticate_offer(
+    envelope_bytes: &[u8],
+    expected_issuer_did: &DidUri,
+    expected_issuer_root_pubkey: &VerifyingKey,
+    check_expiry: impl FnOnce(u64) -> Result<(), OfferError>,
+) -> Result<OfflineCredentialOffer, OfferError> {
     let env = Ed25519Envelope::decode(envelope_bytes)?;
     let offer = OfflineCredentialOffer::decode_from_envelope(&env)?;
-
     if offer.issuer_did != *expected_issuer_did {
         return Err(OfferError::IssuerDidMismatch {
             expected: expected_issuer_did.as_str().to_string(),
             actual: offer.issuer_did.as_str().to_string(),
         });
     }
+    check_expiry(offer.expires_at)?;
+    env.verify(
+        prudent_core::codec::CosePurpose::OfflineOffer,
+        expected_issuer_root_pubkey,
+    )?;
+    Ok(offer)
+}
 
-    if now_ms > offer.expires_at {
-        return Err(OfferError::Expired {
-            now: now_ms,
-            expires_at: offer.expires_at,
-        });
-    }
-
-    // The expected operation supplies the authenticated COSE purpose.
-    (env)
-        .verify(
-            prudent_core::codec::CosePurpose::OfflineOffer,
-            expected_issuer_root_pubkey,
-        )
-        .map_err(OfferError::EnvelopeDecode)?;
-
-    if !replay_cache.redeem_once(expected_issuer_did, offer.offer_id)? {
+fn redeem(
+    offer: OfflineCredentialOffer,
+    replay_cache: &dyn ReplayCache,
+) -> Result<ValidatedOffer, OfferError> {
+    if !replay_cache.redeem_once(&offer.issuer_did, offer.offer_id)? {
         return Err(OfferError::Replayed);
     }
     Ok(ValidatedOffer { offer })

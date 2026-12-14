@@ -11,7 +11,7 @@
 //! post-I/O checks bound results but do not authenticate the clock. Memory policy runs directly under
 //! madsim, exercising the same verification and transition rules.
 
-use std::sync::Arc;
+use std::{num::NonZeroU64, sync::Arc};
 
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{DecisionTime, DecisionValidity, TimeInterval};
@@ -21,6 +21,8 @@ use prudent_core::credentials::{
     CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, XSiteTC,
 };
 use prudent_core::identity::KeySetBytes;
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use prudent_core::transparency::CheckpointRef;
 use prudent_core::transparency::LoggedEnvelope44;
 
 use super::chain::{walk_chain_interval, ChainLink, ChainOutcome, TrustedRoot};
@@ -30,6 +32,11 @@ use super::known_status::KnownStatusReferences;
 #[cfg(feature = "durable-status")]
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+#[cfg(all(feature = "durable-status", not(madsim)))]
+use super::{HttpsStatusProvider, ObservedStatusBuckets};
+use crate::discovery::{
+    publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
+};
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
@@ -136,6 +143,7 @@ impl core::fmt::Debug for MembershipEvidence {
 pub const MAX_MEMBERSHIP_ARTIFACT_BYTES: usize = 64 * 1024;
 pub const MAX_MEMBERSHIP_EVIDENCE_BYTES: usize = 512 * 1024;
 
+#[derive(Clone)]
 pub struct VerifierInput {
     pub evidence: MembershipEvidence,
     pub required_capability: Scope,
@@ -286,7 +294,7 @@ impl VerifiedRac {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        self.validity.check()
+        self.validity.check_interval().map(TimeInterval::latest_ms)
     }
     pub fn claim(&self) -> &prudent_core::credentials::Rac {
         &self.claim
@@ -361,10 +369,76 @@ pub struct Verifier {
     policy_context: Arc<()>,
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
+    status_max_age_ms: u64,
     sth_cache: Arc<dyn STHCache>,
     rekor_log_id: LogId,
     #[cfg(feature = "durable-status")]
     root_lineage: Option<SiteRootGuard>,
+}
+
+enum ReceiptPolicy<'a> {
+    Cached(&'a dyn STHCache),
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    Collect(&'a mut Vec<CheckpointRef>),
+}
+
+struct ReceiptChecks<'a> {
+    policy: ReceiptPolicy<'a>,
+    log: LogId,
+    time: &'a DecisionTime,
+}
+
+impl ReceiptChecks<'_> {
+    fn check(
+        &mut self,
+        logged: &LoggedEnvelope44,
+        purpose: CosePurpose,
+        issuer: &KeySetBytes,
+    ) -> Result<u64, VerifierError> {
+        let leaf = logged.expected_leaf(purpose, issuer, &self.log.0)?;
+        let proof = &logged.receipt.inclusion;
+        match &mut self.policy {
+            ReceiptPolicy::Cached(cache) => verify_receipt_at(
+                *cache,
+                self.log,
+                &leaf,
+                proof,
+                self.time.interval()?.earliest_ms() / 1000,
+            )
+            .map_err(|error| match error {
+                ContentLogError::Rekor(error) => VerifierError::Rekor(error),
+                error => VerifierError::ContentLog(error),
+            }),
+            #[cfg(all(feature = "durable-status", not(madsim)))]
+            ReceiptPolicy::Collect(refs) => {
+                crate::transparency::content::verify_content_math(&leaf, proof)?;
+                if !refs.contains(&proof.checkpoint) {
+                    refs.push(proof.checkpoint.clone());
+                }
+                // Only the later real cache checks determine receipt authority.
+                Ok(u64::MAX)
+            }
+        }
+    }
+}
+
+#[cfg(all(feature = "durable-status", not(madsim)))]
+fn require_live_status(
+    observations: Option<&ObservedStatusBuckets>,
+    references: &KnownStatusReferences,
+) -> Result<(), VerifierError> {
+    if observations.is_some_and(|buckets| !buckets.covers(references)) {
+        return Err(VerifierError::EnrollmentStatusNotObserved);
+    }
+    Ok(())
+}
+
+struct SignedMembership {
+    logged: LoggedEnvelope44,
+    claim: MemberVC,
+    issuer_pubkeys: KeySetBytes,
+    effective_capabilities: ScopeSet,
+    chain: Option<ChainOutcome>,
 }
 
 impl Verifier {
@@ -374,34 +448,123 @@ impl Verifier {
         &self.trusted_roots
     }
 
-    /// Prepare a separate verification policy for one direct enrollment whose
-    /// receipt may predate the mirror's current checkpoint. Verify the receipt
-    /// against this policy's configured issuer and log before requesting tiles.
+    /// Refresh the enrollment catalogue after authenticating the member
+    /// credential and its issuer chain locally. Full current authority still
+    /// requires status, receipts, capability, and publication verification.
     #[cfg(all(feature = "durable-status", not(madsim)))]
-    pub async fn prepare_direct_enrollment(
+    pub async fn refresh_enrollment_status(
         &self,
-        credential: &LoggedEnvelope44,
-        source: &crate::transparency::CheckpointTileSource,
-        time: DecisionTime,
-    ) -> Result<Self, crate::issuer::oid4vci::wallet::EnrollmentCheckpointError> {
-        use crate::issuer::oid4vci::wallet::{
-            refresh_direct_member_receipt, EnrollmentCheckpointError,
-        };
+        input: &VerifierInput,
+        source: &HttpsStatusProvider,
+    ) -> Result<ObservedStatusBuckets, VerifierError> {
+        input.evidence.validate_limits()?;
+        let verifier = self.clone();
+        let evidence = input.evidence.clone();
+        let time = input.time.clone();
+        tokio::task::spawn_blocking(move || {
+            let signed = verifier.authenticate_signed_membership(&evidence, time.interval()?)?;
+            time.check_interval_until(signed.claim.valid_until)?;
+            Ok::<_, VerifierError>(())
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                VerifierError::WorkerPanicked
+            } else {
+                VerifierError::WorkerCancelled
+            }
+        })??;
+        Ok(source.refresh_observed_buckets().await)
+    }
 
-        let claim = MemberVC::decode_from_envelope(&credential.envelope)
-            .map_err(|_| EnrollmentCheckpointError::Binding)?;
-        let issuer = self
-            .trusted_roots
-            .iter()
-            .find(|root| root.site == claim.issuer)
-            .ok_or(EnrollmentCheckpointError::Binding)?;
-        let sth_cache =
-            refresh_direct_member_receipt(credential, source, issuer, self.rekor_log_id, time)
+    /// Verify enrollment against one authenticated head, including receipts
+    /// whose checkpoints have aged out of the local history. A required live
+    /// status sweep must cover the authenticated path before fetching tiles
+    /// or checking current federation publications. Source refresh cannot
+    /// extend the deadline established by already authenticated evidence.
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    pub async fn verify_enrollment_with_sources(
+        &self,
+        input: VerifierInput,
+        observations: Option<&ObservedStatusBuckets>,
+        checkpoints: Option<&crate::transparency::CheckpointTileSource>,
+        publications: &impl BundleFetcher,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        let refreshed;
+        let (verifier, initial_deadline) = if let Some(source) = checkpoints {
+            let (with_receipts, deadline) = self
+                .prepare_refreshed_receipts(&input, observations, source)
                 .await?;
+            refreshed = with_receipts;
+            (&refreshed, deadline)
+        } else {
+            (self, u64::MAX)
+        };
+        if input.evidence.chain.is_empty() {
+            let claim = verifier
+                .verify_async(input)
+                .await?
+                .restrict_valid_until(initial_deadline)?;
+            require_live_status(observations, claim.status_references())?;
+            return Ok(claim);
+        }
+
+        input.evidence.validate_limits()?;
+        let initial = verifier
+            .verify_async(input.clone())
+            .await?
+            .restrict_valid_until(initial_deadline)?;
+        require_live_status(observations, initial.status_references())?;
+        let claim = verifier
+            .finish_publications(input, initial.valid_until(), publications, None)
+            .await?;
+        require_live_status(observations, claim.status_references())?;
+        Ok(claim)
+    }
+
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    async fn prepare_refreshed_receipts(
+        &self,
+        input: &VerifierInput,
+        observations: Option<&ObservedStatusBuckets>,
+        source: &crate::transparency::CheckpointTileSource,
+    ) -> Result<(Self, u64), VerifierError> {
+        input.evidence.validate_limits()?;
+        let verifier = self.clone();
+        let evidence = input.evidence.clone();
+        let required = input.required_capability.clone();
+        let time = input.time.clone();
+        let (status, refs, deadline) = tokio::task::spawn_blocking(move || {
+            let mut refs = Vec::new();
+            let member = verifier.authenticate_member_with_receipts(
+                &evidence,
+                time,
+                ReceiptPolicy::Collect(&mut refs),
+            )?;
+            if !member.effective_capabilities.contains(&required) {
+                return Err(VerifierError::CapabilityNotGranted(required));
+            }
+            Ok::<_, VerifierError>((member.known_status, refs, member.authority_valid_until))
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                VerifierError::WorkerPanicked
+            } else {
+                VerifierError::WorkerCancelled
+            }
+        })??;
+        require_live_status(observations, &status)?;
+        input.time.check_interval_until(deadline)?;
+        let cache = source
+            .refresh_for_receipts(self.rekor_log_id, &refs, input.time.clone())
+            .await
+            .map_err(VerifierError::ReceiptCheckpointRefresh)?;
+        input.time.check_interval_until(deadline)?;
         let mut verifier = self.clone();
-        verifier.sth_cache = sth_cache;
+        verifier.sth_cache = cache;
         verifier.policy_context = Arc::new(());
-        Ok(verifier)
+        Ok((verifier, deadline))
     }
 
     /// Construct a verifier.
@@ -444,11 +607,22 @@ impl Verifier {
             policy_context: Arc::new(()),
             trusted_roots,
             status_provider,
+            status_max_age_ms: u64::MAX,
             sth_cache,
             rekor_log_id,
             #[cfg(feature = "durable-status")]
             root_lineage: None,
         }
+    }
+
+    /// Apply a stricter age limit measured from each status bucket's signed
+    /// issue time. Previously authenticated membership belongs to the
+    /// original policy and cannot be reused under this limit.
+    pub fn with_status_max_age(&self, max_age_ms: NonZeroU64) -> Self {
+        let mut verifier = self.clone();
+        verifier.status_max_age_ms = self.status_max_age_ms.min(max_age_ms.get());
+        verifier.policy_context = Arc::new(());
+        verifier
     }
 
     /// Build a Site's admission verifier from its independently retained lineage floor.
@@ -532,6 +706,100 @@ impl Verifier {
         }
     }
 
+    /// Verify a presentation using fresh publication for every presented
+    /// federation link. Use `HttpsBundleFetcher` for direct Site pulls.
+    /// Check normal authority before network requests and again after them
+    /// so an expired or revoked path cannot complete during the pull.
+    pub async fn verify_with_live_publication(
+        &self,
+        input: VerifierInput,
+        fetcher: &impl BundleFetcher,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, fetcher, None).await
+    }
+
+    /// Confirm at least one link live and check the remaining publications
+    /// against fresh evidence from the same source. An observed removal or
+    /// invalid response prevents authorization.
+    pub async fn verify_with_cached_publication<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        cache: &PublicationCache<F>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, cache.source(), Some(cache))
+            .await
+    }
+
+    async fn verify_publications<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        fetcher: &F,
+        cache: Option<&PublicationCache<F>>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        if input.evidence.chain.is_empty() {
+            return self.verify_async(input).await;
+        }
+        input.evidence.validate_limits()?;
+        let initial = self.verify_async(input.clone()).await?;
+        self.finish_publications(input, initial.valid_until(), fetcher, cache)
+            .await
+    }
+
+    async fn finish_publications<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        initial_deadline: u64,
+        fetcher: &F,
+        cache: Option<&PublicationCache<F>>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        let mut live = false;
+        let mut carriers = Vec::with_capacity(input.evidence.chain.len());
+        for (hop, link) in input.evidence.chain.iter().enumerate() {
+            let now = input.time.check_interval_until(initial_deadline)?;
+            let issuer = XSiteTC::decode_from_envelope(&link.envelope.envelope)?.issuer;
+            let carrier = link.envelope.encode()?;
+            let publication_error = |source| VerifierError::ChainPublicationFetch { hop, source };
+            if let Some(cache) = cache {
+                let cached = cache
+                    .cached_match(&issuer, &carrier, now)
+                    .map_err(publication_error)?;
+                if !live || !cached {
+                    match cache.pull(&issuer, &carrier, now).await {
+                        Ok(true) => live = true,
+                        Ok(false) => return Err(VerifierError::ChainPublicationMismatch { hop }),
+                        Err(DiscoveryError::PublicationUnavailable { .. }) if cached => {}
+                        Err(source) => return Err(publication_error(source)),
+                    }
+                }
+                carriers.push((issuer, carrier));
+            } else {
+                let bundle = fetcher.fetch(&issuer).await.map_err(publication_error)?;
+                if !bundle_matches(&bundle, &issuer, &carrier) {
+                    return Err(VerifierError::ChainPublicationMismatch { hop });
+                }
+                live = true;
+            }
+        }
+        if !live {
+            return Err(VerifierError::NoLiveChainPublication);
+        }
+
+        let result = self
+            .verify_async(input)
+            .await?
+            .restrict_valid_until(initial_deadline)?;
+        if let Some(cache) = cache {
+            let now = result.check_interval()?;
+            if let Some(hop) = cache
+                .first_missing(&carriers, now)
+                .map_err(VerifierError::ChainPublicationCache)?
+            {
+                return Err(VerifierError::ChainPublicationMismatch { hop });
+            }
+        }
+        Ok(result)
+    }
+
     /// Verify a credential presentation. Ordered 8-step pipeline;
     /// each step short-circuits with one of ~20 discriminated
     /// `VerifierError` variants per L11:
@@ -610,7 +878,18 @@ impl Verifier {
         evidence: &MembershipEvidence,
         time: DecisionTime,
     ) -> Result<AuthenticatedMembership, VerifierError> {
-        let now = time.interval()?;
+        self.authenticate_member_with_receipts(
+            evidence,
+            time,
+            ReceiptPolicy::Cached(self.sth_cache.as_ref()),
+        )
+    }
+
+    fn authenticate_signed_membership(
+        &self,
+        evidence: &MembershipEvidence,
+        now: TimeInterval,
+    ) -> Result<SignedMembership, VerifierError> {
         self.check_active_root(now.earliest_ms())?;
         evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
@@ -624,8 +903,6 @@ impl Verifier {
         let logged = LoggedEnvelope44::decode(&evidence.envelope.encode()?)?;
         let envelope = &logged.envelope;
         let claim = MemberVC::decode_from_envelope(envelope)?;
-
-        let mut authority_valid_until = claim.valid_until;
 
         // Step 3: temporal validity.
         if now.earliest_ms() < claim.valid_from {
@@ -732,8 +1009,39 @@ impl Verifier {
                 e => VerifierError::EnvelopeDecode(e),
             })?;
 
+        Ok(SignedMembership {
+            logged,
+            claim,
+            issuer_pubkeys,
+            effective_capabilities: effective_caps,
+            chain: chain_outcome,
+        })
+    }
+
+    fn authenticate_member_with_receipts(
+        &self,
+        evidence: &MembershipEvidence,
+        time: DecisionTime,
+        policy: ReceiptPolicy<'_>,
+    ) -> Result<AuthenticatedMembership, VerifierError> {
+        let now = time.interval()?;
+        let mut receipts = ReceiptChecks {
+            policy,
+            log: self.rekor_log_id,
+            time: &time,
+        };
+        let SignedMembership {
+            logged,
+            claim,
+            issuer_pubkeys,
+            effective_capabilities: effective_caps,
+            chain: chain_outcome,
+        } = self.authenticate_signed_membership(evidence, now)?;
+        let mut authority_valid_until = claim.valid_until;
+
         // Step 6: status bucket check.
-        let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone());
+        let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone())
+            .with_max_age(self.status_max_age_ms);
         let revoked = statuses
             .is_revoked(&claim.issuer, &claim.status_list_ref)
             .map_err(|error| match error {
@@ -749,11 +1057,10 @@ impl Verifier {
         }
 
         // Detached receipt binds the exact signed artifact and authenticated issuer.
-        authority_valid_until = authority_valid_until.min(self.verify_receipt(
+        authority_valid_until = authority_valid_until.min(receipts.check(
             &logged,
             CosePurpose::MemberVc,
             &issuer_pubkeys,
-            &time,
         )?);
         // The chain walk authenticates each hop's signing keys; every hop must
         // also carry a content-bound receipt under those exact keys.
@@ -789,11 +1096,10 @@ impl Verifier {
                         bucket_index: tc.status_list_ref.bucket_index,
                     });
                 }
-                authority_valid_until = authority_valid_until.min(self.verify_receipt(
+                authority_valid_until = authority_valid_until.min(receipts.check(
                     &link.envelope,
                     CosePurpose::XSiteTrust,
                     &keys,
-                    &time,
                 )?);
                 keys = tc.subject_root_pubkeys;
             }
@@ -816,7 +1122,7 @@ impl Verifier {
             &claim,
             &issuer_pubkeys,
             &mut statuses,
-            &time,
+            &mut receipts,
             &mut authority_valid_until,
         )?;
         let effective_caps = apply_deltas(&effective_caps, &deltas);
@@ -849,7 +1155,7 @@ impl Verifier {
             &evidence.federation_groups,
             now,
             &mut statuses,
-            &time,
+            &mut receipts,
             &mut authority_valid_until,
         )?;
         if let Some(outcome) = &chain_outcome {
@@ -890,7 +1196,7 @@ impl Verifier {
         authority_valid_until =
             self.check_known_authority(&known_status, &time, authority_valid_until)?;
         Ok(AuthenticatedMembership {
-            credential_digest: MemberCredentialDigest::from_envelope(envelope)?,
+            credential_digest: MemberCredentialDigest::from_envelope(&logged.envelope)?,
             claim,
             effective_capabilities: effective_caps,
             authority_valid_until,
@@ -918,29 +1224,6 @@ impl Verifier {
         Ok(deadline)
     }
 
-    /// Check the private commitment and Merkle path against independently
-    /// selected, locally fresh authenticated checkpoint state.
-    fn verify_receipt(
-        &self,
-        logged: &LoggedEnvelope44,
-        purpose: CosePurpose,
-        issuer: &KeySetBytes,
-        time: &DecisionTime,
-    ) -> Result<u64, VerifierError> {
-        let leaf = logged.expected_leaf(purpose, issuer, &self.rekor_log_id.0)?;
-        verify_receipt_at(
-            self.sth_cache.as_ref(),
-            self.rekor_log_id,
-            &leaf,
-            &logged.receipt.inclusion,
-            time.interval()?.earliest_ms() / 1000,
-        )
-        .map_err(|error| match error {
-            ContentLogError::Rekor(error) => VerifierError::Rekor(error),
-            error => VerifierError::ContentLog(error),
-        })
-    }
-
     /// Verify credential-bound liveness for a member previously authenticated
     /// under this same policy instance (clones share its context). The cached
     /// authentication may predate an outage. Usable expiry is bounded by its
@@ -956,8 +1239,8 @@ impl Verifier {
         expected_issuer_did: &DidUri,
         time: DecisionTime,
     ) -> Result<VerifiedRac, VerifierError> {
-        let now_ms = time.now_ms()?;
-        member.check_time()?;
+        let now = time.interval()?;
+        member.validity.check_interval()?;
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
@@ -971,7 +1254,9 @@ impl Verifier {
         if !Arc::ptr_eq(&member.context, &self.policy_context) {
             return Err(VerifierError::MembershipContextMismatch);
         }
-        if now_ms < member.authenticated_at || now_ms >= member.authority_valid_until {
+        if now.earliest_ms() < member.authenticated_at
+            || now.latest_ms() >= member.authority_valid_until
+        {
             return Err(VerifierError::RacAuthorityTime);
         }
         if rac.credential_digest != member.credential_digest {
@@ -986,15 +1271,15 @@ impl Verifier {
                 actual: rac.issuer_did.as_str().to_string(),
             });
         }
-        if now_ms >= rac.valid_until {
+        if now.latest_ms() >= rac.valid_until {
             return Err(VerifierError::RacExpired {
-                now: now_ms,
+                now: now.latest_ms(),
                 valid_until: rac.valid_until,
             });
         }
-        if now_ms < rac.issued_at {
+        if now.earliest_ms() < rac.issued_at {
             return Err(VerifierError::RacNotYetValid {
-                now: now_ms,
+                now: now.earliest_ms(),
                 issued_at: rac.issued_at,
             });
         }
@@ -1016,9 +1301,11 @@ impl Verifier {
             &time,
             rac.valid_until.min(member.authority_valid_until),
         )?;
-        member.check_time()?;
+        member.validity.check_interval()?;
+        let validity = self.admitted_validity(time, valid_until)?;
+        validity.check_interval()?;
         Ok(VerifiedRac {
-            validity: self.admitted_validity(time, valid_until)?,
+            validity,
             claim: rac,
         })
     }
@@ -1036,7 +1323,7 @@ impl Verifier {
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
-        time.now_ms()?;
+        time.interval()?;
         #[cfg(not(madsim))]
         let result = {
             let verifier = self.clone();
@@ -1056,7 +1343,7 @@ impl Verifier {
         #[cfg(madsim)]
         let result = self.verify_rac(&rac_envelope, &member, &expected_issuer_did, time)?;
         result.check_time()?;
-        member.check_time()?;
+        member.validity.check_interval()?;
         Ok(result)
     }
 
@@ -1068,7 +1355,7 @@ impl Verifier {
         envelopes: &[LoggedEnvelope44],
         now: TimeInterval,
         statuses: &mut StatusChecks<'_>,
-        time: &DecisionTime,
+        receipts: &mut ReceiptChecks<'_>,
         deadline: &mut u64,
     ) -> Result<Vec<FederationGroup>, VerifierError> {
         let mut out = Vec::with_capacity(envelopes.len());
@@ -1118,11 +1405,10 @@ impl Verifier {
             if revoked {
                 return Err(VerifierError::FederationGroupRevoked { group_id });
             }
-            *deadline = (*deadline).min(self.verify_receipt(
+            *deadline = (*deadline).min(receipts.check(
                 &logged,
                 CosePurpose::FederationGroup,
                 &admin.root_pubkeys,
-                time,
             )?);
             out.push(group);
         }
@@ -1140,10 +1426,10 @@ impl Verifier {
         base: &MemberVC,
         issuer_pubkeys: &KeySetBytes,
         statuses: &mut StatusChecks<'_>,
-        time: &DecisionTime,
+        receipts: &mut ReceiptChecks<'_>,
         deadline: &mut u64,
     ) -> Result<Vec<CapabilityDelta>, VerifierError> {
-        let now = time.interval()?;
+        let now = receipts.time.interval()?;
         let mut out = Vec::with_capacity(envelopes.len());
         for env in envelopes {
             let logged = LoggedEnvelope44::decode(&env.encode()?)?;
@@ -1190,11 +1476,10 @@ impl Verifier {
             if revoked {
                 return Err(VerifierError::DeltaRevoked { delta_id });
             }
-            *deadline = (*deadline).min(self.verify_receipt(
+            *deadline = (*deadline).min(receipts.check(
                 &logged,
                 CosePurpose::CapabilityDelta,
                 issuer_pubkeys,
-                time,
             )?);
             out.push(delta);
         }

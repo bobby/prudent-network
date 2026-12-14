@@ -1,9 +1,8 @@
 //! Device-side host key authorization and issuer-side bounded input.
 use std::{fs::File, io::Read, path::Path};
 
-use prudent_core::{
-    identity::KeySetBytes,
-    nebula_host_key::{self, MAX_NEBULA_HOST_AUTHORIZATION_BYTES, MAX_NEBULA_PUBLIC_KEY_PEM_BYTES},
+use prudent_core::nebula_host_key::{
+    self, MAX_NEBULA_HOST_AUTHORIZATION_BYTES, MAX_NEBULA_PUBLIC_KEY_PEM_BYTES,
 };
 use prudent_mesh::daemon::{load_keyset, DaemonError};
 
@@ -43,13 +42,6 @@ pub fn authorize(
     publish_new_file(out, &authorization).map_err(DaemonError::NebulaEnrollmentOutput)
 }
 
-pub fn verify(
-    path: &Path,
-    deployment: &[u8; 32],
-    member: &KeySetBytes,
-) -> Result<[u8; 32], DaemonError> {
-    let wire = read(path, MAX_NEBULA_HOST_AUTHORIZATION_BYTES)?;
-    nebula_host_key::verify(&wire, deployment, member).map_err(|_| {
-        DaemonError::NebulaEnrollment("host key is not authorized for this member and deployment")
-    })
+pub fn read_authorization(path: &Path) -> Result<Vec<u8>, DaemonError> {
+    read(path, MAX_NEBULA_HOST_AUTHORIZATION_BYTES)
 }

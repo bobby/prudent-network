@@ -31,5 +31,12 @@ func (v *MembershipVerifier) VerifyDirectNebulaEnrollment(member, hostAuthorizat
 		!slices.Contains(verified.Scopes, witness.RequiredScope) {
 		return [32]byte{}, ErrDirectNebulaWitness
 	}
-	return VerifyNebulaHostKey(hostAuthorization, witness.Deployment, claim.Keys)
+	host, err := VerifyNebulaHostKey(hostAuthorization, witness.Deployment, claim.Keys)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	if err := verified.CheckTime(nowMS); err != nil {
+		return [32]byte{}, err
+	}
+	return host, nil
 }

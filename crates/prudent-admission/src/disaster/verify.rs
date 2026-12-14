@@ -76,6 +76,70 @@ impl Verifier {
         signed_round_open: &Ed25519Envelope,
         time: DecisionTime,
     ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        self.verify_disaster_with_check(
+            auth,
+            signed_officer_set,
+            signed_round_open,
+            time,
+            || Ok(()),
+        )
+    }
+
+    /// Reauthorize local peer access against an opened, authenticated recovery
+    /// log and the current issuer pin. The caller supplies the independently
+    /// retained floor when opening the log. A retained close denies even if
+    /// the signed issuance itself still has time left.
+    #[cfg(feature = "durable-status")]
+    pub fn verify_recovered_disaster_peer(
+        &self,
+        authorization: &[u8],
+        signed_officer_set: &Ed25519Envelope,
+        log: &super::SqliteDisasterLog,
+        time: DecisionTime,
+    ) -> Result<VerifiedDisasterClaim, VerifierError> {
+        let auth = DisasterAuthorization::decode_payload(authorization)
+            .map_err(|error| VerifierError::DisasterRoundLog(error.into()))?;
+        let now = time.interval()?;
+        self.check_active_root(now.earliest_ms())?;
+        let root = self
+            .trusted_roots()
+            .iter()
+            .find(|root| root.site == auth.site_did)
+            .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
+        let check = || {
+            log.recovered_opening(
+                root,
+                auth.round_id,
+                authorization,
+                time.interval()?.earliest_ms(),
+            )
+            .map_err(VerifierError::DisasterRoundLog)
+        };
+        let opening = check()?;
+        let mut grant = self.verify_disaster_with_check(
+            &auth,
+            signed_officer_set,
+            &opening,
+            time.clone(),
+            || check().map(|_| ()),
+        )?;
+        let peer =
+            ScopeSet::from_strings(["mesh.peer"]).map_err(|_| VerifierError::DisasterPeerScope)?;
+        grant.effective_capabilities = grant.effective_capabilities.intersect(&peer);
+        if grant.effective_capabilities.is_empty() {
+            return Err(VerifierError::DisasterPeerScope);
+        }
+        Ok(grant)
+    }
+
+    fn verify_disaster_with_check(
+        &self,
+        auth: &DisasterAuthorization,
+        signed_officer_set: &Ed25519Envelope,
+        signed_round_open: &Ed25519Envelope,
+        time: DecisionTime,
+        check: impl FnOnce() -> Result<(), VerifierError>,
+    ) -> Result<VerifiedDisasterClaim, VerifierError> {
         self.check_active_root(time.interval()?.earliest_ms())?;
         // Step 1: pin the trusted root for the claimed issuing Site.
         let root = self
@@ -139,6 +203,7 @@ impl Verifier {
         let deadline = verify_officer_quorum_interval(auth, &officer_set, now)
             .map_err(VerifierError::DisasterQuorumFailed)?;
 
+        check()?;
         self.check_active_root(time.check_interval_until(deadline)?.earliest_ms())?;
         time.check_interval_until(deadline)?;
         Ok(VerifiedDisasterClaim {

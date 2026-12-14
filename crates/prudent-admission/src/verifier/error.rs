@@ -42,6 +42,31 @@ pub enum VerifierError {
     WorkerPanicked,
     #[error("verification worker was cancelled")]
     WorkerCancelled,
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    #[error("could not authenticate enrollment receipt checkpoints: {0}")]
+    ReceiptCheckpointRefresh(#[source] crate::transparency::CheckpointTileError),
+
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    #[error("live status refresh did not cover enrollment authority")]
+    EnrollmentStatusNotObserved,
+
+    /// The verifier could not pull a current publication for a chain link.
+    #[error("federation link {hop} publication could not be fetched: {source}")]
+    ChainPublicationFetch {
+        hop: usize,
+        #[source]
+        source: crate::discovery::DiscoveryError,
+    },
+    /// The publication cache could not check the complete path.
+    #[error("federation path cache could not be checked: {0}")]
+    ChainPublicationCache(#[source] crate::discovery::DiscoveryError),
+    /// Every publication observation came from cache.
+    #[error("federation admission requires at least one live publication")]
+    NoLiveChainPublication,
+    /// The expected Site did not publish the exact presented carrier.
+    #[error("federation link {hop} is absent from its current Site publication")]
+    ChainPublicationMismatch { hop: usize },
+
     #[error("directly trusted issuer must not carry an unused TC path")]
     UnusedDirectTrustChain,
 
@@ -339,6 +364,13 @@ pub enum VerifierError {
     /// timestamp.
     #[error("RAC not yet valid: now={now} < issued_at={issued_at}")]
     RacNotYetValid { now: u64, issued_at: u64 },
+
+    #[cfg(feature = "durable-status")]
+    #[error("recovered disaster round rejected: {0}")]
+    DisasterRoundLog(#[source] crate::disaster::DisasterIssuerError),
+    #[cfg(feature = "durable-status")]
+    #[error("recovered disaster authorization grants no local peer access")]
+    DisasterPeerScope,
 
     // --- Phase 1B.5: Disaster Mode (ADR-0022) ---------------------
     /// Verifying a disaster-issued credential's officer quorum failed

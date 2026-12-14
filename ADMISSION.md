@@ -446,7 +446,27 @@ procedure is not evidence that those gates have already been met.
 
 1. **Push path (faster):** the member presents an `XSiteTCBundle` inline with their VC during a peer authentication attempt. The bundle is a CBOR sequence of X-Site TCs in chain order: `[A→B, B→C]`.
 2. **Pull path (canonical):** the verifier validates each TC in the bundle by fetching the issuer's DID Document and confirming the TC is currently published in the `XSiteTrustBundle` service entry (§9). The verifier MUST validate at least one chain link via the pull path; the rest MAY be cache-validated.
-3. **Caching:** verifiers cache validated `(issuer, subject)` X-Site TCs for 24 hours (configurable). Stale cache entries trigger a pull-path revalidation. Disaster Mode extends cache validity to 30 days.
+   For a host-only `did:web` Site, the bundle endpoint uses HTTPS on the same
+   host and default HTTPS port as the DID Document. The operator supplies the
+   Sites eligible for network traversal. A discovered link cannot expand this
+   set. Redirects are refused. A
+   pulled bundle is limited to 1 MiB and its declared issuer must equal the
+   requested Site. The live pull compares the exact published credential
+   bytes. Apply the normal signature, status and transparency checks before
+   using a discovered credential. The fresh-publication verifier pulls every
+   presented federation link and rechecks authority after the pulls. Directly
+   trusted issuers do not require a federation link.
+3. **Caching:** The mixed publication verifier requires at least one successful
+   live pull per federated decision. It may reuse a source-local observation of
+   the exact carrier bytes for other links. Each successful pull replaces the
+   Site's cached publication, so a carrier absent from a newer bundle is
+   immediately unavailable from that cache. A transport timeout or temporary
+   service unavailability may use fresh cache evidence if another link is
+   confirmed live. An invalid publication is a rejection. Cache age uses the
+   caller's bounded decision time and is checked again before approval.
+   The nominal cache duration is 24 hours and the maximum Disaster Mode
+   duration is 30 days. All links still require current authenticated
+   status, signatures and transparency receipts.
 
 **No transitive trust by default.** A → B and B → C does not imply A → C. Operators who want transitivity publish a **Federation Group Credential** explicitly enumerating the transitive group's members and capability scope.
 
@@ -766,10 +786,14 @@ StatusSnapshot = {
     { "bucket": 2, "frozen": false, "merkle_root": <32 B>, "url": "..." }
   ],
   "snapshot_at": <epoch ms>,
-  "roughtime_proof": <bytes>,              // Roughtime attestation per §8.2
-  "site_sig": <COSE_Sign1>
+  "roughtime_proof": <bytes>               // Roughtime attestation per §8.2
 }
 ```
+
+The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot` and
+empty external binding. The receiver checks the configured Site key and issuer
+DID. Each bucket number occurs once at most. Admission still checks the signed
+bucket and current bounded time.
 
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains
@@ -980,7 +1004,17 @@ Each Site publishes its DID Document at `https://site.example/.well-known/did.js
 - The `rotation-log` service entry is v1-optional / v2-required.
 - The `disaster-officers` service entry, when present, contains the current officer set as a signed CBOR document — see §8.4.
 
-**Document signing.** The DID Document is fetched over HTTPS (carrying TLS authenticity). Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification.
+**Discovery JSON profile.** A document is one JSON object with a nonempty string
+`id`. Verification methods, relationship references and services are arrays when
+present. Verification methods use string `id`, `type` and `controller`, with
+optional `publicKeyMultibase`. Service entries use string `id`, `type` and
+`serviceEndpoint`. Relationship references are strings. Duplicate JSON object
+members are rejected, including in extensions, and at most 127 JSON containers
+may be nested, counting the document itself. The first service entry of a
+requested type supplies the endpoint. The caller establishes authority for
+keys and endpoints separately.
+
+**Document signing.** For host-only `did:web` identifiers, Prudent fetches the document directly from the requested host over HTTPS and rejects redirects. The resolver enforces a 64 KiB body limit while receiving the response and checks the document's `id` before caching. Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification. The companion uses the strict COSE profile with purpose `did-document` and empty external binding. Its embedded payload must exactly equal the provisioned or fetched body bytes. The signature verifier limits the companion to 96 KiB. The offline verifier supplies the independently trusted Ed25519 Site root and selects the intended Site and an acceptable document revision.
 
 **DisasterOfficerSet wire format:**
 
@@ -1179,7 +1213,14 @@ and authorization semantics have separate checks.
 
 ### 12.3 Two-implementation gate
 
-v1 is not considered frozen until at least two independent implementations pass the conformance vectors byte-for-byte. The Rust reference implementation is primary; the second SHOULD be in a different language stack (Go, Python, or TypeScript) to surface determinism bugs.
+v1 is not considered frozen until at least two independent implementations pass the conformance vectors byte-for-byte. The Rust
+reference implementation is primary and the Go implementation supplies the
+independent check for the pilot profile. The
+[conformance inventory](spec/conformance-inventory.toml) identifies the retained
+pilot contracts and the remaining evidence. The
+[Conformance workflow](.github/workflows/conformance.yml) checks the inventory
+and exercises the locked test corpus. A pilot freeze candidate runs that
+workflow with the `require_pilot_v1` input enabled.
 
 ### 12.4 Versioning
 

@@ -308,6 +308,16 @@ explicit blocking callers; memory policy executes directly under madsim.
 
 ## Check status history during supervised recovery
 
+For each pilot Site, record the approved status catalogue and issuer pins,
+checkpoint mirror and log pin, permitted federation publication Sites and
+time policy in the [private pilot approval](pilot-field-acceptance.md).
+Record SHA-256 digests for the deployed authority configuration, catalogue
+and separately provisioned public pin files. Keep the approved source
+settings and recovery references with the second operator, outside the backup.
+Compare the actual configuration, catalogue and pin files with that record
+before allowing the restored issuer to refresh sources. Confirm the effective
+log mirror, federation Sites and time policy if supplied separately.
+
 Quiesce writes before taking a consistent backup. On the trusted system,
 record this fingerprint through an authenticated channel and keep the
 approved value independently of the database and its configuration.
@@ -384,3 +394,23 @@ snapshot is a later event requiring consumer renewal/withdrawal.
 There is no automatic expiry extension in disaster mode. Complete outage policy,
 authoritative live feeds and existing-session withdrawal remain separate
 milestone gates.
+
+### Independent Go HTTPS sweep
+
+The Go reference reads the same signed bucket catalogue and uses only its
+configured canonical HTTPS URLs. It compares the exact issuer, URL and bucket,
+authenticates each response, and measures time before the sweep and at commit.
+It commits the accepted observations together in one protected-file replacement.
+Rejected and unavailable buckets retain their original bytes and signed expiry.
+If nothing is accepted, the history and its floor stay unchanged.
+
+The caller supplies the independently retained floor and retains the returned
+floor before using fresh admission. An error during the local commit requires
+reopening against the independently held floor or following the recovery
+procedure. Reconciliation uses the retained denial path for an earlier
+authenticated revocation. Refresh output reports aggregate counts.
+
+The [shared HTTPS status corpus](../spec/vectors/status-list/https-refresh)
+runs the Rust and Go sources against the same signed buckets and bounded
+clock intervals. It compares refresh counts, current status, retained
+revocation and the set of requested bucket URLs.

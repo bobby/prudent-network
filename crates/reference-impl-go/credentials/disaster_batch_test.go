@@ -198,6 +198,58 @@ func TestIndependentDisasterBatch(t *testing.T) {
 			t.Fatalf("%s reconciliation with bounds %v: got %v, want %v", c.name, c.bounds, err, c.want)
 		}
 	}
+	authorization := read("disaster-authorization", "authorization.cbor")
+	roster := read("disaster-authorization", "roster.cbor")
+	current := RetainedDisasterRound{Round: roundID, Floor: floors[2]}
+	peer := func(records [][]byte, floor DisasterLogFloor, time roughtime.Interval) (RecoveredDisasterPeer, error) {
+		return VerifyRecoveredDisasterPeer(authorization, roster, records,
+			RetainedDisasterRound{Round: roundID, Floor: floor}, site, rootKeys, time)
+	}
+	if _, err := peer(batch.records[:1], floors[1], roughtime.Interval{EarliestMS: now, LatestMS: now}); !errors.Is(err, ErrDisasterIssuance) {
+		t.Fatalf("opening alone returned %v", err)
+	}
+	allowed, err := peer(batch.records[:2], floors[2], roughtime.Interval{EarliestMS: now, LatestMS: now})
+	_, _, device := fixtureKeys(t, 0xff)
+	if err != nil || allowed != (RecoveredDisasterPeer{Site: site, Thumbprint: device.Thumbprint()}) {
+		t.Fatalf("restored open round did not authorize the expected local peer: %v", err)
+	}
+	if _, err := peer(batch.records[:2], floors[2], roughtime.Interval{EarliestMS: now, LatestMS: now + 501}); !errors.Is(err, ErrDisasterQuorum) {
+		t.Fatalf("outage without a valid quorum through the interval returned %v", err)
+	}
+	closedWire := read("disaster-batch", "round.cbor")
+	_, approved, err := ReconcileLoggedDisasterBatch(
+		closedWire, site, rootKeys, current, policy, checkpoint.Receipt(),
+		roughtime.Interval{EarliestMS: now + 100, LatestMS: now + 101},
+	)
+	if err != nil || approved != floors[3] {
+		t.Fatalf("reconciling the exact issued prefix returned %+v, %v", approved, err)
+	}
+	healedAt := roughtime.Interval{EarliestMS: now + 101, LatestMS: now + 101}
+	if _, err := peer(batch.records[:2], approved, healedAt); !errors.Is(err, ErrDisasterLogFloor) {
+		t.Fatalf("approved closed floor allowed restoration of the open prefix: %v", err)
+	}
+	if _, err := peer(batch.records, approved, healedAt); !errors.Is(err, ErrDisasterClosed) {
+		t.Fatalf("a reconciled close allowed new emergency admission: %v", err)
+	}
+	ordinary, err := NewMembershipVerifier(map[string]KeySet{site: rootKeys}, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	presentation, err := (Presentation{Member: closedWire}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result, err := ordinary.Verify(presentation, nil, NewMembershipSources(
+		func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
+			return checkpoint.Receipt(), nil
+		},
+		func(string, StatusReference, uint64) (StatusObservation, error) {
+			t.Error("audit evidence reached ordinary membership status")
+			return StatusObservation{}, ErrStatusReference
+		},
+	), healedAt.EarliestMS); err == nil || len(result.Scopes) != 0 {
+		t.Fatalf("audit evidence conveyed ordinary membership: %+v, %v", result.Scopes, err)
+	}
 	if _, err := VerifyLoggedDisasterBatch(
 		read("disaster-batch", "invalid-receipt.cbor"), site, rootKeys, policy, checkpoint.Receipt(), now,
 	); !errors.Is(err, ErrCredentialReceipt) {

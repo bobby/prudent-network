@@ -104,14 +104,9 @@ func (s *CheckpointTileSource) Refresh(ctx context.Context, previous TrustedChec
 	}
 	var proof [][32]byte
 	if oldSize > 0 && next.TreeSize > oldSize {
-		tiles := make(map[checkpointTile][]byte)
-		ranges := consistencyRanges(oldSize, next.TreeSize)
-		for _, span := range ranges {
-			hash, err := s.rangeHash(ctx, span, next.TreeSize, tiles)
-			if err != nil {
-				return CheckpointRefresh{}, err
-			}
-			proof = append(proof, hash)
+		proof, err = s.consistencyPath(ctx, oldSize, next.TreeSize)
+		if err != nil {
+			return CheckpointRefresh{}, err
 		}
 	}
 	observed, err := clock()
@@ -203,6 +198,19 @@ func checkpointTileIndex(index uint64) string {
 		path = fmt.Sprintf("x%03d/%s", index%1000, path)
 	}
 	return path
+}
+
+func (s *CheckpointTileSource) consistencyPath(ctx context.Context, older, newer uint64) ([][32]byte, error) {
+	var path [][32]byte
+	tiles := make(map[checkpointTile][]byte)
+	for _, span := range consistencyRanges(older, newer) {
+		hash, err := s.rangeHash(ctx, span, newer, tiles)
+		if err != nil {
+			return nil, err
+		}
+		path = append(path, hash)
+	}
+	return path, nil
 }
 
 type checkpointRange struct {

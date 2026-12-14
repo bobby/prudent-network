@@ -52,6 +52,10 @@ fn fixture(kind: SiteRootTransitionKind) -> Fixture {
 }
 
 fn fixture_observed_at(kind: SiteRootTransitionKind, observed_at: u64) -> Fixture {
+    fixture_with_log(kind, observed_at, LogId([19; 32]))
+}
+
+fn fixture_with_log(kind: SiteRootTransitionKind, observed_at: u64, log: LogId) -> Fixture {
     let (prior, prior_secret) = derive_keyset_from_seed([1; 32]);
     let (new, new_secret) = derive_keyset_from_seed([2; 32]);
     let (first, first_secret) = derive_keyset_from_seed([3; 32]);
@@ -67,7 +71,7 @@ fn fixture_observed_at(kind: SiteRootTransitionKind, observed_at: u64) -> Fixtur
             vec![KeySetBytes::from(&first), KeySetBytes::from(&second)],
         )
         .unwrap(),
-        log: LogId([19; 32]),
+        log,
     };
     let claim = SiteRootTransition {
         issuer: state.issuer.clone(),
@@ -494,25 +498,35 @@ mod admission_cutover {
     use super::*;
     use std::{
         collections::HashMap,
+        fs,
         io::Write,
+        path::Path,
         sync::{Arc, Mutex},
     };
 
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use flate2::{write::GzEncoder, Compression};
     use prudent_admission::verifier::{
         root_lineage::{SiteRootLineage, SiteRootLineageCommit, SiteRootLineageFloor},
         ChainLink, InMemoryRawStatusProvider, MembershipEvidence, SignedStatusProvider,
-        StatusHistory, Verifier, VerifierError, VerifierInput,
+        StatusBucketProvider, StatusHistory, Verifier, VerifierError, VerifierInput,
+    };
+    use prudent_admission::{
+        issuer::rac::{InMemoryChallengeStore, NonceMaterial, RacServer},
+        transparency::{CheckpointHistory, PinnedContentLog},
     };
     use prudent_core::{
         capability::{Scope, ScopeSet},
+        clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval},
         codec::cose_sign1::Ed25519Envelope,
         credentials::{MemberVC, StatusListRef, XSiteTC},
         identity::KeySetTyped,
+        reaffirmation::{ReAffirmProof, ReAffirmRequest},
         status_list::StatusListBucket,
         transparency::LoggedEnvelope44,
     };
 
+    const ORIGIN: &str = "site.example/admission-cutover";
     const LOCAL_STATUS: &str = "https://site.example/status/0";
     const PARTNER_STATUS: &str = "https://partner.example/status/0";
 
@@ -532,11 +546,22 @@ mod admission_cutover {
         content::logged(envelope, purpose, &KeySetBytes::from(keys), log)
     }
 
+    fn corpus_file(name: &str, bytes: &[u8]) {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/vectors/site-root-transition/active-root")
+            .join(name);
+        if std::env::var_os("PRUDENT_REGENERATE_ROOT_CUTOVER").is_some() {
+            fs::write(&path, bytes).unwrap();
+        }
+        assert_eq!(fs::read(&path).unwrap(), bytes, "{name}");
+    }
+
     fn status(
+        raw: InMemoryRawStatusProvider,
+        phase: &str,
         local: (&DidUri, &KeySetTyped, &SecretKeyBundle),
         partner: (&DidUri, &KeySetTyped, &SecretKeyBundle),
     ) -> Arc<SignedStatusProvider<InMemoryRawStatusProvider>> {
-        let raw = InMemoryRawStatusProvider::new();
         for ((issuer, _, keys), url) in [(local, LOCAL_STATUS), (partner, PARTNER_STATUS)] {
             let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
             gzip.write_all(&[0]).unwrap();
@@ -557,6 +582,12 @@ mod admission_cutover {
                 &keys.ed25519,
             )
             .unwrap();
+            let name = if url == LOCAL_STATUS {
+                format!("status-{phase}.cose")
+            } else {
+                "status-partner.cose".to_owned()
+            };
+            corpus_file(&name, &envelope.encode().unwrap());
             raw.insert(url, envelope);
         }
         Arc::new(SignedStatusProvider::new(
@@ -568,13 +599,101 @@ mod admission_cutover {
         ))
     }
 
+    fn rac_fixture(
+        phase: &str,
+        verifier: &Verifier,
+        evidence: &MembershipEvidence,
+        raw: &InMemoryRawStatusProvider,
+        issuer_key: &ed25519_dalek::SigningKey,
+        member_key: &ed25519_dalek::SigningKey,
+    ) -> Ed25519Envelope {
+        let time = FixedClock::new(CUTOVER);
+        let member = verifier
+            .authenticate_member(evidence, time.decision())
+            .unwrap();
+        let server = RacServer::new(
+            verifier.clone(),
+            issuer_key.clone(),
+            Arc::new(InMemoryChallengeStore::new()),
+        )
+        .unwrap();
+        let request = ReAffirmRequest {
+            vc_id: member.claim().vc_id,
+            credential_digest: member.credential_digest(),
+            subject_pubkey_thumbprint: member.claim().subject_pubkey_thumbprint,
+            member_timestamp: CUTOVER,
+            target_site_did: server.site_did().clone(),
+        }
+        .encode();
+        let challenge = server
+            .handle_request(
+                &request,
+                evidence,
+                NonceMaterial {
+                    nonce: [0x23; 16],
+                    challenge_id: [0x24; 16],
+                },
+                time.decision(),
+            )
+            .unwrap();
+        let proof = ReAffirmProof::from_challenge(
+            &challenge,
+            server.site_did(),
+            &issuer_key.verifying_key(),
+            &evidence.envelope.envelope,
+            member_key,
+            CUTOVER,
+        )
+        .unwrap()
+        .encode();
+        let publication = raw.remove(LOCAL_STATUS).unwrap();
+        assert!(server
+            .handle_proof(&proof, evidence, time.decision(), [0x25; 16])
+            .is_err());
+        raw.insert(LOCAL_STATUS, publication);
+        let rac = server
+            .handle_proof(&proof, evidence, time.decision(), [0x25; 16])
+            .unwrap()
+            .envelope;
+        assert!(server
+            .handle_proof(&proof, evidence, time.decision(), [0x25; 16])
+            .is_err());
+        for (artifact, bytes) in [
+            ("request", request),
+            ("challenge", challenge.encode().unwrap()),
+            ("proof", proof),
+            ("rac", rac.encode().unwrap()),
+        ] {
+            corpus_file(&format!("{phase}-{artifact}.cbor"), &bytes);
+        }
+        rac
+    }
+
+    fn bounded(upper: u64) -> DecisionTime {
+        #[derive(Debug)]
+        struct Bounds(u64);
+        impl IntervalClock for Bounds {
+            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+                TimeInterval::new(CUTOVER, self.0)
+            }
+        }
+        DecisionTime::from_interval_clock(Arc::new(Bounds(upper)))
+    }
+
     #[tokio::test]
     async fn committed_root_replaces_live_membership_and_federation_authority() {
-        let mut fixture = fixture(SiteRootTransitionKind::Scheduled);
+        let name = signed_note::KeyName::new(ORIGIN.into()).unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[0x71; 32]);
+        let vkey =
+            signed_note::new_encoded_ed25519_verifier_key(&name, &signing_key.verifying_key());
+        let pin = PinnedContentLog::new(ORIGIN.into(), vkey).unwrap();
+        let signer = signed_note::Ed25519NoteSigner::new(name, signing_key);
+        let mut fixture =
+            fixture_with_log(SiteRootTransitionKind::Scheduled, CUTOVER / 1000, pin.id());
         let (old, old_secret) = derive_keyset_from_seed([1; 32]);
         let (new, new_secret) = derive_keyset_from_seed([2; 32]);
         let (partner, partner_secret) = derive_keyset_from_seed([11; 32]);
-        let (device, _) = derive_keyset_from_seed([12; 32]);
+        let (device, device_secret) = derive_keyset_from_seed([12; 32]);
         let partner_did = DidUri::new("did:web:partner.example").unwrap();
         let issuer = &fixture.state.issuer;
         let issue_member = |id, did: &DidUri, url: &str, keys, secret| {
@@ -629,32 +748,46 @@ mod admission_cutover {
             &mut new_link,
             &mut fixture.proofs.successor,
         ]);
-        let cache = Arc::new(MemorySTHCache::new());
-        cache
-            .advance(
-                &fixture.state.log,
-                SignedCheckpoint {
-                    origin: "synthetic-cutover".into(),
-                    tree_size: checkpoint.tree_size,
-                    root_hash: checkpoint.root_hash,
-                    note_bytes: vec![],
-                    observed_at: CUTOVER / 1000,
-                },
-            )
-            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let note = format!(
+            "{ORIGIN}\n{}\n{}\n",
+            checkpoint.tree_size,
+            STANDARD.encode(checkpoint.root_hash)
+        );
+        let mut signed = signed_note::Note::new(note.as_bytes(), &[]).unwrap();
+        signed.add_sigs(&[&signer]).unwrap();
+        let signed = signed.to_bytes();
+        corpus_file("checkpoint.note", &signed);
+        corpus_file("transition.cbor", &fixture.proofs.encode().unwrap());
+        for (name, item) in [
+            ("member-before.cbor", &old_member),
+            ("member-after.cbor", &new_member),
+            ("member-partner.cbor", &partner_member),
+            ("link-before.cbor", &old_link),
+            ("link-after.cbor", &new_link),
+        ] {
+            corpus_file(name, &item.encode().unwrap());
+        }
+        let checkpoint_path = folder.path().join("checkpoint.sqlite");
+        CheckpointHistory::initialize(&checkpoint_path, &pin, &signed, CUTOVER / 1000).unwrap();
+        let cache = Arc::new(CheckpointHistory::open_existing(&checkpoint_path, pin).unwrap());
         let before = SiteRootLineageFloor {
             epoch: fixture.state.epoch,
             event_id: fixture.state.event_id,
             time_floor_ms: 0,
             conflicting_event: None,
         };
-        let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("root.sqlite");
+        let backup = folder.path().join("root-before.sqlite");
         SiteRootLineage::initialize(&path, &fixture.state).unwrap();
+        fs::copy(&path, &backup).unwrap();
         let lineage = Arc::new(Mutex::new(
             SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap(),
         ));
+        let original_raw = InMemoryRawStatusProvider::new();
         let original_status = status(
+            original_raw.clone(),
+            "before",
             (issuer, &old, &old_secret),
             (&partner_did, &partner, &partner_secret),
         );
@@ -683,13 +816,55 @@ mod admission_cutover {
             .validity()
             .clone();
         assert_eq!(earlier.check_time_async().await.unwrap(), CUTOVER);
-        let earlier_membership = verifier
-            .authenticate_member(
-                &MembershipEvidence::new(old_member.clone()),
-                fixture.clock.decision(),
-            )
-            .unwrap();
+        let earlier_membership = Arc::new(
+            verifier
+                .authenticate_member(
+                    &MembershipEvidence::new(old_member.clone()),
+                    fixture.clock.decision(),
+                )
+                .unwrap(),
+        );
         assert!(verifier.verify(delegated(old_link.clone())).is_ok());
+        assert!(verifier.verify(direct(new_member.clone())).is_err());
+        assert!(verifier.verify(delegated(new_link.clone())).is_err());
+
+        let original_rac = rac_fixture(
+            "before",
+            &verifier,
+            &MembershipEvidence::new(old_member.clone()),
+            &original_raw,
+            &old_secret.ed25519,
+            &device_secret.ed25519,
+        );
+        let original_publication = original_raw.remove(LOCAL_STATUS).unwrap();
+        let retained = verifier
+            .verify_rac_async(
+                original_rac.clone(),
+                Arc::clone(&earlier_membership),
+                issuer.clone(),
+                bounded(CUTOVER + 1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retained.valid_until(), DEADLINE);
+        assert_eq!(retained.check_time().unwrap(), CUTOVER + 1);
+        assert!(verifier
+            .verify_rac(
+                &original_rac,
+                &earlier_membership,
+                issuer,
+                bounded(DEADLINE),
+            )
+            .is_err());
+        original_raw.insert(LOCAL_STATUS, original_publication);
+
+        let mut withheld =
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap();
+        assert!(withheld
+            .verify_and_commit_bundle(&[], cache.as_ref(), fixture.clock.decision())
+            .is_err());
+        assert!(verifier.verify(direct(old_member.clone())).is_ok());
+        drop(withheld);
 
         let mut store =
             SiteRootLineage::open_existing(&path, fixture.state.clone(), &before).unwrap();
@@ -715,6 +890,18 @@ mod admission_cutover {
         ));
         assert!(earlier.check_deadline().is_ok());
         assert!(matches!(
+            retained.check_time(),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(verifier
+            .verify_rac(
+                &original_rac,
+                &earlier_membership,
+                issuer,
+                bounded(CUTOVER + 1),
+            )
+            .is_err());
+        assert!(matches!(
             earlier_membership.check_time(),
             Err(VerifierError::RootLineage(_))
         ));
@@ -728,19 +915,74 @@ mod admission_cutover {
             Err(VerifierError::RootStatusPin)
         ));
 
-        let replacement = Verifier::from_site_root_lineage(
-            lineage,
-            after,
-            status(
-                (issuer, &new, &new_secret),
-                (&partner_did, &partner, &partner_secret),
-            ),
-            cache,
-        )
-        .unwrap();
-        assert!(replacement.verify(direct(new_member)).is_ok());
-        assert!(replacement.verify(delegated(new_link)).is_ok());
+        assert!(SiteRootLineage::open_existing(&backup, fixture.state.clone(), &after).is_err());
+        let reopened = Arc::new(Mutex::new(
+            SiteRootLineage::open_existing(&path, fixture.state.clone(), &after).unwrap(),
+        ));
+        let replacement_raw = InMemoryRawStatusProvider::new();
+        let replacement_status = status(
+            replacement_raw.clone(),
+            "after",
+            (issuer, &new, &new_secret),
+            (&partner_did, &partner, &partner_secret),
+        );
+        let replacement =
+            Verifier::from_site_root_lineage(reopened, after, replacement_status.clone(), cache)
+                .unwrap();
+        assert_eq!(
+            replacement
+                .verify(direct(new_member.clone()))
+                .unwrap()
+                .valid_until(),
+            DEADLINE
+        );
+        assert_eq!(
+            replacement
+                .verify(delegated(new_link))
+                .unwrap()
+                .valid_until(),
+            DEADLINE
+        );
         assert!(replacement.verify(direct(old_member)).is_err());
         assert!(replacement.verify(delegated(old_link)).is_err());
+
+        let evidence = MembershipEvidence::new(new_member);
+        let new_membership = replacement
+            .authenticate_member(&evidence, fixture.clock.decision())
+            .unwrap();
+        let rotated_rac = rac_fixture(
+            "after",
+            &replacement,
+            &evidence,
+            &replacement_raw,
+            &new_secret.ed25519,
+            &device_secret.ed25519,
+        );
+        assert!(replacement
+            .verify_rac(&rotated_rac, &new_membership, issuer, bounded(CUTOVER + 1))
+            .is_ok());
+        let clear = replacement_raw.remove(LOCAL_STATUS).unwrap();
+        let mut bucket = StatusListBucket::decode_payload(&clear.payload).unwrap();
+        bucket.generation += 1;
+        bucket.issued_at = CUTOVER;
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&[0x80]).unwrap();
+        bucket.bitstring = gzip.finish().unwrap();
+        let revoked = Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &new_secret.ed25519,
+        )
+        .unwrap();
+        corpus_file("status-revoked.cose", &revoked.encode().unwrap());
+        replacement_raw.insert(LOCAL_STATUS, revoked);
+        replacement_status
+            .fetch(issuer, &new_membership.claim().status_list_ref, CUTOVER)
+            .unwrap();
+        replacement_raw.remove(LOCAL_STATUS);
+        assert!(matches!(
+            replacement.verify_rac(&rotated_rac, &new_membership, issuer, bounded(CUTOVER + 1)),
+            Err(VerifierError::KnownStatusRejected(_))
+        ));
     }
 }

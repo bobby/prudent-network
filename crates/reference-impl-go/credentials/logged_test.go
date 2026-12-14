@@ -84,6 +84,12 @@ type loggedTestArtifact struct {
 
 func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedEnvelope, CredentialLogPin, transparency.CheckpointReceipt) {
 	t.Helper()
+	logged, log, receipt, _, _ := signedLoggedTestCorpus(t, now, entries)
+	return logged, log, receipt
+}
+
+func signedLoggedTestCorpus(t *testing.T, now uint64, entries []loggedTestArtifact) ([]loggedEnvelope, CredentialLogPin, transparency.CheckpointReceipt, string, []byte) {
+	t.Helper()
 	const origin = "conformance.example/credential-log"
 	const name = "conformance.example/credential-log-key"
 	seed := bytes.Repeat([]byte{0x71}, ed25519.SeedSize)
@@ -170,7 +176,7 @@ func signedLoggedTestArtifacts(t *testing.T, now uint64, entries []loggedTestArt
 	if err != nil {
 		t.Fatal(err)
 	}
-	return logged, policy, head.Receipt()
+	return logged, policy, head.Receipt(), key, signed
 }
 
 func TestLoggedCredentialVerificationAgainstSignedNote(t *testing.T) {

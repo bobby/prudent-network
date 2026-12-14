@@ -42,7 +42,7 @@ use prudent_core::{
     },
     credentials::{DidUri, StatusListRef},
     identity::{keyfile::load_keyset, PubkeyThumbprint},
-    status_list::MAX_BUCKET_SIZE,
+    status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
     transparency::{AnchorEntropy, CommitmentOpening},
 };
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
@@ -138,6 +138,7 @@ struct Config {
     status_url: String,
     status_bucket: u32,
     status_capacity: u32,
+    status_max_age_ms: Option<NonZeroU64>,
     status_snapshot: Option<PathBuf>,
     status_tls_root_der: Option<PathBuf>,
     status_history: PathBuf,
@@ -494,6 +495,12 @@ async fn serve(
     {
         return Err("invalid member lifetime or status capacity".into());
     }
+    if config
+        .status_max_age_ms
+        .is_some_and(|age| age.get() > MAX_BUCKET_VALIDITY_MS)
+    {
+        return Err("status maximum age exceeds the signed status lifetime limit".into());
+    }
     https_url(&config.status_url)?;
     let status_reference = StatusListRef::new(&config.status_url, config.status_bucket, 0)?;
     let (slot_directory, slot_namespace) = slot_namespace(
@@ -564,18 +571,19 @@ async fn serve(
         Arc::new(MemorySTHCache::new()),
         tls_root,
     )?;
-    let issuer = Arc::new(
-        OID4VCIIssuerBuilder::new(
-            issuer,
-            site_keys,
-            Arc::new(InMemoryPreAuthCodeStore::new()),
-            Arc::new(InMemoryAccessTokenStore::new()),
-            Arc::new(submitter),
-        )
-        .credential_issuer(https_url(&config.issuer_url)?)?
-        .status_provider(status_provider)
-        .build(),
-    );
+    let mut issuer_builder = OID4VCIIssuerBuilder::new(
+        issuer,
+        site_keys,
+        Arc::new(InMemoryPreAuthCodeStore::new()),
+        Arc::new(InMemoryAccessTokenStore::new()),
+        Arc::new(submitter),
+    )
+    .credential_issuer(https_url(&config.issuer_url)?)?
+    .status_provider(status_provider);
+    if let Some(age) = config.status_max_age_ms {
+        issuer_builder = issuer_builder.status_max_age(age);
+    }
+    let issuer = Arc::new(issuer_builder.build());
     let wallet = wallet_routes_with_time(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,

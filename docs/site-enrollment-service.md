@@ -60,6 +60,15 @@ for retry within its existing deadlines. Preserve the slot directory and
 status history in the Site's protected backups. A reserved slot remains
 reserved after a failed offer or service restart.
 
+Set `status_max_age_ms` to the approved signed-status age for issuance.
+The service requires the full current-time interval to precede both the
+bucket's signed expiry and its signed issue time plus this limit. It uses
+that ceiling at slot allocation, token exchange and credential release.
+Re-fetching unchanged status, including after restart, leaves its age
+unchanged. A fresh publication can support a later retry while the original
+offer or token remains valid. With this setting omitted, the signed bucket
+expiry remains in force.
+
 The status history and private slot directory form one issuer recovery set.
 Capture their [enrollment state fingerprint](status-history.md#check-status-history-during-supervised-recovery)
 with the service stopped and keep it outside the backup. During supervised
@@ -79,10 +88,11 @@ bucket URL. Offers, token exchange, and credential issuance read the
 protected local history. The service authenticates each publication with the
 Site's pinned signing key and checks the configured bucket identity before
 updating history. During an outage, existing signed observations are usable
-through their original expiry. A cold start with no current retained
-observation can serve the sockets, but issuance waits for an authenticated
-publication. Configure one status source. Logs report transitions in source
-availability without including the publication URL, slot, or device.
+until the earlier of their signed expiry and the configured age limit. A cold
+start with no current retained observation can serve the sockets, but issuance
+waits for an authenticated publication. Configure one status source. Logs report
+transitions in source availability without including the publication URL, slot,
+or device.
 
 Set `max_clock_deviation_ms` to the positive allowance approved for the
 Site host to check clock continuity. The service compares each wall-clock
@@ -238,9 +248,60 @@ until its holdover or uncertainty limit is reached. Install the
 to gate Nebula startup and keep the receiver running only while its host clock
 agrees with current authenticated time and the shutdown margin is available.
 
+The Go reference consumer uses `roughtime.LoadOperatorTime` on Linux and
+checks the original time namespace, observation age, uncertainty and shutdown
+margin. Both consumers use the host's suspend-inclusive boot clock. A newly
+started consumer reads the live socket, and a restarted publisher obtains
+fresh signed time from its configured authorities before serving an anchor.
 
-For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
-the operator can prove an older issuance receipt against the current signed
-log head using public tiles from its configured mirror. The existing
-status, capability, and host authorization checks still apply. Record device replacement and actual network acceptance using
-the [pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).
+The conformance drill starts the stock time service against synthetic signed
+time authorities and reads its socket from Rust and Go. It exercises the
+original holdover window, an injected suspend-inclusive clock gap and
+publisher restart with the authorities unavailable and then restored.
+
+Witnessed Nebula projection first checks that the presented keys match the
+witnessed device and that those keys authorize the Nebula host key for the
+selected deployment. A missing, invalid, or wrongly scoped proof stops
+projection before it contacts the status, checkpoint, or federation sources.
+Issuance still requires current membership and authority evidence.
+
+Before refreshing HTTPS status, projection verifies the membership signature
+and any issuer chain against the locally trusted Site roots. Projection then
+refreshes the complete configured catalogue without sending the credential's
+status slot. The verifier checks the signed, current publication for each
+member and federation status reference. Projection also requires a successful observation
+for every bucket the decision consumed in that sweep. If a required bucket
+was unavailable, projection stops before requesting checkpoint or federation
+evidence, even if retained status is current. An unrelated unavailable bucket
+does not prevent projection.
+
+For the selected pilot, set `--status-max-age-ms` to the approved retained
+authority age. The limit is measured from the earliest signed issue time
+across the status buckets required by the decision. Every signed expiry
+still applies. Re-fetching the same publication does not restart its age.
+Projection denies an enrollment at the limit and carries the resulting
+earlier deadline into the certificate manifest. Use a separate local
+certificate lifetime cap if the deployment calls for a shorter lifetime.
+
+With HTTPS checkpoint refresh enabled, witnessed Nebula projection checks
+the credentials, statuses and receipt paths before requesting checkpoint
+evidence. It checks the Member receipt and every applicable trust link and
+Group receipt against one current signed log head. If a receipt predates the
+retained history, projection checks its consistency proof using public hash
+tiles from the configured mirror. The mirror receives the checkpoint and
+tile requests and sees their timing. It receives no credential, leaf index,
+or subject identifier. The recovered proofs stay in the current verification,
+and every receipt must succeed before projection produces an output. A status
+renewal received during checkpoint retrieval cannot extend the deadline
+already established for that projection.
+
+For federated enrollment, pass `--federation-publication-site did:web:<host>`
+for each approved trust-link issuer. Projection confirms each presented
+link against its issuer's current publication over same-origin HTTPS.
+An unavailable publication or missing link prevents issuance. The issuing
+Sites receive requests for their DID documents and bundles and can observe
+their timing. The requests contain no member credential or device
+identifier. Direct enrollment needs no publication flags.
+
+Record device replacement and actual network acceptance using the
+[pilot operator runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path).

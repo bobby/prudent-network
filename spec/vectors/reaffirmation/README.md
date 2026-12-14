@@ -17,5 +17,6 @@ Every signed negative has a valid Site signature under the correct COSE purpose;
 rejection is not a substitute signature failure. `rac-overlong` and
 `rac-empty-interval` are CDDL-shape-valid and fail semantic lifetime checks.
 
-This is a narrow wire/crypto witness. Full Go credential authorization, source
-freshness, outage policy and deployment readiness remain separate milestone gates.
+For issuer and receiver lifecycle evidence, see the
+[Site root cutover corpus](../site-root-transition/README.md), which uses
+current authority for issuance and bounded retained status for liveness.

@@ -219,38 +219,9 @@ func (s *StatusHistory) ObserveAtInterval(expected StatusHistoryFloor, wire []by
 		if err != nil {
 			return err
 		}
-		if now.EarliestMS < state.meta.timeFloor {
-			return ErrStatusRollback
-		}
-		i, found := state.find(issuer, ref)
-		var previous *StatusObservation
-		if found {
-			old, err := s.authenticate(state.rows[i], issuer, ref, state.meta.timeFloor)
-			if err != nil {
-				return err
-			}
-			previous = &old
-		}
-		next, err := VerifyStatusBucket(wire, issuer, ref, key, now.EarliestMS, previous)
-		if err != nil {
+		if err := s.applyObservation(&state, wire, issuer, ref, key, now); err != nil {
 			return err
 		}
-		if now.LatestMS >= next.claim.ValidUntilMS {
-			return ErrTime
-		}
-		if !found && (len(state.rows) == maxStatusHistoryBuckets ||
-			state.meta.inflated+uint32(len(next.bits)) > maxStatusHistoryInflated) {
-			return ErrStatusHistoryCapacity
-		}
-		row := statusHistoryRow{statusHistoryIdentity(issuer, ref), encodeStatusHistoryRecord(key, now.EarliestMS, wire)}
-		if found {
-			state.rows[i] = row
-		} else {
-			state.rows = slices.Insert(state.rows, i, row)
-			state.meta.count++
-			state.meta.inflated += uint32(len(next.bits))
-		}
-		state.meta.timeFloor = now.EarliestMS
 		snapshot, err := state.encode()
 		if err != nil {
 			return err
@@ -262,6 +233,44 @@ func (s *StatusHistory) ObserveAtInterval(expected StatusHistoryFloor, wire []by
 		return nil
 	})
 	return accepted, err
+}
+
+// applyObservation verifies the candidate before changing the loaded snapshot.
+func (s *StatusHistory) applyObservation(state *statusHistorySnapshot, wire []byte, issuer string,
+	ref StatusReference, key [32]byte, now roughtime.Interval) error {
+	if now.EarliestMS < state.meta.timeFloor {
+		return ErrStatusRollback
+	}
+	i, found := state.find(issuer, ref)
+	var previous *StatusObservation
+	if found {
+		old, err := s.authenticate(state.rows[i], issuer, ref, state.meta.timeFloor)
+		if err != nil {
+			return err
+		}
+		previous = &old
+	}
+	next, err := VerifyStatusBucket(wire, issuer, ref, key, now.EarliestMS, previous)
+	if err != nil {
+		return err
+	}
+	if now.LatestMS >= next.claim.ValidUntilMS {
+		return ErrTime
+	}
+	if !found && (len(state.rows) == maxStatusHistoryBuckets ||
+		state.meta.inflated+uint32(len(next.bits)) > maxStatusHistoryInflated) {
+		return ErrStatusHistoryCapacity
+	}
+	row := statusHistoryRow{statusHistoryIdentity(issuer, ref), encodeStatusHistoryRecord(key, now.EarliestMS, wire)}
+	if found {
+		state.rows[i] = row
+	} else {
+		state.rows = slices.Insert(state.rows, i, row)
+		state.meta.count++
+		state.meta.inflated += uint32(len(next.bits))
+	}
+	state.meta.timeFloor = now.EarliestMS
+	return nil
 }
 
 // CurrentObservation resolves authenticated status at the exact retained floor.
