@@ -1,23 +1,21 @@
 ; Daily-signed status snapshot — ADMISSION.md §8.1.
 ; Phase 1A.2 landing per ADR-0012.
 ;
-; Wrapped in COSE_Sign1 on the wire.
+; Wrapped in COSE_Sign1 with purpose status-snapshot and empty binding.
+; The payload is at most 1 MiB. Bucket identifiers must be unique.
 
-did_uri = tstr
-epoch_ms = uint .size 8
+status_snapshot_claim = {
+  "v":               1,
+  "type":            "status_snapshot",
+  "issuer_did":      tstr .size (1..256),
+  "buckets":         [0*1024 bucket_index_entry],
+  "snapshot_at":     uint .size 8,
+  "roughtime_proof": bstr .size (0..8192)
+}
 
 bucket_index_entry = {
   "bucket":      uint .size 4,
   "frozen":      bool,
   "merkle_root": bstr .size 32,
-  "url":         tstr
-}
-
-status_snapshot_claim = {
-  "v":               1,
-  "type":            "status_snapshot",
-  "issuer_did":      did_uri,
-  "buckets":         [* bucket_index_entry],
-  "snapshot_at":     epoch_ms,
-  "roughtime_proof": bstr
+  "url":         tstr .size (0..512)
 }

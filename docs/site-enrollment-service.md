@@ -238,6 +238,18 @@ until its holdover or uncertainty limit is reached. Install the
 to gate Nebula startup and keep the receiver running only while its host clock
 agrees with current authenticated time and the shutdown margin is available.
 
+The Go reference consumer uses `roughtime.LoadOperatorTime` on Linux and
+checks the original time namespace, observation age, uncertainty and shutdown
+margin. Both consumers use the host's suspend-inclusive boot clock. A newly
+started consumer reads the live socket, and a restarted publisher obtains
+fresh signed time from its configured authorities before serving an anchor.
+
+The conformance drill starts the stock time service against synthetic signed
+time authorities and reads its socket from Rust and Go. It exercises the
+original holdover window, an injected suspend-inclusive clock gap and
+publisher restart with the authorities unavailable and then restored.
+
+
 
 For direct witnessed Site enrollment with HTTPS checkpoint refresh enabled,
 the operator can prove an older issuance receipt against the current signed

@@ -34,3 +34,17 @@ cargo run --locked -p prudent-admission --example gen-disaster-authorization-vec
 cargo run --locked -p prudent-admission --features durable-status --example gen-disaster-batch-vectors
 go -C crates/reference-impl-go test -mod=readonly ./credentials -run '^TestIndependentDisasterBatch$'
 ```
+
+Both implementations also exercise admission against the recovered log.
+Opening alone grants no access. A recovered open round can admit the
+exact recorded device for local `mesh.peer` access while its authorization
+and officer quorum cover the entire current interval. Its additional
+`audit.read` scope is excluded. A reconciled close ends emergency admission,
+and the independently retained closed fingerprint rejects an older open
+backup. A competing signed batch and an expired checkpoint cannot reconcile
+the round. The verified batch still requires ordinary enrollment for any
+new ordinary peer authority.
+
+The Rust test uses the protected SQLite log. Go verifies the same original
+signed records against the independently retained floor. The drill exercises
+authorization decisions without enabling emergency issuance for the pilot.

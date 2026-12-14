@@ -3,8 +3,8 @@
 //!
 //! Sites publish a bundle at the DID Document's `XSiteTrustBundle`
 //! service-entry URL; the
-//! [`prudent_admission::discovery`](https://example/admission) module
-//! fetches and walks the federation graph using these bundles.
+//! `prudent_admission::discovery` module walks the federation graph
+//! using bundles supplied by its fetcher.
 //!
 //! # Trust model
 //!
@@ -92,6 +92,12 @@ impl XSiteTrustBundle {
     /// cap, per-TC byte cap, and TC-count cap.
     pub fn decode_payload(payload: &[u8]) -> Result<Self, CredentialError> {
         let map = open_map_with_limit(payload, MAX_BUNDLE_PAYLOAD)?;
+        if map.len() != 4 {
+            return Err(CredentialError::WrongField {
+                field: "bundle",
+                reason: "expected exactly four fields",
+            });
+        }
         super::extract_protocol_version(&map, 1)?;
 
         let issuer = DidUri::new(extract_string_capped(&map, "issuer", MAX_DID_URI_LEN)?)?;
@@ -110,7 +116,7 @@ impl XSiteTrustBundle {
         }
         let mut tcs: Vec<Vec<u8>> = Vec::with_capacity(raw_tcs.len());
         for (idx, bs) in raw_tcs.into_iter().enumerate() {
-            let bytes = bs.data().to_vec();
+            let bytes = bs.data();
             if bytes.len() > MAX_TC_BYTES {
                 return Err(CredentialError::BundleTcTooLarge {
                     index: idx,
@@ -118,7 +124,7 @@ impl XSiteTrustBundle {
                     actual: bytes.len(),
                 });
             }
-            tcs.push(bytes);
+            tcs.push(bytes.to_vec());
         }
 
         Ok(Self {

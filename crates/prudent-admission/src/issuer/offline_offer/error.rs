@@ -32,6 +32,10 @@ pub enum OfferError {
     #[error("offer expired: now={now} > expires_at={expires_at}")]
     Expired { now: u64, expires_at: u64 },
 
+    /// Trusted interval time could not establish authority to redeem.
+    #[error(transparent)]
+    Time(#[from] prudent_core::clock::DecisionTimeError),
+
     /// This verified issuer and offer ID have already been redeemed.
     #[error("offer replayed: issuer and offer_id already redeemed")]
     Replayed,

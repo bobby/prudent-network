@@ -44,3 +44,32 @@ runs reciprocal verification and checks fixture regeneration for byte drift.
 
 This establishes the COSE profile gate. It does not establish W3C VC/CWT wallet
 compatibility, full credential authorization, or every-vector Go parity (#74).
+
+## Signing purpose evidence
+
+`purposes.tsv` maps every registered purpose and its deployed binding form to
+its scope, COSE profile and artifact evidence. The two bootstrap rows cover
+member-signed peer lists and Site-signed public directories. Native Mesh, L2
+and other consumer rows record their profile without moving their freeze into
+the pilot scope.
+
+The Python oracle independently encodes the RFC 9052 signing structures for
+each row in `purpose-inputs.tsv`. Rust checks those bytes through coset and Go
+checks them using its separate encoder and standard-library Ed25519 and
+ML-DSA verifiers. The implementations independently sign and reproduce the
+same full envelope digest in `purpose-envelope-digests.tsv`. The sample opaque
+payload isolates the signing profile. The artifact column names where the
+actual wire shape and authorization rules are exercised.
+
+The separate cryptographic oracle checks Ed25519 against RFC 8032 and ML-DSA
+against pinned libcrux FIPS 204 implementations. The reciprocal profile corpus
+also exercises the hybrid ML-DSA-65 format. [Algorithm known answers](../../../crates/prudent-conformance/tests/kat_oracle.rs)
+
+Regenerate and compare the witnesses from the repository root.
+
+```sh
+python3 dev/check-cose-purposes.py --regenerate
+go -C crates/reference-impl-go test -mod=readonly ./cose \
+  -run '^TestRegisteredPurposeWitnesses$' -count=1 -args -regenerate-purpose-envelopes
+cargo test --locked -p prudent-core --all-features --test cose_standard_profile
+```

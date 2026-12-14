@@ -4,7 +4,7 @@ use std::{path::Path, sync::Mutex, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use prudent_core::{
-    codec::CosePurpose,
+    codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     disaster::{
         DisasterError, DisasterLogEntry, DisasterLogRecord, EntryType,
         MAX_DISASTER_LOG_ENTRY_PAYLOAD, MAX_LOG_ENTRIES_PER_BATCH,
@@ -118,6 +118,38 @@ impl SqliteDisasterLog {
     /// Get the current verified prefix for storage outside the log backup.
     pub fn recovery_floor(&self) -> Result<DisasterLogFloor, DisasterIssuerError> {
         self.read(|_, floor| floor)
+    }
+
+    pub(super) fn recovered_opening(
+        &self,
+        root: &TrustedRoot,
+        round_id: [u8; 8],
+        authorization: &[u8],
+        earliest_ms: u64,
+    ) -> Result<Ed25519Envelope, DisasterIssuerError> {
+        if self.pin.root.site != root.site
+            || self.pin.root.root_pubkeys != root.root_pubkeys
+            || self.pin.round_id != round_id
+        {
+            return Err(DisasterIssuerError::LogFormat);
+        }
+        self.read(|log, _| {
+            let mut records = log.entries.into_iter();
+            let (_, opening) = records.next().ok_or(DisasterIssuerError::RoundNotOpen)?;
+            let mut recorded = false;
+            for (entry, _) in records {
+                if entry.entry_type == EntryType::RoundClose {
+                    return Err(DisasterIssuerError::RoundAlreadyClosed);
+                }
+                recorded |= entry.timestamp <= earliest_ms && entry.payload == authorization;
+            }
+            if !recorded {
+                return Err(DisasterIssuerError::Audit(
+                    "exact issuance is absent from recovered log",
+                ));
+            }
+            Ok(opening)
+        })?
     }
 
     fn read<T>(

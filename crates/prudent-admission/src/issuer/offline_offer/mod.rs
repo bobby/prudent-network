@@ -56,6 +56,6 @@ pub use qr::{decode_qr, encode_qr};
 #[cfg(feature = "durable-status")]
 pub use sqlite::{SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS};
 pub use validator::{
-    validate_offer, InMemoryReplayCache, ReplayCache, ReplayCacheError, ValidatedOffer,
-    MAX_REDEEMED_OFFERS,
+    validate_offer, validate_offer_with_time, InMemoryReplayCache, ReplayCache, ReplayCacheError,
+    ValidatedOffer, MAX_REDEEMED_OFFERS,
 };

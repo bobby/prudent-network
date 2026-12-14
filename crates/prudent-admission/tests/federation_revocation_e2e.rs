@@ -11,8 +11,9 @@ use prudent_admission::{
     issuer::federation_group::{build_federation_group, FederationGroupIssuanceInput},
     transparency::{LogId, MemorySTHCache, STHCache},
     verifier::{
-        ChainLink, InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider,
-        StatusBucketProvider, StatusError, TrustedRoot, Verifier, VerifierError, VerifierInput,
+        walk_chain, ChainLink, InMemoryRawStatusProvider, RawStatusBucketProvider,
+        SignedStatusProvider, StatusBucketProvider, StatusError, TrustedRoot, Verifier,
+        VerifierError, VerifierInput,
     },
 };
 use prudent_core::{
@@ -252,6 +253,117 @@ impl World {
             LOG,
         )
     }
+}
+
+fn signed_negative(name: &str, purpose: CosePurpose, signer: &Party) -> LoggedEnvelope44 {
+    let wire = std::fs::read(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../spec/vectors/credentials/negative")
+            .join(name),
+    )
+    .unwrap();
+    let envelope = HybridEnvelope44::decode(&wire).unwrap();
+    assert_eq!(envelope.encode().unwrap(), wire);
+    envelope
+        .verify_bytes(purpose, &signer.keys.ed25519, &signer.keys.mldsa)
+        .unwrap();
+    content_log::logged(envelope, purpose, &signer.keys, LOG)
+}
+
+#[test]
+fn locked_expired_member_is_rejected_by_admission() {
+    const CREDENTIAL_VECTORS_NOW: u64 = 1_700_000_000_000;
+    let issuer = Party::new(0x70, "site-a");
+    let member = signed_negative(
+        "expired-temporal-member-001.cbor",
+        CosePurpose::MemberVc,
+        &issuer,
+    );
+    let verifier = Verifier::new(
+        vec![TrustedRoot {
+            site: issuer.did,
+            root_pubkeys: issuer.keys,
+        }],
+        Arc::new(SignedStatusProvider::new(
+            InMemoryRawStatusProvider::new(),
+            prudent_admission::verifier::StatusHistory::in_memory(HashMap::new()),
+        )),
+        Arc::new(MemorySTHCache::new()),
+        LOG,
+    );
+    let input = VerifierInput::new(
+        member,
+        Scope::admission("mesh.peer").unwrap(),
+        prudent_core::clock::FixedClock::new(CREDENTIAL_VECTORS_NOW).decision(),
+    );
+    assert!(matches!(
+        verifier.verify(input),
+        Err(VerifierError::Expired { now: CREDENTIAL_VECTORS_NOW, valid_until })
+            if valid_until == CREDENTIAL_VECTORS_NOW - 1
+    ));
+}
+
+#[test]
+fn locked_scope_escalation_is_rejected_by_the_chain_walker() {
+    let anchor = Party::new(0x31, "a");
+    let issuer = Party::new(0x70, "site-a");
+    let roots = [TrustedRoot {
+        site: anchor.did.clone(),
+        root_pubkeys: anchor.keys.clone(),
+    }];
+    let parent = XSiteTC {
+        tc_id: [1; 16],
+        issuer: anchor.did.clone(),
+        subject: issuer.did.clone(),
+        subject_root_pubkeys: issuer.keys.clone(),
+        recognised_capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        valid_from: NOW - 1,
+        valid_until: NOW + 1,
+        status_list_ref: StatusListRef::new(LINK_URLS[0], 0, LINK_BITS[0]).unwrap(),
+    };
+    let chain = [
+        ChainLink::new(anchor.logged(parent.encode_payload(), CosePurpose::XSiteTrust)),
+        ChainLink::new(signed_negative(
+            "chain-break-xsite-001.cbor",
+            CosePurpose::XSiteTrust,
+            &issuer,
+        )),
+    ];
+    assert!(walk_chain(&chain[..1], &roots, NOW).is_ok());
+    assert!(matches!(
+        walk_chain(&chain, &roots, NOW),
+        Err(VerifierError::L8SubsetViolation { hop: 1 })
+    ));
+}
+
+#[test]
+fn locked_expired_group_is_rejected_by_admission() {
+    let mut world = World::new();
+    let admin = Party::new(0x70, "admin-a");
+    let verifier = Verifier::new(
+        vec![
+            TrustedRoot {
+                site: world.sites[0].did.clone(),
+                root_pubkeys: world.sites[0].keys.clone(),
+            },
+            TrustedRoot {
+                site: admin.did.clone(),
+                root_pubkeys: admin.keys.clone(),
+            },
+        ],
+        world.provider.clone(),
+        world.cache.clone(),
+        LOG,
+    );
+    world.groups.push(signed_negative(
+        "expired-temporal-fg-001.cbor",
+        CosePurpose::FederationGroup,
+        &admin,
+    ));
+    assert!(matches!(
+        verifier.verify(world.input()),
+        Err(VerifierError::FederationGroupTemporal { group_id }) if group_id == [0xF0; 16]
+    ));
 }
 
 #[test]
@@ -710,4 +822,100 @@ fn same_issuer_and_number_cannot_substitute_another_status_list_namespace() {
             matches!(source,StatusError::BucketUrlMismatch {expected,actual} if expected==url && actual==foreign_url)
         );
     }
+}
+
+#[tokio::test]
+async fn live_publication_is_required_alongside_status_and_transparency() {
+    use prudent_admission::discovery::{BundleFetcher, DiscoveryError, InMemoryBundleFetcher};
+    use prudent_core::credentials::XSiteTrustBundle;
+
+    let world = World::new();
+    let input = world.input();
+    let fetcher = InMemoryBundleFetcher::new();
+    for (site, link) in world.sites.iter().zip(&input.evidence.chain) {
+        fetcher.insert(
+            site.did.clone(),
+            XSiteTrustBundle {
+                issuer: site.did.clone(),
+                published_at: NOW,
+                tcs: vec![link.envelope.encode().unwrap()],
+            },
+        );
+    }
+    let accepted = world
+        .verifier
+        .verify_with_live_publication(input.clone(), &fetcher)
+        .await
+        .unwrap();
+    assert_eq!(accepted.claim.issuer, world.sites[3].did);
+    assert_eq!(fetcher.fetch_count(), 3);
+
+    let final_link_issuer = &world.sites[2].did;
+    fetcher.insert(
+        final_link_issuer.clone(),
+        XSiteTrustBundle {
+            issuer: final_link_issuer.clone(),
+            published_at: NOW,
+            tcs: vec![],
+        },
+    );
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(input.clone(), &fetcher)
+            .await,
+        Err(VerifierError::ChainPublicationMismatch { hop: 2 })
+    ));
+    fetcher.insert(
+        final_link_issuer.clone(),
+        XSiteTrustBundle {
+            issuer: final_link_issuer.clone(),
+            published_at: NOW,
+            tcs: vec![input.evidence.chain[2].envelope.encode().unwrap()],
+        },
+    );
+
+    let before = fetcher.fetch_count();
+    let mut changed = input.clone();
+    let opening = &mut changed.evidence.chain[2].envelope.opening;
+    let mut bytes = *opening.as_bytes();
+    bytes[0] ^= 1;
+    *opening = prudent_core::transparency::CommitmentOpening::new(bytes);
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(changed, &fetcher)
+            .await,
+        Err(VerifierError::TransparencyBundle(_) | VerifierError::ContentLog(_))
+    ));
+    assert_eq!(fetcher.fetch_count(), before);
+
+    struct RevokingPublisher<'a> {
+        world: &'a World,
+        fetcher: &'a InMemoryBundleFetcher,
+    }
+    impl BundleFetcher for RevokingPublisher<'_> {
+        async fn fetch(&self, did: &DidUri) -> Result<XSiteTrustBundle, DiscoveryError> {
+            let bundle = self.fetcher.fetch(did).await?;
+            if did == &self.world.sites[2].did {
+                self.world.replace_bucket(
+                    LINK_URLS[2],
+                    bucket(&self.world.sites[2], 32, Some(LINK_BITS[2])),
+                    2,
+                );
+            }
+            Ok(bundle)
+        }
+    }
+    let source = RevokingPublisher {
+        world: &world,
+        fetcher: &fetcher,
+    };
+    assert!(matches!(
+        world
+            .verifier
+            .verify_with_live_publication(input, &source)
+            .await,
+        Err(VerifierError::ChainRevoked { hop: 2, .. })
+    ));
 }

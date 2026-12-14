@@ -8,7 +8,7 @@
 //! The local CDDL in `spec/cddl/admission/admission-snapshot.cddl` defines the
 //! deterministic encoding and limits. Loading and decoding are bounded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -121,6 +121,10 @@ pub enum AdmissionSnapshotError {
     /// The `buckets` array exceeded [`MAX_SNAPSHOT_BUCKETS`] (L7).
     #[error("buckets list has {got} entries, exceeds cap {max}")]
     TooManyBuckets { got: usize, max: usize },
+
+    /// More than one bucket entry claims the same URL.
+    #[error("duplicate bucket URL in admission snapshot")]
+    DuplicateBucketUrl,
 
     /// A bucket URL exceeded [`MAX_SNAPSHOT_BUCKET_URL_LEN`] (L7).
     #[error("bucket url length {got} exceeds cap {max}")]
@@ -320,8 +324,18 @@ impl AdmissionSnapshot {
         &self,
         pinned: HashMap<DidUri, VerifyingKey>,
     ) -> Result<Arc<dyn StatusBucketProvider>, AdmissionSnapshotError> {
+        if self.buckets.len() > MAX_SNAPSHOT_BUCKETS {
+            return Err(AdmissionSnapshotError::TooManyBuckets {
+                got: self.buckets.len(),
+                max: MAX_SNAPSHOT_BUCKETS,
+            });
+        }
         let raw = InMemoryRawStatusProvider::new();
+        let mut urls = HashSet::with_capacity(self.buckets.len());
         for b in &self.buckets {
+            if !urls.insert(b.url.as_str()) {
+                return Err(AdmissionSnapshotError::DuplicateBucketUrl);
+            }
             let env = Ed25519Envelope::decode(&b.envelope_bytes).map_err(|source| {
                 AdmissionSnapshotError::BucketEnvelopeDecode {
                     url: b.url.clone(),
@@ -437,11 +451,15 @@ impl RawStatusBucketProvider for SnapshotFileStatusSource {
     fn fetch_envelope(&self, bucket_url: &str) -> Result<Ed25519Envelope, StatusError> {
         let snapshot = AdmissionSnapshot::load_from_file(&self.path)
             .map_err(|e| StatusError::Transport(format!("reload admission snapshot: {e}")))?;
-        let bucket = snapshot
-            .buckets
-            .iter()
-            .find(|b| b.url == bucket_url)
+        let mut matches = snapshot.buckets.iter().filter(|b| b.url == bucket_url);
+        let bucket = matches
+            .next()
             .ok_or_else(|| StatusError::NotFound(bucket_url.to_string()))?;
+        if matches.next().is_some() {
+            return Err(StatusError::Transport(
+                AdmissionSnapshotError::DuplicateBucketUrl.to_string(),
+            ));
+        }
         Ed25519Envelope::decode(&bucket.envelope_bytes)
             .map_err(|e| StatusError::Transport(format!("bucket envelope decode: {e}")))
     }

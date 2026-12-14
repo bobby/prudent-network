@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -43,7 +44,7 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Initialize(wire []byte) error {
-	return s.withLock(unix.LOCK_EX, true, func(record *Record) error {
+	return s.withLock(unix.LOCK_EX, true, 0, func(record *Record) error {
 		file, err := openFile(record.descriptor, s.name, unix.O_RDONLY)
 		if err == nil {
 			file.Close()
@@ -60,9 +61,22 @@ func (s *Store) Initialize(wire []byte) error {
 // only during its callback.
 func (s *Store) WithLock(exclusive bool, operation func(*Record) error) error {
 	if exclusive {
-		return s.withLock(unix.LOCK_EX, false, operation)
+		return s.withLock(unix.LOCK_EX, false, 0, operation)
 	}
-	return s.withLock(unix.LOCK_SH, false, operation)
+	return s.withLock(unix.LOCK_SH, false, 0, operation)
+}
+
+// WithLockFor bounds lock acquisition. The time spent in operation is
+// governed by the caller and by the underlying filesystem.
+func (s *Store) WithLockFor(exclusive bool, timeout time.Duration, operation func(*Record) error) error {
+	if timeout <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	mode := unix.LOCK_SH
+	if exclusive {
+		mode = unix.LOCK_EX
+	}
+	return s.withLock(mode, false, timeout, operation)
 }
 
 type Record struct {
@@ -137,7 +151,7 @@ func openFile(directory int, name string, flags int) (*os.File, error) {
 	return os.NewFile(uintptr(fd), name), nil
 }
 
-func (s *Store) withLock(mode int, initialize bool, operation func(*Record) error) error {
+func (s *Store) withLock(mode int, initialize bool, timeout time.Duration, operation func(*Record) error) error {
 	s.lifecycle.RLock()
 	defer s.lifecycle.RUnlock()
 	if s.directory == nil {
@@ -153,8 +167,29 @@ func (s *Store) withLock(mode int, initialize bool, operation func(*Record) erro
 		return err
 	}
 	defer lock.Close()
-	if err := unix.Flock(int(lock.Fd()), mode); err != nil {
+	if err := lockFile(int(lock.Fd()), mode, timeout); err != nil {
 		return err
 	}
 	return operation(&Record{store: s, descriptor: descriptor, writable: mode == unix.LOCK_EX})
+}
+
+func lockFile(fd, mode int, timeout time.Duration) error {
+	if timeout == 0 {
+		return unix.Flock(fd, mode)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		err := unix.Flock(fd, mode|unix.LOCK_NB)
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) {
+			return err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+		time.Sleep(min(remaining, 5*time.Millisecond))
+		if time.Until(deadline) <= 0 {
+			return os.ErrDeadlineExceeded
+		}
+	}
 }

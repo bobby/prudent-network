@@ -2,18 +2,22 @@
 //!
 //! Every Site publishes a daily snapshot of every current status list
 //! bucket. Verifiers use the snapshot to deterministically route a
-//! `(bucket, index)` lookup to the right bucket URL — no dynamic
-//! discovery. Under Disaster Mode, edge devices accept a member iff
-//! the cached snapshot indicates the VC's bit is clear AND the
-//! snapshot is less than 30 days old.
+//! `(bucket, index)` lookup to the right bucket URL. Admission still
+//! checks the authenticated bucket, its signed validity window, and
+//! the verifier's current bounded time.
 
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use dcbor::{CBORCase, Map, CBOR};
 use thiserror::Error;
 
-use crate::codec::cbor::CodecError;
+use crate::codec::{
+    cbor::CodecError,
+    cose_sign1::{CoseSign1Error, Ed25519Envelope},
+    CosePurpose,
+};
 use crate::credentials::{CredentialError, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN};
 
 /// Maximum number of buckets per snapshot (L7). 1024 buckets ×
@@ -26,6 +30,8 @@ pub const MAX_BUCKETS_PER_SNAPSHOT: usize = 1024;
 /// ~550 B per entry plus framing, a populated snapshot can reach
 /// ~600 KiB; 1 MiB leaves comfortable headroom.
 pub const MAX_SNAPSHOT_PAYLOAD: usize = 1024 * 1024;
+/// Allow the strict COSE envelope around the bounded payload.
+pub const MAX_SIGNED_SNAPSHOT_BYTES: usize = MAX_SNAPSHOT_PAYLOAD + 4096;
 
 /// Defensive L7 cap on the opaque `roughtime_proof` field. Verifiers
 /// MAY validate the proof externally per ADR-0012; the bytes are
@@ -41,11 +47,17 @@ const MAX_SNAPSHOT_TYPE_LEN: usize = crate::credentials::MAX_TYPE_DISCRIMINATOR_
 /// Errors specific to status snapshot decoding.
 #[derive(Debug, Error)]
 pub enum StatusSnapshotError {
+    #[error("status snapshot has undeclared or missing fields")]
+    SnapshotFields,
+
     #[error("snapshot lists {0} buckets, exceeds MAX_BUCKETS_PER_SNAPSHOT")]
     TooManyBuckets(usize),
 
     #[error("snapshot bucket entry malformed: {0}")]
     BucketEntry(&'static str),
+
+    #[error("snapshot lists bucket {0} more than once")]
+    DuplicateBucket(u32),
 
     #[error("snapshot type field must be `status_snapshot`, got `{0}`")]
     WrongType(String),
@@ -55,6 +67,12 @@ pub enum StatusSnapshotError {
 
     #[error("CBOR layer rejected snapshot bytes: {0}")]
     Cbor(#[from] CodecError),
+
+    #[error("signed snapshot envelope rejected")]
+    Envelope(#[from] CoseSign1Error),
+
+    #[error("snapshot issuer does not match the configured Site")]
+    IssuerMismatch,
 }
 
 /// One entry in the snapshot's bucket index.
@@ -95,13 +113,25 @@ impl StatusSnapshot {
         self.buckets.iter().find(|e| e.bucket == bucket)
     }
 
-    pub fn encode_payload(&self) -> Vec<u8> {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, StatusSnapshotError> {
+        validate_buckets(&self.buckets)?;
+        if self.roughtime_proof.len() > MAX_ROUGHTIME_PROOF_LEN {
+            return Err(CredentialError::BytesTooLong {
+                field: "roughtime_proof",
+                max: MAX_ROUGHTIME_PROOF_LEN,
+                actual: self.roughtime_proof.len(),
+            }
+            .into());
+        }
         let cbor: CBOR = self.to_map().into();
-        cbor.to_cbor_data()
+        Ok(cbor.to_cbor_data())
     }
 
     pub fn decode_payload(payload: &[u8]) -> Result<Self, StatusSnapshotError> {
         let map = crate::credentials::open_map_with_limit(payload, MAX_SNAPSHOT_PAYLOAD)?;
+        if map.len() != 6 {
+            return Err(StatusSnapshotError::SnapshotFields);
+        }
         crate::credentials::extract_protocol_version(&map, 1)?;
 
         let ty = crate::credentials::extract_string_capped(&map, "type", MAX_SNAPSHOT_TYPE_LEN)?;
@@ -134,6 +164,11 @@ impl StatusSnapshot {
                 CBORCase::Map(m) => m,
                 _ => return Err(StatusSnapshotError::BucketEntry("not a map")),
             };
+            if entry_map.len() != 4 {
+                return Err(StatusSnapshotError::BucketEntry(
+                    "expected exactly four fields",
+                ));
+            }
             let bucket_u64 = crate::credentials::extract_u64(&entry_map, "bucket")?;
             let bucket: u32 = bucket_u64
                 .try_into()
@@ -152,6 +187,7 @@ impl StatusSnapshot {
                 url,
             });
         }
+        validate_buckets(&buckets)?;
 
         let snapshot_at = crate::credentials::extract_u64(&map, "snapshot_at")?;
         let roughtime_proof = crate::credentials::extract_bytes_capped(
@@ -166,6 +202,22 @@ impl StatusSnapshot {
             snapshot_at,
             roughtime_proof,
         })
+    }
+
+    /// Authenticate the indexed data against the caller's pinned Site. The
+    /// caller checks the time proof, signed bucket, and applicable authority.
+    pub fn verify(
+        wire: &[u8],
+        issuer: &crate::credentials::DidUri,
+        key: &ed25519_dalek::VerifyingKey,
+    ) -> Result<Self, StatusSnapshotError> {
+        let envelope = Ed25519Envelope::decode_with_limit(wire, MAX_SIGNED_SNAPSHOT_BYTES)?;
+        envelope.verify(CosePurpose::StatusSnapshot, key)?;
+        let snapshot = Self::decode_payload(&envelope.payload)?;
+        if snapshot.issuer_did != *issuer {
+            return Err(StatusSnapshotError::IssuerMismatch);
+        }
+        Ok(snapshot)
     }
 
     fn to_map(&self) -> Map {
@@ -193,6 +245,27 @@ impl StatusSnapshot {
         crate::credentials::insert_bytes(&mut map, "roughtime_proof", &self.roughtime_proof);
         map
     }
+}
+
+fn validate_buckets(buckets: &[BucketIndexEntry]) -> Result<(), StatusSnapshotError> {
+    if buckets.len() > MAX_BUCKETS_PER_SNAPSHOT {
+        return Err(StatusSnapshotError::TooManyBuckets(buckets.len()));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in buckets {
+        if !seen.insert(entry.bucket) {
+            return Err(StatusSnapshotError::DuplicateBucket(entry.bucket));
+        }
+        if entry.url.len() > MAX_BUCKET_URL_LEN {
+            return Err(CredentialError::StringTooLong {
+                field: "url",
+                max: MAX_BUCKET_URL_LEN,
+                actual: entry.url.len(),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn extract_bool(map: &Map, key: &'static str) -> Result<bool, CredentialError> {
@@ -239,7 +312,7 @@ mod tests {
     #[test]
     fn round_trip() {
         let s = sample_snapshot();
-        let bytes = s.encode_payload();
+        let bytes = s.encode_payload().unwrap();
         let decoded = StatusSnapshot::decode_payload(&bytes).expect("decode");
         assert_eq!(decoded, s);
     }
@@ -271,7 +344,7 @@ mod tests {
     fn decode_rejects_oversize_roughtime_proof() {
         let mut s = sample_snapshot();
         s.roughtime_proof = vec![0u8; MAX_ROUGHTIME_PROOF_LEN + 1];
-        let bytes = s.encode_payload();
+        let bytes = CBOR::from(s.to_map()).to_cbor_data();
         let err = StatusSnapshot::decode_payload(&bytes).unwrap_err();
         assert!(
             matches!(
@@ -305,7 +378,7 @@ mod tests {
             snapshot_at: 1_700_000_000_000,
             roughtime_proof: vec![0xCC; 96],
         };
-        let bytes = s.encode_payload();
+        let bytes = s.encode_payload().unwrap();
         // Must round-trip — this is the HIGH finding from the review.
         let decoded = StatusSnapshot::decode_payload(&bytes).expect("max-buckets must decode");
         assert_eq!(decoded.buckets.len(), MAX_BUCKETS_PER_SNAPSHOT);

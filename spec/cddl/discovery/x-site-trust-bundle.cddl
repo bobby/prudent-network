@@ -9,14 +9,16 @@
 ; The bundle itself is NOT signed — authenticity flows from (a) the
 ; HTTPS fetch cert-bound to the `did:web` host and (b) each contained
 ; TC envelope's individual hybrid signature. The contained TC bytes
-; are opaque `HybridEnvelope44` (see cose/hybrid-envelope-44.cddl).
-
-did_uri    = tstr
-epoch_ms   = uint .size 8
+; are opaque at this boundary. Verify each COSE envelope and the
+; resulting authorization chain separately. The whole bundle is
+; capped at 1 MiB.
 
 x_site_trust_bundle = {
   "v":            1,
   "issuer":       did_uri,
-  "tcs":          [* bstr],   ; HybridEnvelope44 bytes; cap MAX_TCS_PER_BUNDLE=64
+  "tcs":          [0*64 bstr .size (0..65536)],
   "published_at": epoch_ms
 }
+
+did_uri  = tstr .size (1..256)
+epoch_ms = uint .size 8

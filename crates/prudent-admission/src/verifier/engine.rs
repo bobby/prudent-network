@@ -30,6 +30,9 @@ use super::known_status::KnownStatusReferences;
 #[cfg(feature = "durable-status")]
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
+use crate::discovery::{
+    publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
+};
 use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
@@ -136,6 +139,7 @@ impl core::fmt::Debug for MembershipEvidence {
 pub const MAX_MEMBERSHIP_ARTIFACT_BYTES: usize = 64 * 1024;
 pub const MAX_MEMBERSHIP_EVIDENCE_BYTES: usize = 512 * 1024;
 
+#[derive(Clone)]
 pub struct VerifierInput {
     pub evidence: MembershipEvidence,
     pub required_capability: Scope,
@@ -286,7 +290,7 @@ impl VerifiedRac {
     /// Check the captured deadline/clock floor; this does not refresh remote
     /// revocations or re-run capability policy.
     pub fn check_time(&self) -> Result<u64, VerifierError> {
-        self.validity.check()
+        self.validity.check_interval().map(TimeInterval::latest_ms)
     }
     pub fn claim(&self) -> &prudent_core::credentials::Rac {
         &self.claim
@@ -530,6 +534,86 @@ impl Verifier {
         {
             self.verify(input)
         }
+    }
+
+    /// Verify a presentation using fresh publication for every presented
+    /// federation link. Use `HttpsBundleFetcher` for direct Site pulls.
+    /// Check normal authority before network requests and again after them
+    /// so an expired or revoked path cannot complete during the pull.
+    pub async fn verify_with_live_publication(
+        &self,
+        input: VerifierInput,
+        fetcher: &impl BundleFetcher,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, fetcher, None).await
+    }
+
+    /// Confirm at least one link live and check the remaining publications
+    /// against fresh evidence from the same source. An observed removal or
+    /// invalid response prevents authorization.
+    pub async fn verify_with_cached_publication<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        cache: &PublicationCache<F>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        self.verify_publications(input, cache.source(), Some(cache))
+            .await
+    }
+
+    async fn verify_publications<F: BundleFetcher>(
+        &self,
+        input: VerifierInput,
+        fetcher: &F,
+        cache: Option<&PublicationCache<F>>,
+    ) -> Result<VerifiedClaim, VerifierError> {
+        if input.evidence.chain.is_empty() {
+            return self.verify_async(input).await;
+        }
+        input.evidence.validate_limits()?;
+        self.verify_async(input.clone()).await?;
+        let mut live = false;
+        let mut carriers = Vec::with_capacity(input.evidence.chain.len());
+        for (hop, link) in input.evidence.chain.iter().enumerate() {
+            let issuer = XSiteTC::decode_from_envelope(&link.envelope.envelope)?.issuer;
+            let carrier = link.envelope.encode()?;
+            let publication_error = |source| VerifierError::ChainPublicationFetch { hop, source };
+            if let Some(cache) = cache {
+                let start = input.time.interval()?;
+                let cached = cache
+                    .cached_match(&issuer, &carrier, start)
+                    .map_err(publication_error)?;
+                if !live || !cached {
+                    match cache.pull(&issuer, &carrier, start).await {
+                        Ok(true) => live = true,
+                        Ok(false) => return Err(VerifierError::ChainPublicationMismatch { hop }),
+                        Err(DiscoveryError::PublicationUnavailable { .. }) if cached => {}
+                        Err(source) => return Err(publication_error(source)),
+                    }
+                }
+                carriers.push((issuer, carrier));
+            } else {
+                let bundle = fetcher.fetch(&issuer).await.map_err(publication_error)?;
+                if !bundle_matches(&bundle, &issuer, &carrier) {
+                    return Err(VerifierError::ChainPublicationMismatch { hop });
+                }
+                live = true;
+            }
+        }
+        if !live {
+            return Err(VerifierError::NoLiveChainPublication);
+        }
+
+        let result = self.verify_async(input).await?;
+        if let Some(cache) = cache {
+            let now = result.check_interval()?;
+            if let Some(hop) = cache
+                .first_missing(&carriers, now)
+                .map_err(VerifierError::ChainPublicationCache)?
+            {
+                return Err(VerifierError::ChainPublicationMismatch { hop });
+            }
+        }
+        Ok(result)
     }
 
     /// Verify a credential presentation. Ordered 8-step pipeline;
@@ -956,8 +1040,8 @@ impl Verifier {
         expected_issuer_did: &DidUri,
         time: DecisionTime,
     ) -> Result<VerifiedRac, VerifierError> {
-        let now_ms = time.now_ms()?;
-        member.check_time()?;
+        let now = time.interval()?;
+        member.validity.check_interval()?;
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
@@ -971,7 +1055,9 @@ impl Verifier {
         if !Arc::ptr_eq(&member.context, &self.policy_context) {
             return Err(VerifierError::MembershipContextMismatch);
         }
-        if now_ms < member.authenticated_at || now_ms >= member.authority_valid_until {
+        if now.earliest_ms() < member.authenticated_at
+            || now.latest_ms() >= member.authority_valid_until
+        {
             return Err(VerifierError::RacAuthorityTime);
         }
         if rac.credential_digest != member.credential_digest {
@@ -986,15 +1072,15 @@ impl Verifier {
                 actual: rac.issuer_did.as_str().to_string(),
             });
         }
-        if now_ms >= rac.valid_until {
+        if now.latest_ms() >= rac.valid_until {
             return Err(VerifierError::RacExpired {
-                now: now_ms,
+                now: now.latest_ms(),
                 valid_until: rac.valid_until,
             });
         }
-        if now_ms < rac.issued_at {
+        if now.earliest_ms() < rac.issued_at {
             return Err(VerifierError::RacNotYetValid {
-                now: now_ms,
+                now: now.earliest_ms(),
                 issued_at: rac.issued_at,
             });
         }
@@ -1016,9 +1102,11 @@ impl Verifier {
             &time,
             rac.valid_until.min(member.authority_valid_until),
         )?;
-        member.check_time()?;
+        member.validity.check_interval()?;
+        let validity = self.admitted_validity(time, valid_until)?;
+        validity.check_interval()?;
         Ok(VerifiedRac {
-            validity: self.admitted_validity(time, valid_until)?,
+            validity,
             claim: rac,
         })
     }
@@ -1036,7 +1124,7 @@ impl Verifier {
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
             return Err(VerifierError::EvidenceTooLarge("RAC payload"));
         }
-        time.now_ms()?;
+        time.interval()?;
         #[cfg(not(madsim))]
         let result = {
             let verifier = self.clone();
@@ -1056,7 +1144,7 @@ impl Verifier {
         #[cfg(madsim)]
         let result = self.verify_rac(&rac_envelope, &member, &expected_issuer_did, time)?;
         result.check_time()?;
-        member.check_time()?;
+        member.validity.check_interval()?;
         Ok(result)
     }
 

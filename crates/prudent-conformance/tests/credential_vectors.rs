@@ -19,12 +19,14 @@
 //!    loop). Issuer DIDs map back to one of three pinned seeds via
 //!    [`issuer_pubkeys_for`].
 //!
-//! Each negative vector asserts the named rejection variant fires
-//! before any further processing.
+//! Structural negatives check the decoder's rejection. Authenticated expiry
+//! and chain-scope rejections also run in the Admission verifier suite.
+
+use std::{collections::BTreeSet, path::PathBuf};
 
 use prudent_conformance::{
     harness::assert_bytes_eq,
-    load_vector,
+    load_vector, vector_root,
     vectors::{
         CRED_NEGATIVE_CHAIN_BREAK_XSITE_001, CRED_NEGATIVE_EXPIRED_TEMPORAL_FG_001,
         CRED_NEGATIVE_EXPIRED_TEMPORAL_MEMBER_001, CRED_NEGATIVE_MISSING_STATUS_REF_FG_001,
@@ -36,13 +38,80 @@ use prudent_conformance::{
 };
 use prudent_core::codec::cbor::roundtrip_check;
 use prudent_core::codec::cose::{EnvelopeError, HybridEnvelope44};
-use prudent_core::codec::cose_sign1::Ed25519Envelope;
+use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
 
 use prudent_core::credentials::{
     CapabilityDelta, CredentialError, DidUri, FederationGroup, MemberVC, OfflineCredentialOffer,
     Rac, XSiteTC,
 };
 use prudent_core::identity::derive_keyset_from_seed;
+
+const MISSING_DELTA_REFERENCE: &str = "credentials/negative/missing-status-ref-delta-001.cbor";
+const LEGACY_BUCKET_NEGATIVES: [(&str, CosePurpose); 4] = [
+    (
+        "credentials/negative/missing-bucket-member-001.cbor",
+        CosePurpose::MemberVc,
+    ),
+    (
+        "credentials/negative/missing-bucket-xsite-001.cbor",
+        CosePurpose::XSiteTrust,
+    ),
+    (
+        "credentials/negative/missing-bucket-fg-001.cbor",
+        CosePurpose::FederationGroup,
+    ),
+    (
+        "credentials/negative/missing-bucket-delta-001.cbor",
+        CosePurpose::CapabilityDelta,
+    ),
+];
+
+#[test]
+fn every_primary_credential_fixture_is_registered() {
+    let registered: BTreeSet<_> = [
+        CRED_POSITIVE_MEMBER_VC_ALL,
+        CRED_POSITIVE_XSITE_TC_ALL,
+        CRED_POSITIVE_FEDERATION_GROUP_ALL,
+        CRED_POSITIVE_CAPABILITY_DELTA_ALL,
+        CRED_POSITIVE_RAC_ALL,
+        CRED_POSITIVE_OFFLINE_OFFER_ALL,
+    ]
+    .into_iter()
+    .flat_map(|cohort| cohort.iter().copied())
+    .chain([
+        CRED_NEGATIVE_CHAIN_BREAK_XSITE_001,
+        CRED_NEGATIVE_EXPIRED_TEMPORAL_FG_001,
+        CRED_NEGATIVE_EXPIRED_TEMPORAL_MEMBER_001,
+        CRED_NEGATIVE_MISSING_STATUS_REF_FG_001,
+        CRED_NEGATIVE_STRIPPING_MEMBER_001,
+        CRED_NEGATIVE_STRIPPING_XSITE_001,
+        CRED_NEGATIVE_THUMBPRINT_MISMATCH_MEMBER_001,
+        MISSING_DELTA_REFERENCE,
+    ])
+    .chain(LEGACY_BUCKET_NEGATIVES.map(|(path, _)| path))
+    .map(PathBuf::from)
+    .collect();
+    let root = vector_root();
+    let mut on_disk = BTreeSet::new();
+    for cohort in ["credentials/positive", "credentials/negative"] {
+        for entry in std::fs::read_dir(root.join(cohort)).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            assert!(
+                !entry.file_type().unwrap().is_dir(),
+                "unexpected fixture directory: {}",
+                path.display()
+            );
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "cbor")
+            {
+                on_disk.insert(path.strip_prefix(&root).unwrap().to_path_buf());
+            }
+        }
+    }
+    assert_eq!(registered, on_disk);
+}
 
 // --- Issuer seed table (must match
 //     `crates/prudent-core/examples/gen-credential-vectors.rs`) ----------
@@ -337,26 +406,8 @@ fn ml_dsa_pk_from_bytes(bytes: &[u8]) -> ml_dsa::VerifyingKey<ml_dsa::MlDsa44> {
 
 #[test]
 fn signed_legacy_status_references_without_a_bucket_number_are_rejected() {
-    use prudent_core::codec::CosePurpose;
     let (issuer, _) = derive_keyset_from_seed(SEED_ISSUER_A);
-    for (path, purpose) in [
-        (
-            "credentials/negative/missing-bucket-member-001.cbor",
-            CosePurpose::MemberVc,
-        ),
-        (
-            "credentials/negative/missing-bucket-xsite-001.cbor",
-            CosePurpose::XSiteTrust,
-        ),
-        (
-            "credentials/negative/missing-bucket-fg-001.cbor",
-            CosePurpose::FederationGroup,
-        ),
-        (
-            "credentials/negative/missing-bucket-delta-001.cbor",
-            CosePurpose::CapabilityDelta,
-        ),
-    ] {
+    for (path, purpose) in LEGACY_BUCKET_NEGATIVES {
         let env = assert_envelope_roundtrip_hybrid44(path);
         let keys: prudent_core::identity::KeySetBytes = (&issuer).into();
         env.verify_bytes(purpose, &keys.ed25519, &keys.mldsa)
@@ -374,10 +425,7 @@ fn signed_legacy_status_references_without_a_bucket_number_are_rejected() {
 
 #[test]
 fn signed_legacy_delta_cannot_omit_its_revocation_reference() {
-    use prudent_core::codec::CosePurpose;
-    let env = assert_envelope_roundtrip_hybrid44(
-        "credentials/negative/missing-status-ref-delta-001.cbor",
-    );
+    let env = assert_envelope_roundtrip_hybrid44(MISSING_DELTA_REFERENCE);
     let (issuer, _) = derive_keyset_from_seed(SEED_ISSUER_A);
     let keys: prudent_core::identity::KeySetBytes = (&issuer).into();
     env.verify_bytes(CosePurpose::CapabilityDelta, &keys.ed25519, &keys.mldsa)

@@ -1,8 +1,10 @@
 //! DID Document parsing per `ADMISSION.md §9` + W3C DID Core 1.1.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 
-use serde::Deserialize;
+use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
 /// Maximum DID Document size (L7). 64 KiB is generous — typical
@@ -71,7 +73,11 @@ pub struct DidDocument {
     /// The DID URI (`id` field per W3C DID Core).
     pub id: String,
     /// Verification methods (signing + KEM keys).
-    #[serde(rename = "verificationMethod", default)]
+    #[serde(
+        rename = "verificationMethod",
+        default,
+        deserialize_with = "object_list"
+    )]
     pub verification_method: Vec<VerificationMethod>,
     /// `assertionMethod` references (typically fragment IDs into
     /// `verification_method`).
@@ -84,7 +90,7 @@ pub struct DidDocument {
     #[serde(rename = "keyAgreement", default)]
     pub key_agreement: Vec<String>,
     /// Service entries.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "object_list")]
     pub service: Vec<ServiceEntry>,
     /// Unknown / extension fields. Preserved for forward-compatible
     /// roundtripping.
@@ -100,6 +106,8 @@ impl DidDocument {
         if bytes.len() > MAX_DID_DOCUMENT_BYTES {
             return Err(DidParseError::TooLarge(bytes.len()));
         }
+        serde_json::from_slice::<UniqueJsonMembers>(bytes)
+            .map_err(|error| DidParseError::Json(error.to_string()))?;
         let doc: DidDocument =
             serde_json::from_slice(bytes).map_err(|e| DidParseError::Json(e.to_string()))?;
         if doc.id.is_empty() {
@@ -151,6 +159,79 @@ impl DidDocument {
     pub fn status_mutation_feed(&self) -> Option<&str> {
         self.service_by_type("StatusMutationFeed2025")
             .map(|s| s.service_endpoint.as_str())
+    }
+}
+
+// Serde structs also accept positional arrays. DID entries are objects.
+fn object_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    Vec::<serde_json::Map<String, serde_json::Value>>::deserialize(deserializer)?
+        .into_iter()
+        .map(|entry| {
+            serde_json::from_value(serde_json::Value::Object(entry)).map_err(de::Error::custom)
+        })
+        .collect()
+}
+
+// Serde rejects duplicated fields it recognizes in a struct. Check the
+// entire JSON value too, including extension objects that other consumers may
+// interpret. The deserializer bounds nesting and the caller bounds input bytes.
+struct UniqueJsonMembers;
+
+impl<'de> Deserialize<'de> for UniqueJsonMembers {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Self)
+    }
+}
+
+impl<'de> Visitor<'de> for UniqueJsonMembers {
+    type Value = Self;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value with unique object members")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self, M::Error> {
+        let mut names = HashSet::new();
+        while let Some(name) = map.next_key::<String>()? {
+            if !names.insert(name) {
+                return Err(de::Error::custom("duplicate JSON object member"));
+            }
+            map.next_value::<Self>()?;
+        }
+        Ok(self)
+    }
+
+    fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self, S::Error> {
+        while seq.next_element::<Self>()?.is_some() {}
+        Ok(self)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self, E> {
+        Ok(self)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self, E> {
+        Ok(self)
     }
 }
 

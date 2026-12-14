@@ -1,0 +1,31 @@
+# purpose	profile	binding	scope	artifact evidence
+oid4vci-proof	sign1	empty	admission	spec/vectors/oid4vci-proof
+reaffirmation-challenge	sign1	empty	admission	spec/vectors/reaffirmation/positive/challenge.cbor
+member-vc	hybrid44	empty	admission	spec/vectors/credentials
+x-site-trust	hybrid44	empty	admission	spec/vectors/federation-publication
+federation-group	hybrid44	empty	admission	spec/vectors/credentials
+capability-delta	hybrid44	empty	admission	spec/vectors/credentials
+reaffirmation	sign1	empty	admission	spec/vectors/reaffirmation/positive/rac.cbor
+offline-offer	sign1	empty	admission	spec/vectors/credentials
+meshcore-psk	sign1	empty	other consumers	crates/prudent-admission/tests/meshcore_e2e.rs
+status-bucket	sign1	empty	admission	spec/vectors/status-list
+status-snapshot	sign1	empty	admission	spec/vectors/status-index
+status-mutation	sign1	site-did	admission	spec/vectors/status-mutation
+did-document	sign1	empty	admission	spec/vectors/did-document-signature
+disaster-officer-set	sign1	empty	admission	spec/vectors/disaster-authorization/roster.cbor
+disaster-log-entry	sign1	empty	admission	spec/vectors/disaster-batch
+disaster-batch	hybrid44	empty	admission	spec/vectors/disaster-batch
+root-announcement	hybrid44	network-gid	native mesh	spec/vectors/routing
+peer-advertisement	hybrid44	network-gid	native mesh	spec/vectors/routing
+bootstrap-list	hybrid44	empty	native mesh	spec/vectors/bootstrap
+bootstrap-list	hybrid44	public-directory-site	native mesh	crates/prudent-mesh/src/bootstrap/public_directory.rs
+l2-boot-nonce	hybrid44	group-id	l2	spec/vectors/l2
+l2-group-epoch	hybrid44	group-id	l2	spec/vectors/l2
+l2-pairwise-init	hybrid44	group-id	l2	spec/vectors/l2
+l2-pairwise-response	hybrid44	group-id	l2	spec/vectors/l2
+tls-key-delegation	hybrid44	empty	native mesh	spec/vectors/tls-delegation
+nebula-withdrawals	hybrid44	deployment	nebula	spec/vectors/nebula-withdrawals
+nebula-host-key	hybrid44	deployment-member	nebula	spec/vectors/nebula-host-key
+site-root-successor	hybrid44	root-scope	admission	spec/vectors/site-root-transition
+site-root-predecessor	hybrid44	root-scope	admission	spec/vectors/site-root-transition
+site-root-recovery	hybrid44	root-scope	admission	spec/vectors/site-root-transition

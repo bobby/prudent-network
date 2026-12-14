@@ -4,9 +4,56 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
+
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 )
 
-var ErrDisasterLogFloor = errors.New("disaster log does not contain the retained signed prefix")
+var (
+	ErrDisasterLogFloor = errors.New("disaster log does not contain the retained signed prefix")
+	ErrDisasterClosed   = errors.New("the recovered disaster round is closed")
+	ErrDisasterIssuance = errors.New("the exact issuance is absent from the recovered disaster round")
+	ErrDisasterScope    = errors.New("recovered disaster authorization grants no local peer access")
+)
+
+// RecoveredDisasterPeer describes local peer admission for a single decision.
+// It never conveys the other capabilities on the original authorization.
+type RecoveredDisasterPeer struct {
+	Site       string
+	Thumbprint [32]byte
+}
+
+// VerifyRecoveredDisasterPeer checks peer eligibility against a recovered
+// round and its independently held floor. A close denies admission even if
+// the signed grant's time window remains open. Callers must
+// supply the full current recovered log and recheck decisions as it advances.
+func VerifyRecoveredDisasterPeer(wire, roster []byte, records [][]byte, retained RetainedDisasterRound,
+	site string, keys KeySet, now roughtime.Interval) (RecoveredDisasterPeer, error) {
+	if len(wire) == 0 || len(wire) > maxDisasterAuthorization || retained.Floor.Count == 0 {
+		return RecoveredDisasterPeer{}, ErrDisasterIssuance
+	}
+	history, err := verifyDisasterRoundLogForIssuance(records, site, keys, retained.Round, wire)
+	if err != nil {
+		return RecoveredDisasterPeer{}, err
+	}
+	if _, err := checkDisasterFingerprint(records, site, keys, retained.Round, retained.Floor); err != nil {
+		return RecoveredDisasterPeer{}, err
+	}
+	if history.closed {
+		return RecoveredDisasterPeer{}, ErrDisasterClosed
+	}
+	if !history.matched || history.matchedAt > now.EarliestMS {
+		return RecoveredDisasterPeer{}, ErrDisasterIssuance
+	}
+	auth, err := VerifyDisasterAuthorization(wire, roster, records[0], site, keys, now)
+	if err != nil {
+		return RecoveredDisasterPeer{}, err
+	}
+	if !slices.Contains(auth.Capabilities, "mesh.peer") {
+		return RecoveredDisasterPeer{}, ErrDisasterScope
+	}
+	return RecoveredDisasterPeer{Site: auth.Site, Thumbprint: auth.Thumbprint}, nil
+}
 
 // DisasterLogFloor names the exact signed records independently retained
 // under ADR-0167. The zero value denotes a newly provisioned empty round.

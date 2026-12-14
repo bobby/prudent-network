@@ -44,3 +44,27 @@ entries `a`, `b`, and `c` observed at sizes 1, 2, and 3 starting at
 1,700,000,000 seconds and advancing one second per size. Both tests preserve
 the two verified consistency links in the final history. ADR-0165 specifies
 the digest encoding.
+
+`https-history-fingerprint.sha256` compares the production checkpoint history
+after pinned HTTPS refresh. Both tests independently build a log of
+four-byte big-endian leaf numbers, starting at zero. They use the same
+public `0x71` seed and `checkpoint.test/log` for the signer and origin.
+The store starts at size 1, observed at 1,000 seconds, and commits size
+513 at 2,000 seconds. The Go producer uses `golang.org/x/mod/sumdb/tlog`
+to build the C2SP hash tiles.
+
+Both stores preserve the original history after receiving a corrupt tile,
+fall back to a full tile when a partial tile is missing, and keep the first
+observation time when the head is unchanged. Both prove a size-2 receipt
+against the size-513 head without persisting the receipt's proof, and reject
+a conflicting receipt or a time interval reaching the head's expiry. A
+complete restore matches the shared fingerprint. A head-only restore has
+the same signed head and time but fails comparison because it omits the
+size-1 consistency link.
+
+Regenerate with:
+
+```sh
+go -C crates/reference-impl-go test -mod=readonly ./transparency \
+  -run '^TestHTTPSCheckpointRecoveryCorpus$' -count=1 -args -regenerate-https-checkpoint
+```

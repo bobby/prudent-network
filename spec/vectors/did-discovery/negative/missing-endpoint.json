@@ -1,0 +1,1 @@
+{"id":"did:web:site-a.example","service":[{"id":"#trust","type":"XSiteTrustBundle","serviceendpoint":"https://site-a.example/trust.cbor"}]}

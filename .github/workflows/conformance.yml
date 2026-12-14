@@ -11,50 +11,25 @@ on:
       - "crates/prudent-conformance/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-mesh/**"
-      - "spec/cddl/trust/**"
-      - "spec/cddl/bootstrap/**"
-      - "spec/cddl/admission/nebula-withdrawals.cddl"
-      - "spec/cddl/admission/site-root-pubkey.cddl"
-      - "spec/vectors/nebula-withdrawals/**"
+      - "spec/**"
       - "dev/check-nebula-withdrawals-cddl.py"
-      - "spec/vectors/admission-carriers/**"
-      - "spec/vectors/bootstrap/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
-      - "spec/cddl/core/**"
-      - "spec/vectors/cose/**"
-      - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
-      - "spec/vectors/transparency/**"
-      - "spec/vectors/checkpoint/**"
-      - "spec/vectors/keyfile/**"
-      - "spec/cddl/credentials/**"
-      - "spec/vectors/credentials/**"
-      - "spec/vectors/status-list/**"
-      - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
-      - "spec/cddl/local/**"
-      - "spec/cddl/l2/**"
-      - "spec/vectors/l2/**"
-      - "spec/cddl/routing/**"
-      - "spec/vectors/routing/**"
-      - "spec/cddl/tls/**"
-      - "spec/vectors/tls-delegation/**"
-      - "spec/vectors/tls/**"
       - "dev/check-tls-delegation-cddl.py"
-      - "spec/local/**"
-      - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
-      - "spec/vectors/reaffirmation/**"
-      - "spec/vectors/oid4vci-proof/**"
-      - "spec/vectors/oid4vci-enrollment/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "dev/check-cose-purposes.py"
+      - "PROTOCOLS.md"
+      - "dev/check-conformance-inventory.py"
+      - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
@@ -64,54 +39,34 @@ on:
       - "crates/prudent-conformance/**"
       - "crates/prudent-admission/**"
       - "crates/prudent-mesh/**"
-      - "spec/cddl/trust/**"
-      - "spec/cddl/bootstrap/**"
-      - "spec/cddl/admission/nebula-withdrawals.cddl"
-      - "spec/cddl/admission/site-root-pubkey.cddl"
-      - "spec/vectors/nebula-withdrawals/**"
+      - "spec/**"
       - "dev/check-nebula-withdrawals-cddl.py"
-      - "spec/vectors/admission-carriers/**"
-      - "spec/vectors/bootstrap/**"
       - "dev/check-admission-carrier-cddl.py"
       - "crates/reference-impl-go/**"
-      - "spec/cddl/core/**"
-      - "spec/vectors/cose/**"
-      - "spec/vectors/parser/**"
       - "dev/check-cbor-resource-vectors.py"
-      - "spec/vectors/transparency/**"
-      - "spec/vectors/checkpoint/**"
-      - "spec/vectors/keyfile/**"
-      - "spec/cddl/credentials/**"
-      - "spec/vectors/credentials/**"
-      - "spec/vectors/status-list/**"
-      - "spec/cddl/status-list/**"
       - "dev/check-federation-group-cddl.py"
       - "dev/check-status-reference-cddl.py"
       - "dev/check-status-history-cddl.py"
-      - "spec/cddl/local/**"
-      - "spec/cddl/l2/**"
-      - "spec/vectors/l2/**"
-      - "spec/cddl/routing/**"
-      - "spec/vectors/routing/**"
-      - "spec/cddl/tls/**"
-      - "spec/vectors/tls-delegation/**"
-      - "spec/vectors/tls/**"
       - "dev/check-tls-delegation-cddl.py"
-      - "spec/local/**"
-      - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
-      - "spec/vectors/reaffirmation/**"
-      - "spec/vectors/oid4vci-proof/**"
-      - "spec/vectors/oid4vci-enrollment/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "dev/check-cose-purposes.py"
+      - "PROTOCOLS.md"
+      - "dev/check-conformance-inventory.py"
+      - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - ".github/workflows/conformance.yml"
   workflow_dispatch:
+    inputs:
+      require_pilot_v1:
+        description: Require complete pilot v1 conformance evidence
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -127,6 +82,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Check protocol and vector inventory
+        run: python3 dev/check-conformance-inventory.py
+      - name: Require complete pilot v1 evidence
+        if: github.event_name == 'workflow_dispatch' && inputs.require_pilot_v1
+        run: python3 dev/check-conformance-inventory.py --pilot-v1
       - uses: dtolnay/rust-toolchain@1.89.0
       - uses: Swatinem/rust-cache@v2
         with:
@@ -135,8 +95,12 @@ jobs:
         with:
           go-version-file: crates/reference-impl-go/go.mod
           cache: false
-      - name: Rust verifies reciprocal fixtures and strict profile
-        run: cargo test --locked -p prudent-core --all-features --test cose_standard_profile
+      - name: Check registered COSE purposes and reciprocal standard-profile witnesses
+        run: |
+          python3 dev/check-cose-purposes.py
+          cargo test --locked -p prudent-core --all-features --test cose_standard_profile
+          go -C crates/reference-impl-go test -mod=readonly ./cose \
+            -run '^TestRegisteredPurposeWitnesses$' -count=1 -args -regenerate-purpose-envelopes
       - name: Verify the locked CBOR resource profile in Rust and independent fixture bytes
         run: |
           cargo test --locked -p prudent-core --all-features --test cbor_resource_limits
@@ -147,6 +111,24 @@ jobs:
         run: cargo test --locked -p prudent-core --all-features --test transparency_commitment
       - name: Production checkpoint profile and logged status mutations
         run: cargo test --locked -p prudent-admission --test checkpoint_standard_profile --test content_transparency
+      - name: Compare HTTPS checkpoint refresh, receipt and recovery
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --lib transparency::checkpoint_tiles::
+          go -C crates/reference-impl-go test -mod=readonly ./transparency \
+            -run '^TestHTTPSCheckpointRecoveryCorpus$' -count=1 -args -regenerate-https-checkpoint
+      - name: Compare admission and re-affirmation across a retained Site root cutover
+        env:
+          PRUDENT_REGENERATE_ROOT_CUTOVER: "1"
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --test site_root_transition
+          go -C crates/reference-impl-go test -mod=readonly ./credentials \
+            -run '^TestSiteRootCutoverMembershipCorpus$' -count=1
+      - name: Compare live operator time publication and holdover
+        run: |
+          export PRUDENT_GO_OPERATOR_TIME_WITNESS="$RUNNER_TEMP/prudent-go-operator-time-witness"
+          go -C crates/reference-impl-go test -mod=readonly -c -o "$PRUDENT_GO_OPERATOR_TIME_WITNESS" ./roughtime
+          cargo test --locked -p prudent-admission --features enrollment-service --test enrollment_service \
+            receiver_time_service_runs_without_issuer_state_and_stops_serving_expired_time
       - name: Production keyfiles accept independent Go PKCS8 witnesses
         run: cargo test --locked -p prudent-core identity::keyfile
       - name: Independent Go standard-note and PKCS8 oracles
@@ -159,9 +141,33 @@ jobs:
         run: go run -mod=readonly . ../../spec/vectors/transparency
       - name: Rust reproduces the stateful enrollment fixtures
         run: cargo test --locked -p prudent-admission --test oid4vci_e2e full_flow_round_trip_with_no_pin -- --exact
+      - name: Compare offline offer redemption and supervised recovery
+        run: |
+          cargo test --locked -p prudent-admission --features durable-status --test offline_offer_e2e
+          go -C crates/reference-impl-go test -mod=readonly ./credentials \
+            -run '^TestOfflineOfferSupervisedRecoveryCorpus$' -count=1 -args -regenerate-offline-offer-recovery
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
+      - name: Verify and regenerate the Site discovery, root pin, and status fixtures
+        run: |
+          cargo test --locked -p prudent-core --test x_site_trust_bundle_vectors
+          cargo test --locked -p prudent-admission --test did_document_signature_vectors --test did_discovery_vectors
+          cargo test --locked -p prudent-admission --lib did_resolver::
+          cargo test --locked -p prudent-admission --test federation_revocation_e2e --test federation_publication_vectors
+          cargo test --locked -p prudent-admission --features agent-nebula --lib verifier::status_https::
+          cargo test --locked -p prudent-admission --lib reciprocal_status_index_vectors
+          cargo test --locked -p prudent-admission --test admission_snapshot_vectors
+          cargo test --locked -p prudent-mesh --test site_root_pin_vectors
+          go -C crates/reference-impl-go test -mod=readonly ./credentials -count=1 \
+            -run '^Test(XSiteTrustBundle|DIDDocumentSignature|SiteRootPin|StatusSnapshot|AdmissionSnapshot)Vectors$' \
+            -args -regenerate-trust-bundle -regenerate-did-companion -regenerate-site-root-pin \
+            -regenerate-status-index -regenerate-admission-snapshot
+      - name: Regenerate shared federation publication and HTTPS status corpora
+        working-directory: crates/reference-impl-go
+        run: |
+          go test -mod=readonly ./credentials -run '^Test(FederationPublicationCorpus|HTTPSStatusSweepCorpus)$' -count=1 \
+            -args -regenerate-federation-publication -regenerate-https-status
       - name: Rust wallet redeems once with the independent Go HTTPS issuer
         working-directory: crates/reference-impl-go
         env:
@@ -177,10 +183,42 @@ jobs:
           bundler-cache: true
           bundler: "4.1.2"
           working-directory: dev/cddl-oracle
+      - name: Validate the federation discovery bundle shapes
+        working-directory: dev/cddl-oracle
+        run: |
+          schema=../../spec/cddl/discovery/x-site-trust-bundle.cddl
+          corpus=../../spec/vectors/x-site-trust-bundle
+          bundle exec cddl "$schema" validate "$corpus/empty.cbor"
+          bundle exec cddl "$schema" validate "$corpus/issued-link.cbor"
+          if bundle exec cddl "$schema" validate "$corpus/negative/extra-field.cbor"; then
+            exit 1
+          fi
       - name: Independent CDDL oracle checks empty, nonempty and bounded paths
         run: python3 dev/check-transparency-cddl.py
       - name: Independent CDDL validates bounded admission carriers
         run: python3 dev/check-admission-carrier-cddl.py
+      - name: Independent CDDL validates Site root pins
+        working-directory: dev/cddl-oracle
+        run: |
+          schema=../../spec/cddl/admission/site-root-pubkey.cddl
+          corpus=../../spec/vectors/site-root-pin
+          bundle exec cddl "$schema" validate "$corpus/site-a.cbor"
+          for name in extra-field short-ed25519 unsupported-version; do
+            if bundle exec cddl "$schema" validate "$corpus/negative/$name.cbor"; then
+              exit 1
+            fi
+          done
+      - name: Independent CDDL validates local admission snapshots
+        working-directory: dev/cddl-oracle
+        run: |
+          schema=../../spec/cddl/admission/admission-snapshot.cddl
+          corpus=../../spec/vectors/admission-snapshot
+          for name in empty revoked ambiguous-url; do
+            bundle exec cddl "$schema" validate "$corpus/$name.cbor"
+          done
+          if bundle exec cddl "$schema" validate "$corpus/negative/extra-entry-field.cbor"; then
+            exit 1
+          fi
       - name: Independent CDDL validates Site root transition claims
         working-directory: dev/cddl-oracle
         run: |
@@ -264,10 +302,11 @@ jobs:
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
       - name: OpenSSL reproduces the witnessed enrollment challenge fixtures
         run: python3 spec/vectors/oid4vci-proof/generate.py
-      - name: Disaster authorization and reconciliation witness regeneration
+      - name: Compare disaster authorization, recovered peer decisions and reconciliation
         run: |
           cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors
           cargo run --locked -p prudent-admission --features durable-status --example gen-disaster-batch-vectors
+          cargo test --locked -p prudent-admission --features durable-status --test disaster_e2e
       - name: Verify and regenerate the RFC 10049 probe witnesses
         # The full Go race suite above checks the same locked witnesses.
         run: |

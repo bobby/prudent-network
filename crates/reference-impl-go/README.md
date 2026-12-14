@@ -100,6 +100,16 @@ both list signatures, the expected network and the signed freshness window.
 Go reproduces the locked Rust bootstrap envelope byte for byte.
 [Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
+Rust and Go verify the signed DID document companion against exact document
+bytes and an independently supplied Site pin. The shared fixtures exercise
+the discovery service entry, malformed framing and changed signature context.
+[DID signature fixtures](../../spec/vectors/did-document-signature/README.md)
+
+The X-Site trust discovery bundle has a closed, bounded container decoder.
+Go and Rust reproduce the shared empty and populated containers and reject
+the malformed witnesses. Each enclosed trust link and resulting authority
+path still requires verification. [Discovery fixtures](../../spec/vectors/x-site-trust-bundle/README.md)
+
 Go verifies a logged member, cross-Site trust link or Federation Group using
 the expected issuer keys and a receipt backed by an authenticated checkpoint.
 The receipt binds the exact envelope, all four issuer keys, the log identity,
@@ -265,6 +275,24 @@ compares the fixture bytes, fixture file set, and tracked dependency locks
 with the checkout.
 
 ## Protocol freeze scope
+
+The [conformance inventory](../../spec/conformance-inventory.toml) maps each
+checked-in CDDL or local SQL schema and each vector corpus to a contract group,
+its existing witnesses and its remaining evidence. CI checks that every schema
+and corpus has an owner. Use the manual Conformance workflow with
+`require_pilot_v1` for a freeze candidate. It first requires a complete pilot
+inventory, then runs the normal conformance job on the same checkout.
+
+From the repository root, inspect the same inventory locally with:
+
+```sh
+python3 dev/check-conformance-inventory.py
+python3 dev/check-conformance-inventory.py --pilot-v1
+```
+
+The inventory check uses Python 3.11+ and the standard library. A freeze
+candidate also needs the complete workflow's test and regeneration results.
+The normal inventory check runs during development while evidence is open.
 
 [ADR-0085](../../decisions/ADR-0085-trusted-community-pilot-scope.md) selects
 Prudent Admission with Nebula and SimpleX for the first messaging trial.
