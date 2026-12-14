@@ -401,20 +401,12 @@ impl AdmissionSnapshot {
                     url: b.url.clone(),
                     reason: error.to_string(),
                 })?;
-            let fetched = status_provider
-                .fetch(&bucket.issuer_did, &reference, now.earliest_ms())
+            status_provider
+                .fetch_at_interval(&bucket.issuer_did, &reference, now)
                 .map_err(|e| AdmissionSnapshotError::BucketVerify {
                     url: b.url.clone(),
                     reason: e.to_string(),
                 })?;
-            if now.latest_ms() != now.earliest_ms() {
-                fetched.validate_at(now.latest_ms()).map_err(|e| {
-                    AdmissionSnapshotError::BucketVerify {
-                        url: b.url.clone(),
-                        reason: e.to_string(),
-                    }
-                })?;
-            }
         }
 
         Ok(())

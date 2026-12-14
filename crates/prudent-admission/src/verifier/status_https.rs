@@ -503,11 +503,11 @@ mod tests {
             StatusHistory::in_memory(HashMap::from([(issuer.clone(), key.verifying_key())]));
         let revoked = signed_bucket(CANONICAL_URL, &issuer, &key, 1);
         history
-            .check_and_observe(
+            .check_and_observe_interval(
                 Ed25519Envelope::decode(&revoked).unwrap(),
                 &issuer,
                 &reference,
-                NOW,
+                TimeInterval::at(NOW),
             )
             .unwrap();
         let valid = "https://status.example/healthy";

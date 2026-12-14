@@ -176,7 +176,7 @@ fn check_enrollment_status(
     time: &DecisionTime,
     allocating: bool,
 ) -> Result<u64, OID4VCIError> {
-    let read_time = time.interval()?.earliest_ms();
+    let read_time = time.interval()?;
     let bucket = CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(
         |error| match error {
             StatusCheckError::Time(error) => OID4VCIError::Clock(error),

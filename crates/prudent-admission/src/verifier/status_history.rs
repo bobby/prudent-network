@@ -331,21 +331,6 @@ impl StatusHistory {
         }
     }
 
-    pub(crate) fn check_and_observe(
-        &self,
-        envelope: Ed25519Envelope,
-        issuer: &DidUri,
-        reference: &StatusListRef,
-        now: u64,
-    ) -> Result<StatusListBucket, StatusError> {
-        self.check_and_observe_interval(
-            envelope,
-            issuer,
-            reference,
-            prudent_core::clock::TimeInterval::at(now),
-        )
-    }
-
     pub(crate) fn check_and_observe_interval(
         &self,
         envelope: Ed25519Envelope,

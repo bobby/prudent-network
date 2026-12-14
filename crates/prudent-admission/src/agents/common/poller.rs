@@ -182,7 +182,7 @@ fn scan_withdrawals<'a>(
                         &query.issuer,
                         &query.reference,
                         time,
-                        time.now_ms()?,
+                        time.interval()?,
                     ) {
                         Ok(bucket) => Some(bucket.into_withdrawals()),
                         Err(StatusCheckError::Time(

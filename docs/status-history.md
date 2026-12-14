@@ -83,6 +83,13 @@ errors stay out of these diagnostics, including at debug level.
 Explicit provisioning commands can still report validation errors to the
 operator.
 
+With an authenticated interval, both bounds must be inside the candidate
+publication's validity window before the file-backed provider commits the
+observation. This applies when seeding admission at startup and when reading
+a replacement snapshot during normal operation. A rejected publication
+leaves the previous durable generation and time floor intact. Scheduled HTTPS
+refresh applies the same check before committing fetched publications.
+
 ## Credential recipients
 
 Set the top-level `credential_recipients` array to the full, lowercase,
