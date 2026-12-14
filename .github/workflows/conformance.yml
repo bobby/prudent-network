@@ -48,6 +48,8 @@ on:
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
+      - "spec/vectors/oid4vci-proof/**"
+      - "spec/vectors/oid4vci-enrollment/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -99,6 +101,8 @@ on:
       - "spec/vectors/status-history/**"
       - "dev/check-reaffirmation-cddl.py"
       - "spec/vectors/reaffirmation/**"
+      - "spec/vectors/oid4vci-proof/**"
+      - "spec/vectors/oid4vci-enrollment/**"
       - "dev/check-transparency-cddl.py"
       - "dev/rekor-oracle/**"
       - "dev/format-oracle/**"
@@ -156,9 +160,16 @@ jobs:
       - name: Upstream Rekor verifies both independent anchor formats
         working-directory: dev/rekor-oracle
         run: go run -mod=readonly . ../../spec/vectors/transparency
+      - name: Rust reproduces the stateful enrollment fixtures
+        run: cargo test --locked -p prudent-admission --test oid4vci_e2e full_flow_round_trip_with_no_pin -- --exact
       - name: Independent Go verifies reciprocal fixtures and rejection cases
         working-directory: crates/reference-impl-go
         run: go test -mod=readonly ./... -count=1 -race
+      - name: Rust wallet redeems once with the independent Go HTTPS issuer
+        working-directory: crates/reference-impl-go
+        env:
+          PRUDENT_TEST_RUST_WALLET: "1"
+        run: go test -mod=readonly ./credentials -race -count=1 -run '^TestRustWalletUsesGoEnrollmentHTTPS$'
       - name: Install pinned CDDL validator
         run: cargo install cddl --version 0.10.5 --locked
       - name: CDDL validates the actual COSE shape corpus
@@ -254,6 +265,8 @@ jobs:
           cargo run -p prudent-core --example gen-keyfile-witness
           go -C dev/format-oracle run -mod=readonly . generate-checkpoints ../../spec/vectors/checkpoint
           go -C dev/format-oracle run -mod=readonly . generate-keyfiles ../../spec/vectors/keyfile
+      - name: OpenSSL reproduces the witnessed enrollment challenge fixtures
+        run: python3 spec/vectors/oid4vci-proof/generate.py
       - name: Disaster authorization and reconciliation witness regeneration
         run: |
           cargo run --locked -p prudent-admission --example gen-disaster-authorization-vectors

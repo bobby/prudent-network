@@ -175,6 +175,38 @@ transition. An old floor, including a pre-quarantine floor, fails closed. The
 local record keeps up to 1,024 accepted claims and authenticates its history
 against the retained event ID on every decision.
 
+The OID4VCI challenge witness verifies the expected issuer and nonce in the
+strict COSE_Sign1 profile using the independently witnessed device signing key.
+Go and Rust reproduce two OpenSSL-signed fixtures and reject altered purpose,
+framing, and encoding.
+[OID4VCI challenge fixtures](../../spec/vectors/oid4vci-proof/README.md)
+
+The Go conformance issuer independently exchanges a witnessed offer for a
+single-use token, binds the challenge proof to the complete device key set,
+and signs and logs the Member VC. It uses a bounded local store and injected
+time, entropy and log submission. It requires an authenticated observation
+of current status for the selected slot at offer creation, token exchange,
+and before and after logging. It pins the observation to the issuer key
+and exact reference. A frozen bucket prevents new allocations. Within
+a request, a refresh cannot extend the earlier signed deadline. The
+independent history supplies current status against its separately retained
+floor. The tests reject missing or restored history and preserve the
+same prepared log commitment on retry. Rust and Go reproduce the same
+token response and detached logged credential. The production Rust wallet additionally redeems a
+witnessed offer through the independent Go issuer over pinned loopback HTTPS. It
+rejects a wrong PIN, checks the received credential against provisioned
+synthetic status and checkpoint state, and rejects replay of the offer.
+Production log configuration and physical mobile enrollment remain
+separate checks.
+[Stateful enrollment fixtures](../../spec/vectors/oid4vci-enrollment/README.md)
+
+The direct Nebula enrollment check uses the shared membership verifier to
+authenticate current Site authority, status, and the log receipt. It then
+checks the full witnessed device identifier, the required scope, and the
+host-key authorization for the intended deployment. Tests verify the exact
+host key under a C2SP checkpoint and reject revoked or stale status, a
+different witness or deployment, and missing scope.
+
 The disaster authorization witness independently encodes and verifies the
 Site-countersigned device claim, the signed officer roster and the signed
 round opening. Go reproduces the Rust fixtures byte for byte, including the

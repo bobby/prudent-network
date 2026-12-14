@@ -150,6 +150,14 @@ async fn full_flow_round_trip_with_no_pin() {
         )
         .await
         .expect("/credential");
+    assert_eq!(
+        serde_json::to_vec(&token_resp).unwrap(),
+        include_bytes!("../../../spec/vectors/oid4vci-enrollment/token.json"),
+    );
+    assert_eq!(
+        issued.envelope.encode().unwrap(),
+        include_bytes!("../../../spec/vectors/oid4vci-enrollment/logged-member.cbor"),
+    );
     assert_eq!(issued.vc.vc_id, [0xAA; 16]);
     assert_eq!(issued.vc.issuer, fx.issuer_did);
     assert_eq!(

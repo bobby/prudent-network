@@ -74,20 +74,7 @@ func TestLockedLoggedCredentialReceipts(t *testing.T) {
 	}
 }
 
-func loggedFixtureBytes(l loggedEnvelope) []byte {
-	wire := appendBytes([]byte{0xa4, 0, 1, 1}, l.wire)
-	wire = appendBytes(append(wire, 2), l.opening[:])
-	wire = appendBytes(append(wire, 3, 0xa3, 0, 1, 1, 0xa3, 0, 1, 1), l.anchor.Public[:])
-	wire = appendBytes(append(wire, 2), l.anchor.Signature[:])
-	wire = appendBytes(append(wire, 2, 0xa5, 0, 1, 1), l.log[:])
-	wire = appendHead(append(wire, 2), 0, l.index)
-	wire = appendHead(append(wire, 3), 4, uint64(len(l.path)))
-	for _, sibling := range l.path {
-		wire = appendBytes(wire, sibling[:])
-	}
-	wire = appendHead(append(wire, 4, 0xa3, 0, 1, 1), 0, l.size)
-	return appendBytes(append(wire, 2), l.root[:])
-}
+func loggedFixtureBytes(l loggedEnvelope) []byte { return l.encode() }
 
 type loggedTestArtifact struct {
 	wire    []byte

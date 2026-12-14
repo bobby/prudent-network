@@ -17,6 +17,7 @@ def main():
     command = [args.cddl_bin] if args.cddl_bin else ["bundle", "exec", "cddl"]
     corpus = root / "spec/vectors/transparency"
     cases = [(corpus / f"positive/{name}.cbor", True) for name in ("rust-logged44", "rust-logged44-two-leaf")]
+    cases.append((root / "spec/vectors/oid4vci-enrollment/logged-member.cbor", True))
     cases += [(corpus / f"negative/{name}.cbor", False) for name in (
         "missing-receipt", "bare-cose", "single-leg", "proof-too-long")]
     with tempfile.TemporaryDirectory(prefix="prudent-transparency-cddl-") as temp:
@@ -27,7 +28,7 @@ def main():
                 cwd=root / "dev/cddl-oracle", capture_output=True, text=True, check=False)
             if (result.returncode == 0) != accept or result.returncode not in (0, 1):
                 raise SystemExit(f"Unexpected CDDL result: {fixture}\n{result.stdout}\n{result.stderr}")
-    print("Transparency CDDL: 2 positive bundles accepted; 4 negative shapes rejected")
+    print("Transparency CDDL: 3 positive bundles accepted; 4 negative shapes rejected")
 
 
 if __name__ == "__main__":
