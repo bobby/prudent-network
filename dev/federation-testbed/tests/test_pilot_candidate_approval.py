@@ -71,6 +71,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                        "minimum_observation_ms": 8_000}
                 for site in ("a", "b")
             },
+            "mobile_enrollment": {
+                "ios": {"original": "a-ios-01", "replacement": "a-ios-05", "receivers": ["a-r01", "b-r01"]},
+                "android": {"original": "b-android-01", "replacement": "b-android-05", "receivers": ["b-r01"]},
+            },
             "artifacts": {
                 target: {component: {"release": "private-release-tag", "runtime_version": "private running version",
                                      "sha256": hashlib.sha256(component.encode()).hexdigest()}
@@ -359,6 +363,18 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             for component, row in components.items():
                 self.assertEqual(row, {"observed": None, "evidence": None})
                 row.update(observed=self.candidate["artifacts"][target][component].copy(), evidence="ev-9501")
+        for platform, row in self.artifacts["mobile_enrollment"].items():
+            self.assertEqual(row["trial"], self.candidate["mobile_enrollment"][platform])
+            self.assertIsNone(row["evidence"])
+            row["evidence"] = "ev-9502"
+            for check in row["observed"]:
+                self.assertIsNone(row["observed"][check])
+                row["observed"][check] = True
+            for paths in row["traffic"].values():
+                for checks in paths.values():
+                    for check in checks:
+                        self.assertIsNone(checks[check])
+                        checks[check] = True
         self.write_artifacts()
         worksheet = self.invoke("simplex-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
@@ -426,6 +442,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
+        self.assertEqual(summary["artifacts"]["mobile_enrollment"]["pass"], 2)
         self.assertEqual(summary["artifacts"]["pass"],
                          sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
@@ -441,7 +458,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         "ev-9800", "ev-9801", "ev-9802", "ev-9803", "ev-9804", "d1" * 32, "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
                         str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
-                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04", "ev-9604", "ev-9605"):
+                        withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04",
+                        "b-android-05", "ev-9502", "ev-9604", "ev-9605"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_review_reports_both_checks_for_incomplete_observations(self):
@@ -673,6 +691,42 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("artifact results do not refer to the jointly approved pilot run", result.stderr)
+
+    def test_mobile_enrollment_approval_rejects_wrong_platform_and_unknown_ingress(self):
+        trial = self.candidate["mobile_enrollment"]["ios"]
+        for changes in ({"replacement": "a-android-05"}, {"replacement": trial["original"]},
+                        {"receivers": ["a-r99"]}, {"receivers": ["a-r01", "a-r01"]}):
+            with self.subTest(changes=changes):
+                self.candidate["mobile_enrollment"]["ios"] = trial | changes
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("mobile trial requires", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_mobile_enrollment_requires_stock_handoff_and_retired_traffic_denial(self):
+        options, _, _ = self.prepare_review()
+        phone = self.artifacts["mobile_enrollment"]["ios"]
+        for checks, check in ((phone["observed"], "different_host_key_rejected"),
+                              (phone["traffic"]["a-r01"]["ipv4-tcp"], "retired_existing_denied")):
+            with self.subTest(check=check):
+                checks[check] = False
+                self.write_artifacts()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertEqual(report["artifacts"]["mobile_enrollment"]["unexpected-outcome"], 1)
+                self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                checks[check] = True
+
+        del phone["traffic"]["b-r01"]
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("mobile withdrawal receivers", result.stderr)
+        self.assertNotIn("b-r01", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_simplex_correspondent_plan_requires_a_routed_device_and_a_distinct_replacement(self):
         pair = self.candidate["simplex_correspondents"]["a"]

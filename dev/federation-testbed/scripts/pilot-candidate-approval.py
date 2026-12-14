@@ -28,7 +28,7 @@ def candidate_from(path):
     raw, candidate = read_json(path)
     object_fields(candidate, {"version", "candidate_tree", "deployment", "operating_limits",
                               "site_time_sources", "site_privacy", "simplex_profiles",
-                              "simplex_correspondents", "simplex_groups", "artifacts",
+                              "simplex_correspondents", "simplex_groups", "artifacts", "mobile_enrollment",
                               "private_record"}, "candidate record")
     if not version_one(candidate["version"]) or not text_pattern(candidate["candidate_tree"], GIT_TREE):
         raise InputError("invalid candidate record version or Git tree")
@@ -63,6 +63,7 @@ def candidate_binding(args):
     if withdrawal["deployment"] != candidate["deployment"]:
         raise InputError("candidate deployment does not match the withdrawal plan")
     pilot_artifacts.validate_roster(candidate["artifacts"], delivery, withdrawal)
+    pilot_artifacts.validate_mobile_roster(candidate["mobile_enrollment"], delivery, withdrawal)
     pilot_simplex.validate_correspondents(candidate["simplex_correspondents"], delivery)
     pilot_simplex.validate_groups(candidate["simplex_groups"], delivery)
     deadlines = delivery["deadlines_ms"]
@@ -132,7 +133,9 @@ def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(args.outage_results, approval, limits, candidate["site_time_sources"], receivers)
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
-    artifacts = pilot_artifacts.summarize(args.artifact_results, approval, candidate["artifacts"])
+    artifacts = pilot_artifacts.summarize(
+        args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,
+    )
     simplex = pilot_simplex.summarize(
         args.simplex_results, approval, candidate["simplex_profiles"], candidate["simplex_correspondents"],
         candidate["simplex_groups"],
@@ -154,6 +157,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
     )
     passed = (delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
               and privacy["privacy_checks_pass"] and artifacts["artifact_checks_pass"]
+              and artifacts["mobile_enrollment"]["mobile_checks_pass"]
               and simplex["simplex_profile_checks_pass"]
               and simplex["correspondents"]["correspondent_checks_pass"]
               and simplex["private_groups"]["group_access_checks_pass"])
@@ -189,7 +193,7 @@ def main(argv=None):
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
                         help="list required privacy observations for the approved run")
     commands.add_parser("artifact-worksheet", parents=[files, approvals],
-                        help="list required artifact observations for the approved run")
+                        help="list required artifact and mobile enrollment observations")
     commands.add_parser("simplex-worksheet", parents=[files, approvals],
                         help="list required SimpleX correspondent, group access and ratchet observations")
     review = commands.add_parser("review", parents=[files, approvals],
@@ -212,7 +216,9 @@ def main(argv=None):
             elif args.command == "privacy-worksheet":
                 status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
             elif args.command == "artifact-worksheet":
-                status, report = 0, pilot_artifacts.worksheet(binding["approval_sha256"], candidate["artifacts"])
+                status, report = 0, pilot_artifacts.worksheet(
+                    binding["approval_sha256"], candidate["artifacts"], candidate["mobile_enrollment"], receivers,
+                )
             elif args.command == "simplex-worksheet":
                 status, report = 0, pilot_simplex.worksheet(
                     binding["approval_sha256"], candidate["simplex_correspondents"], candidate["simplex_groups"],

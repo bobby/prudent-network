@@ -34,6 +34,7 @@ All durations are in integer milliseconds.
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
+| `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both sampled endpoints, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
 | `simplex_groups` | Objects `a` and `b`. Each contains `endpoints` with distinct delivery-roster labels for `owner`, `retained`, and `excluded`, plus the approved `minimum_observation_ms`. Place the excluded device behind a separate router. |
@@ -691,6 +692,34 @@ both null when the observation is missing. Sample the running software when
 qualifying the deployment, including the software used after restart. Keep
 the worksheet and version details private. The shared summary shows only the
 number of matches, mismatches and missing observations.
+
+### Witness stock Mobile Nebula enrollment and withdrawal
+
+Use physical phones and the approved installed builds for both platform trials.
+Choose the original and replacement devices for each synthetic member and
+record all reachable ingress receivers before approval. Use the
+[phone enrollment runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path)
+to witness device possession and keep both private key sets on the phone.
+
+Complete each platform's `mobile_enrollment` entry from `artifact-worksheet`.
+Confirm that the Site accepts the signed authorization for the exact Mobile
+Nebula public key generated on the original device and rejects a different
+host key or deployment. Import the matching certificate into stock Mobile
+Nebula and observe traffic after renewal. Withdraw the retired phone while
+its tested certificates are still otherwise valid. Use fresh keys on the
+replacement, observe traffic after restart, and reverify its SimpleX
+correspondent from the participating endpoint.
+
+The worksheet lists every approved path on each receiver in the mobile
+trial. Record fresh denial for the retired device and successful delivery
+for the retained control. On TCP paths also record denial on a connection
+established before withdrawal. Keep the device witness, signed publication,
+receiver receipts, traffic measurements and correspondent observations in
+restricted storage. Use the withdrawal procedure above to verify the exact
+publication and denial timing for each retired phone, using a separate
+issuance roster when the subject differs. Add the opaque evidence reference
+after the observations are complete. The joint review counts outcomes for
+both platforms and keeps the roster and evidence references private.
 
 ## Verify the SimpleX ratchet observations
 
