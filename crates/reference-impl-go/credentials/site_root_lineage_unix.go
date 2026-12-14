@@ -204,6 +204,37 @@ func (s *SiteRootLineage) ActiveAuthority(expected SiteRootLineageFloor) (SiteRo
 	return authority, err
 }
 
+// NewMembershipVerifierFromSiteRootLineage binds authorization to the exact
+// independently retained Site root floor and its status signing key. After
+// committing a transition, callers provision the new status pin and rebuild
+// the verifier with the newly retained floor.
+func NewMembershipVerifierFromSiteRootLineage(lineage *SiteRootLineage, floor SiteRootLineageFloor,
+	status *StatusHistory) (*MembershipVerifier, error) {
+	if lineage == nil || status == nil {
+		return nil, ErrMembershipPolicy
+	}
+	active, err := lineage.ActiveAuthority(floor)
+	if err != nil {
+		return nil, err
+	}
+	if key, pinned := status.pins[active.Issuer]; !pinned || key != active.Root.Ed25519 {
+		return nil, ErrStatusReference
+	}
+	verifier, err := NewMembershipVerifier(map[string]KeySet{active.Issuer: active.Root},
+		CredentialLogPin{ID: active.LogID, Origin: active.LogOrigin})
+	if err != nil {
+		return nil, err
+	}
+	verifier.checkRoot = func(nowMS uint64) error {
+		if nowMS < floor.TimeFloorMS {
+			return ErrTime
+		}
+		_, err := lineage.ActiveAuthority(floor)
+		return err
+	}
+	return verifier, nil
+}
+
 // VerifyAndCommit checks the exact expected lineage under its write lock and
 // authenticates the receipt against the independently retained checkpoint
 // floor. clock supplies trusted milliseconds and is checked again before

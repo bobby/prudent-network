@@ -209,5 +209,8 @@ func (v *MembershipVerifier) VerifySignedBootstrap(wire []byte, expectedNetwork 
 	if list.NetworkGID != expectedNetwork {
 		return VerifiedBootstrapList{}, ErrBootstrapNetwork
 	}
+	if err := member.CheckTime(nowMS); err != nil {
+		return VerifiedBootstrapList{}, err
+	}
 	return VerifiedBootstrapList{List: list, ValidUntilMS: min(list.ValidUntilMS, member.ValidUntilMS)}, nil
 }

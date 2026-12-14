@@ -33,10 +33,10 @@ func (v *MembershipVerifier) VerifyReaffirmationLiveness(wire []byte, member Ver
 	if history == nil || len(member.status) == 0 {
 		return ReaffirmationLiveness{}, ErrMembershipPolicy
 	}
-	binding := member.reaffirmation
-	if nowMS < binding.from || nowMS >= binding.until {
-		return ReaffirmationLiveness{}, ErrTime
+	if err := member.CheckTime(nowMS); err != nil {
+		return ReaffirmationLiveness{}, err
 	}
+	binding := member.reaffirmation
 	root, ok := v.roots[expectedSite]
 	if !ok {
 		return ReaffirmationLiveness{}, ErrReaffirmationSite
@@ -50,6 +50,9 @@ func (v *MembershipVerifier) VerifyReaffirmationLiveness(wire []byte, member Ver
 	}
 	deadline, err := history.membershipCeiling(floor, member.status, nowMS, min(binding.until, claim.ValidUntil))
 	if err != nil {
+		return ReaffirmationLiveness{}, err
+	}
+	if err := v.checkActiveRoot(nowMS); err != nil {
 		return ReaffirmationLiveness{}, err
 	}
 	return ReaffirmationLiveness{Claim: *claim, ValidUntilMS: deadline}, nil
