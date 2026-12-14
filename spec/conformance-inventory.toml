@@ -18,12 +18,13 @@ evidence = [
   "crates/prudent-core/tests/cbor_resource_limits.rs",
   "crates/prudent-conformance/tests/kat_oracle.rs",
   "crates/reference-impl-go/cose/profile_test.go",
+  "crates/reference-impl-go/cose/purposes_test.go",
+  "dev/check-cose-purposes.py",
+  "spec/vectors/cose/purposes.tsv",
   "crates/reference-impl-go/cose/parser_resources_test.go",
   "dev/format-oracle/main.go",
 ]
-open = [
-  "Record the complete mapping from retained purposes to independent profile vectors and standards oracles.",
-]
+open = []
 
 [[contract]]
 name = "Member, federation and capability claims"

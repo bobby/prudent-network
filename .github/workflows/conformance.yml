@@ -26,6 +26,8 @@ on:
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "dev/check-cose-purposes.py"
+      - "PROTOCOLS.md"
       - "dev/check-conformance-inventory.py"
       - "rust-toolchain.toml"
       - "Cargo.toml"
@@ -52,6 +54,8 @@ on:
       - "dev/format-oracle/**"
       - "dev/cddl-oracle/**"
       - "dev/check-cose-cddl.py"
+      - "dev/check-cose-purposes.py"
+      - "PROTOCOLS.md"
       - "dev/check-conformance-inventory.py"
       - "rust-toolchain.toml"
       - "Cargo.toml"
@@ -91,8 +95,12 @@ jobs:
         with:
           go-version-file: crates/reference-impl-go/go.mod
           cache: false
-      - name: Rust verifies reciprocal fixtures and strict profile
-        run: cargo test --locked -p prudent-core --all-features --test cose_standard_profile
+      - name: Check registered COSE purposes and reciprocal standard-profile witnesses
+        run: |
+          python3 dev/check-cose-purposes.py
+          cargo test --locked -p prudent-core --all-features --test cose_standard_profile
+          go -C crates/reference-impl-go test -mod=readonly ./cose \
+            -run '^TestRegisteredPurposeWitnesses$' -count=1 -args -regenerate-purpose-envelopes
       - name: Verify the locked CBOR resource profile in Rust and independent fixture bytes
         run: |
           cargo test --locked -p prudent-core --all-features --test cbor_resource_limits
