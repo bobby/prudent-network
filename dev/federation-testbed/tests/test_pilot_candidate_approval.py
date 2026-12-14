@@ -48,7 +48,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                               "projection-catalogue", "projection-site-root", "federation-policy",
                               "issuer-status-tls-root", "status-pin-01"):
                     path = self.directory / f"private-{site}-{phase}-{label}"
-                    path.write_text(f"synthetic authority source {site}/{phase}/{label}")
+                    if label == "issuer-config":
+                        path.write_text(f"# Synthetic issuer at {site}/{phase}\nstatus_max_age_ms = 30_000\n")
+                    else:
+                        path.write_text(f"synthetic authority source {site}/{phase}/{label}")
                     files[label] = path
                 self.source_files[site, phase] = files
         self.candidate = {
@@ -182,6 +185,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "site": "b",
             "phase": "restored",
             "status_max_age_ms": age,
+            "issuer_status_max_age_ms": age,
             "file_sha256": self.candidate["site_authority_sources"]["b"]["restored"],
         })
         wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *configured, *sources)
@@ -205,6 +209,40 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertFalse(rejected.stdout)
         self.assertNotIn(str(self.directory), rejected.stderr)
         self.assertNotIn("substituted pin", rejected.stderr)
+
+    def test_authority_source_command_requires_the_issuer_age_in_the_approved_toml(self):
+        path = self.source_files["b", "restored"]["issuer-config"]
+        files = self.candidate["site_authority_sources"]["b"]["restored"]
+        arguments = [
+            argument for label, source in self.source_files["b", "restored"].items()
+            for argument in ("--source", f"{label}={source}")
+        ]
+        for raw, message in (
+            (b'# private-marker', "issuer status age differs"),
+            (b'status_max_age_ms = 30_001 # private-marker', "issuer status age differs"),
+            (b'status_max_age_ms = 30000.0 # private-marker', "issuer status age differs"),
+            (b'status_max_age_ms = "30000" # private-marker', "issuer status age differs"),
+            (b'[authenticated_time]\nstatus_max_age_ms = 30_000 # private-marker', "issuer status age differs"),
+            (b'status_max_age_ms = 30_000\nstatus_max_age_ms = 30_000 # private-marker',
+             "invalid issuer configuration TOML"),
+            (b'\xff', "invalid issuer configuration TOML"),
+            (b'#' + b'x' * 16_384 + b'\nstatus_max_age_ms = 30_000', "file exceeds the byte limit"),
+        ):
+            with self.subTest(message=message, raw_prefix=raw[:40]):
+                path.write_bytes(raw)
+                files["issuer-config"] = hashlib.sha256(raw).hexdigest()
+                self.write_candidate()
+                approval = self.prepare()["approval_sha256"]
+                rejected = self.invoke(
+                    "verify-authority-sources", "--site-a-approved-sha256", approval,
+                    "--site-b-approved-sha256", approval, "--site", "b", "--phase", "restored",
+                    "--status-max-age-ms", "30000", *arguments,
+                )
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                self.assertIn(message, rejected.stderr)
+                self.assertFalse(rejected.stdout)
+                self.assertNotIn(str(self.directory), rejected.stderr)
+                self.assertNotIn("private-marker", rejected.stderr)
 
     def test_prepare_rejects_missing_pins_and_conflicting_issuer_status_sources(self):
         files = self.candidate["site_authority_sources"]["a"]["initial"]
@@ -416,7 +454,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for site, phases in self.candidate["site_authority_sources"].items():
             for phase, files in phases.items():
                 row = self.outage["authority_sources"][site][phase]
-                self.assertEqual(row, {"file_sha256": None, "status_age": None, "evidence": None})
+                self.assertEqual(
+                    row, dict.fromkeys(("file_sha256", "status_age", "issuer_status_age", "evidence"))
+                )
                 row.update(
                     file_sha256=files.copy(), evidence="ev-9806",
                     status_age={
@@ -427,6 +467,9 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         "refused_without_output": True,
                     },
                 )
+                row["issuer_status_age"] = deepcopy(row["status_age"])
+                del row["issuer_status_age"]["not_after_ms"]
+                row["issuer_status_age"]["slot_reused_after_fresh_status"] = True
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
             self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
@@ -727,6 +770,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "expected": 4, "pass": 2, "missing": 1, "digest-mismatch": 1,
             "missing-age-trial": 0, "age-policy-mismatch": 0,
             "age-boundary-unproven": 0, "unexpected-age-outcome": 0,
+            "issuer-missing-age-trial": 0, "issuer-age-policy-mismatch": 0,
+            "issuer-age-boundary-unproven": 0, "issuer-unexpected-age-outcome": 0,
             "authority_source_checks_pass": False,
         })
         self.assertFalse(summary["review_checks_pass"])
@@ -760,6 +805,28 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(json.loads(result.stdout)["outage"]["authority_sources"]["missing-age-trial"], 1)
+
+    def test_review_requires_the_issuer_cutoff_and_a_reusable_slot_after_denial(self):
+        options, _, _ = self.prepare_review()
+        row = self.outage["authority_sources"]["b"]["restored"]
+        trial = deepcopy(row["issuer_status_age"])
+        for altered, reason in (
+            (None, "issuer-missing-age-trial"),
+            (trial | {"status_max_age_ms": 30_001}, "issuer-age-policy-mismatch"),
+            (trial | {"refused": trial["refused"] | {"earliest_ms": 40_999}}, "issuer-age-boundary-unproven"),
+            (trial | {"refused": trial["refused"] | {"status_sha256": "63" * 32}}, "issuer-age-boundary-unproven"),
+            (trial | {"refused_without_output": False}, "issuer-unexpected-age-outcome"),
+            (trial | {"slot_reused_after_fresh_status": False}, "issuer-unexpected-age-outcome"),
+        ):
+            with self.subTest(reason=reason):
+                row["issuer_status_age"] = altered
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertEqual(report["outage"]["authority_sources"][reason], 1)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertNotIn("62" * 32, result.stdout + result.stderr)
 
     def test_review_requires_restore_evidence_from_both_sites(self):
         options, _, _ = self.prepare_review()

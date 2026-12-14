@@ -30,7 +30,7 @@ All durations are in integer milliseconds.
 | `version` | `1` |
 | `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the corresponding commit in the private record. |
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
-| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age must fit within the signed-status age bound. Signed expiry can require earlier denial. |
+| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age applies to Site issuance and Nebula projection and must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_authority_sources` | Objects `a` and `b`, each with `initial` and `restored` maps from the authority file labels below to approved SHA-256 digests. Both phases can use the same files when the approval calls for no configuration change. |
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
@@ -153,10 +153,13 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-aut
 ```
 
 Repeat `--source LABEL=FILE` for each approved additional status issuer pin.
-Use the actual `--status-max-age-ms` from witnessed Nebula projection. The
-command checks the approved retained authority bound and hashes the bounded
-files. Save the private report and copy its `file_sha256` into the matching
-Site and phase under `authority_sources` in the outage worksheet.
+Use Python 3.11 or newer for the authority source check. Pass the actual
+`--status-max-age-ms` from witnessed Nebula projection. Set the top-level
+`status_max_age_ms` in the [Site enrollment service configuration](site-enrollment-service.md)
+to the same approved retained authority bound. The command verifies that
+setting in the exact TOML bytes it hashes. Save the private report and copy
+its `file_sha256` into the matching Site and phase under `authority_sources`
+in the outage worksheet.
 
 With the same approved inputs, exercise the age bound at each Site before
 enrollment and after restore. Use a controlled directly issued member and a
@@ -175,8 +178,27 @@ required sources reachable so source loss cannot account for the refusal.
 | `accepted`, `refused` | Each attempt's authenticated `earliest_ms` and `latest_ms` bounds and the actual signed publication's `status_sha256`. Both intervals must fit within the approved uncertainty and both digests must match. The first interval must precede the effective deadline and the second must reach or follow it. |
 | `refused_without_output` | Whether the aged attempt was refused and left neither a manifest nor a withdrawal record at its fresh output paths. |
 
+Exercise the same cutoff through the stock Site service using
+`prudent-enrollmentd offer`. Use two different unused clear slots in the
+same unfrozen bucket and use the same signed bucket bytes across attempts.
+Require offer creation before the cutoff. At or after the cutoff, require
+HTTP 503 and no offer at a fresh output path. Keep authenticated time and
+the other required services usable. When the configured cutoff precedes
+the signed expiry, complete the denial while the signed bucket is still
+valid. Publish a fresh signed bucket with the second slot still clear.
+When the issuer has observed the new bucket, retry the second slot and
+require offer creation. This confirms the refused attempt left that slot
+available.
+
+Record this exercise under `issuer_status_age`. Use the same
+`status_max_age_ms`, `issued_at_ms`, `valid_until_ms`, `accepted` and `refused`
+fields as the projection trial. Set `refused_without_output` to the observed
+HTTP 503 and no-offer outcome, and `slot_reused_after_fresh_status` to the
+outcome of the retry. The issuer trial records offer creation and has no
+`not_after_ms` field.
+
 Record an `evidence` reference to the source checks, actual operator settings,
-verified certificate and both command outcomes. Keep the raw records private.
+verified certificate and both trials. Keep the raw records private.
 Leave the observation fields null if the check is incomplete. The joint
 review reports counts only.
 

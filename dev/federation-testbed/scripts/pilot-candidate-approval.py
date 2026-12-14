@@ -237,13 +237,14 @@ def main(argv=None):
                 if args.status_max_age_ms != limits["retained_authority_max_age_ms"]:
                     raise InputError("configured status age differs from the approved retained authority bound")
                 approved = candidate["site_authority_sources"][args.site][args.phase]
-                observed = pilot_outage.verify_source_files(args.source, approved)
+                observed = pilot_outage.verify_source_files(args.source, approved, args.status_max_age_ms)
                 status, report = 0, {
                     "version": 1,
                     "approval_sha256": binding["approval_sha256"],
                     "site": args.site,
                     "phase": args.phase,
                     "status_max_age_ms": args.status_max_age_ms,
+                    "issuer_status_max_age_ms": args.status_max_age_ms,
                     "file_sha256": observed,
                 }
             elif args.command == "outage-worksheet":

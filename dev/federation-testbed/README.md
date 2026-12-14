@@ -677,7 +677,7 @@ turn this report into projection or enforcement evidence. No output claims that
 a consumer applied a configuration. The JSON Schema also describes the explicit
 failed/incomplete report used when collection cannot produce a full summary.
 
-Run the actual shell/CLI regression fixtures without Docker:
+Run the shell and CLI regression fixtures with Python 3.11 or newer. The fixtures run without Docker.
 
 ```sh
 python3 -m unittest discover -s dev/federation-testbed/tests -v

@@ -18,10 +18,12 @@ SOURCE_FILES = {
 ISSUER_STATUS_FILES = {"issuer-status-tls-root", "issuer-status-snapshot"}
 STATUS_PIN = re.compile(r"status-pin-(?:0[1-9]|[1-5][0-9]|6[0-4])")
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
+# Match the stock enrollment service's limit for its TOML configuration.
+MAX_ISSUER_CONFIG_BYTES = 16 * 1024
 # The signed Prudent status format caps the interval at 24 hours.
 MAX_SIGNED_STATUS_AGE_MS = 86_400_000
 STATUS_AGE_TRIAL_FIELDS = {
-    "status_max_age_ms", "issued_at_ms", "valid_until_ms", "not_after_ms",
+    "status_max_age_ms", "issued_at_ms", "valid_until_ms",
     "accepted", "refused", "refused_without_output",
 }
 STATUS_AGE_SAMPLE_FIELDS = {"earliest_ms", "latest_ms", "status_sha256"}
@@ -67,7 +69,10 @@ def worksheet(approval_sha256):
             for site in SITES
         },
         "authority_sources": {
-            site: {phase: {"file_sha256": None, "status_age": None, "evidence": None} for phase in SOURCE_PHASES}
+            site: {
+                phase: dict.fromkeys(("file_sha256", "status_age", "issuer_status_age", "evidence"))
+                for phase in SOURCE_PHASES
+            }
             for site in SITES
         },
         "authority_exercise": {
@@ -98,7 +103,20 @@ def validate_source_policy(policy):
             validate_source_files(files)
 
 
-def verify_source_files(arguments, approved):
+def check_issuer_config(raw, age):
+    try:
+        from tomllib import TOMLDecodeError, loads
+    except ImportError as error:
+        raise InputError("issuer configuration verification requires Python 3.11 or newer") from error
+    try:
+        configured_age = loads(raw.decode("utf-8")).get("status_max_age_ms")
+    except (TOMLDecodeError, UnicodeDecodeError, RecursionError) as error:
+        raise InputError("invalid issuer configuration TOML") from error
+    if type(configured_age) is not int or configured_age != age:
+        raise InputError("issuer status age differs from the approved retained authority bound")
+
+
+def verify_source_files(arguments, approved, age):
     if len(arguments) != len(approved):
         raise InputError("provide each approved authority source file once")
     paths = {}
@@ -112,18 +130,23 @@ def verify_source_files(arguments, approved):
     for label, path in paths.items():
         if not path.is_file():
             raise InputError("authority source must be a readable regular file")
-        digest = hashlib.sha256(read_bounded(path, max_bytes=MAX_SOURCE_FILE_BYTES)).hexdigest()
+        maximum = MAX_ISSUER_CONFIG_BYTES if label == "issuer-config" else MAX_SOURCE_FILE_BYTES
+        raw = read_bounded(path, max_bytes=maximum)
+        digest = hashlib.sha256(raw).hexdigest()
         if digest != approved[label]:
             raise InputError("authority source file differs from the approved digest")
+        if label == "issuer-config":
+            check_issuer_config(raw, age)
         observed[label] = digest
     return observed
 
 
-def check_status_age(trial, limits):
+def check_status_age(trial, limits, *, issuer=False):
     if trial is None:
         return "missing-age-trial"
-    object_fields(trial, STATUS_AGE_TRIAL_FIELDS, "authority status age trial")
-    for key in ("status_max_age_ms", "issued_at_ms", "valid_until_ms", "not_after_ms"):
+    outcome_field = "slot_reused_after_fresh_status" if issuer else "not_after_ms"
+    object_fields(trial, STATUS_AGE_TRIAL_FIELDS | {outcome_field}, "authority status age trial")
+    for key in ("status_max_age_ms", "issued_at_ms", "valid_until_ms"):
         if not duration(trial[key], minimum=1):
             raise InputError("invalid authority status age trial time")
     accepted, refused = trial["accepted"], trial["refused"]
@@ -136,6 +159,11 @@ def check_status_age(trial, limits):
             raise InputError("invalid authority status age sample")
     if type(trial["refused_without_output"]) is not bool:
         raise InputError("invalid authority status age refusal")
+    if issuer:
+        if type(trial[outcome_field]) is not bool:
+            raise InputError("invalid issuer slot reuse observation")
+    elif not duration(trial[outcome_field], minimum=1):
+        raise InputError("invalid projected certificate expiry")
     age = limits["retained_authority_max_age_ms"]
     if trial["status_max_age_ms"] != age:
         return "age-policy-mismatch"
@@ -150,33 +178,44 @@ def check_status_age(trial, limits):
             or refused["earliest_ms"] < deadline
             or (deadline < expires and refused["latest_ms"] >= expires)):
         return "age-boundary-unproven"
+    if not trial["refused_without_output"]:
+        return "unexpected-age-outcome"
+    if issuer:
+        return "pass" if trial[outcome_field] else "unexpected-age-outcome"
     # The manifest and stock certificate each round down to whole seconds.
     rounding_and_uncertainty = 2 * 999 + limits["max_clock_uncertainty_ms"]
     if (not accepted["latest_ms"] < trial["not_after_ms"] <= deadline
-            or deadline - trial["not_after_ms"] > rounding_and_uncertainty
-            or not trial["refused_without_output"]):
+            or deadline - trial["not_after_ms"] > rounding_and_uncertainty):
         return "unexpected-age-outcome"
     return "pass"
 
 
 def check_authority_sources(sites, approved, limits):
     object_fields(sites, set(SITES), "authority source Site observations")
-    totals = dict.fromkeys(("pass", "missing", "digest-mismatch", "missing-age-trial",
-                            "age-policy-mismatch", "age-boundary-unproven", "unexpected-age-outcome"), 0)
+    age_failures = ("missing-age-trial", "age-policy-mismatch", "age-boundary-unproven", "unexpected-age-outcome")
+    totals = dict.fromkeys(("pass", "missing", "digest-mismatch", *age_failures,
+                            *(f"issuer-{failure}" for failure in age_failures)), 0)
     for site, phases in sites.items():
         object_fields(phases, set(SOURCE_PHASES), "authority source observation phases")
         for phase, row in phases.items():
-            object_fields(row, {"file_sha256", "status_age", "evidence"}, "authority source observation")
+            object_fields(row, {"file_sha256", "status_age", "issuer_status_age", "evidence"},
+                          "authority source observation")
             if all(value is None for value in row.values()):
                 totals["missing"] += 1
                 continue
             if not text_pattern(row["evidence"], EVIDENCE):
                 raise InputError("invalid authority source evidence reference")
             validate_source_files(row["file_sha256"])
-            outcome = check_status_age(row["status_age"], limits)
+            projection = check_status_age(row["status_age"], limits)
+            issuer = check_status_age(row["issuer_status_age"], limits, issuer=True)
             if row["file_sha256"] != approved[site][phase]:
-                outcome = "digest-mismatch"
-            totals[outcome] += 1
+                totals["digest-mismatch"] += 1
+            elif projection != "pass":
+                totals[projection] += 1
+            elif issuer != "pass":
+                totals[f"issuer-{issuer}"] += 1
+            else:
+                totals["pass"] += 1
     expected = len(SITES) * len(SOURCE_PHASES)
     return {"expected": expected, **totals, "authority_source_checks_pass": totals["pass"] == expected}
 
