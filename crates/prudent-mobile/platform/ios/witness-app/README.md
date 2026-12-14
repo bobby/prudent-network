@@ -30,11 +30,15 @@ exact bundle identifier that includes the test device. Provision physical
 devices and signing material through the Site's authorized Apple account.
 [Apple device provisioning](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices)
 
-Use the simulator's tools or Xcode's Devices and Simulators window to install
-the corresponding `PrudentEnrollment.app`. The signed app has one approved
-Site and deployment. Compare its displayed deployment ID with the operator
-record before the enrollment rehearsal. Installation and field evidence on a
-physical phone remain separate from the simulator build check.
+Install `PrudentEnrollment.app` through the simulator tools or install the
+provisioned build on an iPhone through Xcode's Devices and Simulators window.
+Compare the app's displayed deployment ID with the operator record before
+enrollment.
+
+The hosted iOS workflow links a synthetic arm64 build against the iPhoneOS
+SDK and checks its Mach-O platform. To reproduce that check on macOS with a
+disposable profile, select `device` and append `--build-only`. Use the
+provisioned build for installation.
 
 ## Witness and enroll the phone
 
