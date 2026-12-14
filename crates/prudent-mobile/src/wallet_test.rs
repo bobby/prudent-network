@@ -127,7 +127,7 @@ fn mobile_wallet_retries_status_verification_without_redeeming_again() {
             NOW,
             NOW + 60_000,
             None,
-            FixedClock::new(NOW).decision(),
+            NOW,
         )
         .expect("witnessed offer");
 
