@@ -406,6 +406,25 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         requests_before
     );
 
+    let original_presentation = fs::read(&presentation).unwrap();
+    let mut wrong_signature =
+        prudent_mesh::trust::VcPresentation::decode(&original_presentation).unwrap();
+    let mut wrong_member = logged.clone();
+    wrong_member.envelope.signature.ed25519[0] ^= 1;
+    wrong_signature.vc_cbor = wrong_member.encode().unwrap();
+    fs::write(&presentation, wrong_signature.encode().unwrap()).unwrap();
+    let unauthenticated = invoke(member_keys.thumbprint().0);
+    assert!(!unauthenticated.status.success() && !output.exists() && !record.exists());
+    assert!(
+        String::from_utf8_lossy(&unauthenticated.stderr).contains("membership was not authorized")
+    );
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before,
+        "a matching device and host key do not allow an unauthenticated membership to trigger refresh"
+    );
+    fs::write(&presentation, original_presentation).unwrap();
+
     if let Some(source) = &https {
         for (flag, expected_request) in [
             ("checkpoint-offline", "/log/checkpoint 503"),

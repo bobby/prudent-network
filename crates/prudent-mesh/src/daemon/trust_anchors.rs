@@ -953,10 +953,6 @@ pub async fn verify_nebula_enrollment(
         expected,
     )
     .await?;
-    let observations = match startup.status_refresh {
-        Some(source) => Some(source.refresh_observed_buckets().await),
-        None => None,
-    };
     let TrustMode::AdmissionGated {
         verifier,
         required_scope,
@@ -974,6 +970,15 @@ pub async fn verify_nebula_enrollment(
         &limited
     } else {
         verifier.as_ref()
+    };
+    let observations = match startup.status_refresh {
+        Some(source) => Some(
+            verifier
+                .refresh_enrollment_status(&input, &source)
+                .await
+                .map_err(|_| DaemonError::NebulaEnrollment("membership was not authorized"))?,
+        ),
+        None => None,
     };
     verifier
         .verify_enrollment_with_sources(

@@ -265,10 +265,11 @@ selected deployment. A missing, invalid, or wrongly scoped proof stops
 projection before it contacts the status, checkpoint, or federation sources.
 Issuance still requires current membership and authority evidence.
 
-With HTTPS status configured, projection refreshes the complete configured
-catalogue without sending the credential's status slot.
-The verifier checks the signed, current publication for each member and
-federation status reference. Projection also requires a successful observation
+Before refreshing HTTPS status, projection verifies the membership signature
+and any issuer chain against the locally trusted Site roots. Projection then
+refreshes the complete configured catalogue without sending the credential's
+status slot. The verifier checks the signed, current publication for each
+member and federation status reference. Projection also requires a successful observation
 for every bucket the decision consumed in that sweep. If a required bucket
 was unavailable, projection stops before requesting checkpoint or federation
 evidence, even if retained status is current. An unrelated unavailable bucket

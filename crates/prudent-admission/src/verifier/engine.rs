@@ -33,7 +33,7 @@ use super::known_status::KnownStatusReferences;
 use super::root_lineage::{SiteRootLineage, SiteRootLineageError, SiteRootLineageFloor};
 use super::status::{StatusBucketProvider, StatusCheckError, StatusChecks};
 #[cfg(all(feature = "durable-status", not(madsim)))]
-use super::ObservedStatusBuckets;
+use super::{HttpsStatusProvider, ObservedStatusBuckets};
 use crate::discovery::{
     publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
 };
@@ -433,11 +433,48 @@ fn require_live_status(
     Ok(())
 }
 
+struct SignedMembership {
+    logged: LoggedEnvelope44,
+    claim: MemberVC,
+    issuer_pubkeys: KeySetBytes,
+    effective_capabilities: ScopeSet,
+    chain: Option<ChainOutcome>,
+}
+
 impl Verifier {
     /// Borrow the configured trusted-roots set. Used by Phase 1B.5
     /// disaster-issued verification (`verify_disaster_issued`).
     pub fn trusted_roots(&self) -> &[TrustedRoot] {
         &self.trusted_roots
+    }
+
+    /// Refresh the enrollment catalogue after authenticating the member
+    /// credential and its issuer chain locally. Full current authority still
+    /// requires status, receipts, capability, and publication verification.
+    #[cfg(all(feature = "durable-status", not(madsim)))]
+    pub async fn refresh_enrollment_status(
+        &self,
+        input: &VerifierInput,
+        source: &HttpsStatusProvider,
+    ) -> Result<ObservedStatusBuckets, VerifierError> {
+        input.evidence.validate_limits()?;
+        let verifier = self.clone();
+        let evidence = input.evidence.clone();
+        let time = input.time.clone();
+        tokio::task::spawn_blocking(move || {
+            let signed = verifier.authenticate_signed_membership(&evidence, time.interval()?)?;
+            time.check_interval_until(signed.claim.valid_until)?;
+            Ok::<_, VerifierError>(())
+        })
+        .await
+        .map_err(|error| {
+            if error.is_panic() {
+                VerifierError::WorkerPanicked
+            } else {
+                VerifierError::WorkerCancelled
+            }
+        })??;
+        Ok(source.refresh_observed_buckets().await)
     }
 
     /// Verify enrollment against one authenticated head, including receipts
@@ -848,18 +885,11 @@ impl Verifier {
         )
     }
 
-    fn authenticate_member_with_receipts(
+    fn authenticate_signed_membership(
         &self,
         evidence: &MembershipEvidence,
-        time: DecisionTime,
-        policy: ReceiptPolicy<'_>,
-    ) -> Result<AuthenticatedMembership, VerifierError> {
-        let now = time.interval()?;
-        let mut receipts = ReceiptChecks {
-            policy,
-            log: self.rekor_log_id,
-            time: &time,
-        };
+        now: TimeInterval,
+    ) -> Result<SignedMembership, VerifierError> {
         self.check_active_root(now.earliest_ms())?;
         evidence.validate_limits()?;
         // Step 1 + 2: re-run envelope decode on the caller-provided
@@ -873,8 +903,6 @@ impl Verifier {
         let logged = LoggedEnvelope44::decode(&evidence.envelope.encode()?)?;
         let envelope = &logged.envelope;
         let claim = MemberVC::decode_from_envelope(envelope)?;
-
-        let mut authority_valid_until = claim.valid_until;
 
         // Step 3: temporal validity.
         if now.earliest_ms() < claim.valid_from {
@@ -980,6 +1008,36 @@ impl Verifier {
                 }
                 e => VerifierError::EnvelopeDecode(e),
             })?;
+
+        Ok(SignedMembership {
+            logged,
+            claim,
+            issuer_pubkeys,
+            effective_capabilities: effective_caps,
+            chain: chain_outcome,
+        })
+    }
+
+    fn authenticate_member_with_receipts(
+        &self,
+        evidence: &MembershipEvidence,
+        time: DecisionTime,
+        policy: ReceiptPolicy<'_>,
+    ) -> Result<AuthenticatedMembership, VerifierError> {
+        let now = time.interval()?;
+        let mut receipts = ReceiptChecks {
+            policy,
+            log: self.rekor_log_id,
+            time: &time,
+        };
+        let SignedMembership {
+            logged,
+            claim,
+            issuer_pubkeys,
+            effective_capabilities: effective_caps,
+            chain: chain_outcome,
+        } = self.authenticate_signed_membership(evidence, now)?;
+        let mut authority_valid_until = claim.valid_until;
 
         // Step 6: status bucket check.
         let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone())
@@ -1138,7 +1196,7 @@ impl Verifier {
         authority_valid_until =
             self.check_known_authority(&known_status, &time, authority_valid_until)?;
         Ok(AuthenticatedMembership {
-            credential_digest: MemberCredentialDigest::from_envelope(envelope)?,
+            credential_digest: MemberCredentialDigest::from_envelope(&logged.envelope)?,
             claim,
             effective_capabilities: effective_caps,
             authority_valid_until,
