@@ -64,6 +64,25 @@ MLS sender-authentication and relay-tampering negatives already exist in
 not completed admission identity binding, a mobile client, or a deployed private
 communication service. Integration must preserve those properties end to end.
 
+The approved pilot uses SimpleX endpoint encryption for private text and files.
+The Site witness identifies the person and checks possession of the device
+identity used for enrollment. Both endpoints then compare the current SimpleX
+connection code over a separately authenticated channel and confirm it in the
+app. Keep the code at the endpoints. Require this check again after replacement
+or an unexpected key change. A router's authenticated key covers the router's
+link only. See the [pilot scope](decisions/ADR-0085-trusted-community-pilot-scope.md#authority-and-correspondent-verification)
+and the [field verification procedure](docs/pilot-field-acceptance.md#verify-the-correspondent-at-the-device).
+
+The routed synthetic trials use two endpoints on separate nodes from the SimpleX
+relays. They verify both correspondents, inspect relay-owned files for the
+fixture's plaintext, verify rejection of a corrupted queued attachment, and
+complete a healthy transfer after the rejection. That checks the selected
+application through real transport and relay processes. Observed relay
+metadata, physical enrollment and the independent review remain separate
+deployment requirements.
+[Selected Nebula trial](dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
+· [Native Mesh comparison](dev/federation-testbed/README.md#simplex-over-native-prudent-mesh)
+
 ### 0.3 Data minimization and retention policy
 
 The native connection lifecycle and admission gate use aggregate counts.

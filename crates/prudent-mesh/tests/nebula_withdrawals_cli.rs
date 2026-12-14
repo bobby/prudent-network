@@ -399,6 +399,16 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             }
         }
         assert_eq!(simplex["routed_member_verified_end_to_end"], true);
+        let relay = &simplex["remote_relay_integrity"];
+        assert_eq!(relay["verified_correspondents"], 2);
+        assert_eq!(relay["corrupted_relay_attachment_rejected"], true);
+        assert_eq!(relay["healthy_reply_bytes_verified"], 131_072);
+        assert!(
+            relay["relay_files_without_fixture_plaintext"]
+                .as_u64()
+                .unwrap()
+                > 0
+        );
         assert_eq!(
             simplex["routed_member_pending_delivery_observed_during_cut"],
             false

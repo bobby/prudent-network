@@ -608,6 +608,66 @@ def verify_transfer(directory, sender, recipient, peer, *, relay_messages=()):
     return len(source_data), verified_relay_files
 
 
+def verify_attachment_integrity(directory, relay_directory, sender, receiver, peer, *, relay_messages=()):
+    queued = relay_directory / "queued-files"
+    earlier = {path for path in queued.rglob("*") if path.is_file()}
+    directory.mkdir()
+    source = directory / "synthetic-integrity.bin"
+    data = hashlib.shake_256(b"Prudent attachment integrity fixture").digest(131072)
+    source.write_bytes(data)
+    file_id = offer_transfer(sender, receiver, peer, source)
+    receiver.event("rcvFileDescrReady", lambda event: event["rcvFileTransfer"]["fileId"] == file_id)
+    chunks = [path for path in queued.rglob("*") if path.is_file() and path not in earlier]
+    require(chunks and sum(chunk.stat().st_size for chunk in chunks) >= len(data),
+            "the fixture did not stage the XFTP attachment")
+    markers = tuple(message.encode() for message in relay_messages)
+    files = verify_relay_storage(relay_directory, (*markers, data[:32], data[-32:]))
+
+    # Inject a storage fault into a new chunk from the disposable fixture.
+    chunk = max(chunks, key=lambda path: path.stat().st_size)
+    with chunk.open("r+b") as stream:
+        original = stream.read(1)
+        require(len(original) == 1, "missing staged attachment bytes")
+        stream.seek(0)
+        stream.write(bytes([original[0] ^ 1]))
+
+    destination = directory / "received-corruption.bin"
+    response = receiver.command(f"/fr {file_id} {destination}")
+    require(response["type"] == "rcvFileAccepted", "SimpleX did not attempt the fixture download")
+    event = receiver.event("rcvFileError", lambda update: update["rcvFileTransfer"]["fileId"] == file_id)
+    error = event["agentError"]
+    require(error["type"] == "BROKER" and error["brokerErr"] == {"type": "RESPONSE", "respErr": "DIGEST"},
+            "the receiving client did not report an attachment digest mismatch")
+    require(not destination.exists() or destination.stat().st_size == 0,
+            "the client published bytes for the corrupted attachment")
+    return files
+
+
+def verify_remote_relay_integrity(directory, sender, recipient, sender_name, recipient_name):
+    connect_contacts(sender, recipient, sender_name, recipient_name)
+    code = sender.command(f"/code {recipient_name}")["connectionCode"]
+    markers = ("synthetic-remote-relay-message", "synthetic-remote-relay-reply")
+    exchange(sender, recipient, recipient_name, markers[0])
+    exchange(recipient, sender, sender_name, markers[1])
+    trial = directory / "remote-relay-integrity"
+    trial.mkdir()
+    relay_files = verify_attachment_integrity(
+        trial / "fault", directory, sender, recipient, recipient_name, relay_messages=markers,
+    )
+    healthy = trial / "healthy"
+    healthy.mkdir()
+    size, _ = verify_transfer(healthy, recipient, sender, sender_name)
+    require(sender.command(f"/code {recipient_name}")["connectionCode"] == code
+            and recipient.command(f"/code {sender_name}")["connectionCode"] == code,
+            "the verified correspondent changed during the relay integrity check")
+    return {
+        "verified_correspondents": 2,
+        "relay_files_without_fixture_plaintext": relay_files,
+        "corrupted_relay_attachment_rejected": True,
+        "healthy_reply_bytes_verified": size,
+    }
+
+
 def verify_relay_storage(directory, markers):
     # Inspect only server-owned paths. The test user's client databases and
     # transfer files share a temporary parent with the servers.

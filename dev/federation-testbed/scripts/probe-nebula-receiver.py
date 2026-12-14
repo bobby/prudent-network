@@ -657,6 +657,7 @@ table inet prudent_lab {{
     transferred, relay_files = simplex_lab.verify_transfer(
         application, alice, bob, "Bob", relay_messages=(alpha, beta, retained),
     )
+    relay_integrity = simplex_lab.verify_remote_relay_integrity(application, bob, carol, "Bob", "Carol")
     check_routed_member_outage(router, alice, bob, carol)
     separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
     group_online = simplex_lab.verify_group_removal(alice, bob, carol, directory=application)
@@ -686,6 +687,7 @@ table inet prudent_lab {{
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,
+        "remote_relay_integrity": relay_integrity,
         "routed_member_pending_delivery_observed_during_cut": False,
         "routed_member_pending_delivered_after_heal": True,
         "routed_member_cut_observation_seconds": ROUTED_OUTAGE_OBSERVATION_SECONDS,
