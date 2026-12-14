@@ -64,8 +64,8 @@ pub mod wallet_https;
 
 pub use error::OID4VCIError;
 pub use issuer::{
-    AuthorizedDeviceAddition, DeviceAdditionRequest, IssuedCredential, OID4VCIIssuer,
-    OID4VCIIssuerBuilder,
+    AuthorizedDeviceApproval, DeviceApprovalRequest, IssuedCredential, OID4VCIIssuer,
+    OID4VCIIssuerBuilder, RotationOfferGrant,
 };
 pub use store::{
     AccessTokenEntry, AccessTokenStore, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore,

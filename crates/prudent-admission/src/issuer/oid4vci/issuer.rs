@@ -255,12 +255,12 @@ fn enrollment_bucket_deadline(
 
 #[derive(Clone, Debug)]
 pub(crate) struct EnrollmentApprover {
-    status: StatusListRef,
+    status: Option<StatusListRef>,
     deadline: u64,
 }
 
 /// Evidence and expected policy for adding a device under a direct Site membership.
-pub struct DeviceAdditionRequest<'a> {
+pub struct DeviceApprovalRequest<'a> {
     pub membership: LoggedEnvelope44,
     pub approval: &'a [u8],
     pub expected_device: PubkeyThumbprint,
@@ -269,26 +269,45 @@ pub struct DeviceAdditionRequest<'a> {
 }
 
 /// One authorized offer, still subject to the operator's durable slot reservation.
-pub struct AuthorizedDeviceAddition {
+pub struct AuthorizedDeviceApproval {
     issuer: DidUri,
     root: PubkeyThumbprint,
     audience: AdmissionAudience,
     device: PubkeyThumbprint,
     status: StatusListRef,
     capabilities: ScopeSet,
-    approver: EnrollmentApprover,
+    approving_status: StatusListRef,
+    deadline: u64,
+    action: DeviceApprovalAction,
     approver_device: PubkeyThumbprint,
     member_valid_until: u64,
 }
 
-impl AuthorizedDeviceAddition {
+impl AuthorizedDeviceApproval {
     pub fn approving_slot(&self) -> &StatusListRef {
-        &self.approver.status
+        &self.approving_status
     }
 
     pub fn approving_device(&self) -> PubkeyThumbprint {
         self.approver_device
     }
+
+    pub fn authority_deadline(&self) -> u64 {
+        self.deadline
+    }
+
+    pub fn member_valid_until(&self) -> u64 {
+        self.member_valid_until
+    }
+}
+
+/// The protected Site reservation supplies this grant after withdrawal.
+pub struct RotationOfferGrant {
+    pub device: PubkeyThumbprint,
+    pub capabilities: ScopeSet,
+    pub status: StatusListRef,
+    pub valid_until: u64,
+    pub deadline: u64,
 }
 
 struct OfferAuthorization {
@@ -304,12 +323,13 @@ impl OID4VCIIssuer {
     /// Authorize a new device under the current direct Site membership and
     /// exact signed approval. The caller provides independently retained
     /// checkpoint evidence and subsequently reserves the authorized slot.
-    pub fn authorize_device_addition(
+    pub fn authorize_device_approval(
         &self,
-        request: DeviceAdditionRequest<'_>,
+        action: DeviceApprovalAction,
+        request: DeviceApprovalRequest<'_>,
         checkpoints: Arc<dyn STHCache>,
         time: &DecisionTime,
-    ) -> Result<AuthorizedDeviceAddition, OID4VCIError> {
+    ) -> Result<AuthorizedDeviceApproval, OID4VCIError> {
         use crate::verifier::{MembershipEvidence, TrustedRoot, Verifier};
 
         let audience = self.audience.ok_or(OID4VCIError::DeviceAdditionScope)?;
@@ -337,7 +357,7 @@ impl OID4VCIIssuer {
         let claim = member.claim();
         let approval = DeviceApproval::verify(
             request.approval,
-            DeviceApprovalAction::Add,
+            action,
             audience,
             &claim.subject_keys,
             time.interval()?,
@@ -355,17 +375,16 @@ impl OID4VCIIssuer {
         }
         let deadline = approval.valid_until.min(member.authority_valid_until());
         time.check_interval_until(deadline)?;
-        Ok(AuthorizedDeviceAddition {
+        Ok(AuthorizedDeviceApproval {
             issuer: self.issuer_did.clone(),
             root: keys.thumbprint(),
             audience,
             device: request.expected_device,
             status: request.status,
             capabilities: request.capabilities,
-            approver: EnrollmentApprover {
-                status: claim.status_list_ref.clone(),
-                deadline,
-            },
+            approving_status: claim.status_list_ref.clone(),
+            deadline,
+            action,
             approver_device: claim.subject_pubkey_thumbprint,
             member_valid_until: claim.valid_until,
         })
@@ -375,12 +394,13 @@ impl OID4VCIIssuer {
     pub fn generate_device_addition_offer(
         &self,
         code: [u8; 32],
-        addition: AuthorizedDeviceAddition,
+        addition: AuthorizedDeviceApproval,
         valid_until: u64,
         pin: Option<String>,
         time: DecisionTime,
     ) -> Result<CredentialOffer, OID4VCIError> {
-        if self.audience != Some(addition.audience)
+        if addition.action != DeviceApprovalAction::Add
+            || self.audience != Some(addition.audience)
             || self.issuer_did != addition.issuer
             || self.site_secret.public_keys().thumbprint() != addition.root
         {
@@ -392,10 +412,36 @@ impl OID4VCIIssuer {
             status: addition.status,
             valid_from: time.interval()?.earliest_ms(),
             valid_until: valid_until.min(addition.member_valid_until),
-            approver: Some(addition.approver),
+            approver: Some(EnrollmentApprover {
+                status: Some(addition.approving_status),
+                deadline: addition.deadline,
+            }),
         };
         self.generate_authorized_offer(code, grant, pin, time)
     }
+    /// Issue a wallet offer for a Site-approved rotation. The Site validates
+    /// the protected reservation and the predecessor's complete withdrawal.
+    pub fn generate_rotation_offer(
+        &self,
+        code: [u8; 32],
+        rotation: RotationOfferGrant,
+        pin: Option<String>,
+        time: DecisionTime,
+    ) -> Result<CredentialOffer, OID4VCIError> {
+        let grant = OfferAuthorization {
+            device: rotation.device,
+            capabilities: rotation.capabilities,
+            status: rotation.status,
+            valid_from: time.interval()?.earliest_ms(),
+            valid_until: rotation.valid_until,
+            approver: Some(EnrollmentApprover {
+                status: None,
+                deadline: rotation.deadline,
+            }),
+        };
+        self.generate_authorized_offer(code, grant, pin, time)
+    }
+
     /// Check eligibility before the stock operator path reserves a status slot.
     pub fn check_offer_status(
         &self,
@@ -470,8 +516,10 @@ impl OID4VCIIssuer {
         let mut deadline = self.status_deadline(reference, time, usage)?;
         if let Some(approver) = approver {
             time.check_interval_until(approver.deadline)?;
-            let status = self.status_deadline(&approver.status, time, SlotUse::Issue)?;
-            deadline = deadline.min(status).min(approver.deadline);
+            deadline = deadline.min(approver.deadline);
+            if let Some(status) = &approver.status {
+                deadline = deadline.min(self.status_deadline(status, time, SlotUse::Issue)?);
+            }
         }
         Ok(deadline)
     }

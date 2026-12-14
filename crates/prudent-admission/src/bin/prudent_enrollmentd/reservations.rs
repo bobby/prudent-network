@@ -11,7 +11,7 @@ use std::{
 use prudent_core::{credentials::AdmissionAudience, status_list::MAX_BUCKET_SIZE};
 use sha2::{Digest as _, Sha256};
 
-const RECORD_BYTES: usize = 68;
+const RECORD_BYTES: usize = 117;
 const NO_PREDECESSOR: u32 = u32::MAX;
 type DeviceKey = ([u8; 32], [u8; 32]);
 
@@ -20,6 +20,15 @@ pub(super) struct Reservation {
     pub audience: AdmissionAudience,
     pub device: [u8; 32],
     pub predecessor: Option<u32>,
+    pub rotation: Option<RotationReservation>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RotationReservation {
+    pub deadline: u64,
+    pub member_valid_until: u64,
+    pub policy: [u8; 32],
+    pub committed: bool,
 }
 
 impl Reservation {
@@ -31,7 +40,13 @@ impl Reservation {
         let mut record = [0; RECORD_BYTES];
         record[..32].copy_from_slice(self.audience.as_bytes());
         record[32..64].copy_from_slice(&self.device);
-        record[64..].copy_from_slice(&self.predecessor.unwrap_or(NO_PREDECESSOR).to_be_bytes());
+        record[64..68].copy_from_slice(&self.predecessor.unwrap_or(NO_PREDECESSOR).to_be_bytes());
+        if let Some(rotation) = self.rotation {
+            record[68] = if rotation.committed { 2 } else { 1 };
+            record[69..77].copy_from_slice(&rotation.deadline.to_be_bytes());
+            record[77..85].copy_from_slice(&rotation.member_valid_until.to_be_bytes());
+            record[85..].copy_from_slice(&rotation.policy);
+        }
         record
     }
 
@@ -41,12 +56,32 @@ impl Reservation {
         let mut slot = [0; 4];
         audience.copy_from_slice(&record[..32]);
         device.copy_from_slice(&record[32..64]);
-        slot.copy_from_slice(&record[64..]);
+        slot.copy_from_slice(&record[64..68]);
         let slot = u32::from_be_bytes(slot);
+        let rotation = match record[68] {
+            0 if record[69..].iter().all(|byte| *byte == 0) => None,
+            state @ (1 | 2) if slot != NO_PREDECESSOR => {
+                let deadline =
+                    u64::from_be_bytes(record[69..77].try_into().map_err(|_| invalid())?);
+                let member_valid_until =
+                    u64::from_be_bytes(record[77..85].try_into().map_err(|_| invalid())?);
+                if deadline == 0 || deadline > member_valid_until {
+                    return Err(invalid());
+                }
+                Some(RotationReservation {
+                    deadline,
+                    member_valid_until,
+                    policy: record[85..].try_into().map_err(|_| invalid())?,
+                    committed: state == 2,
+                })
+            }
+            _ => return Err(invalid()),
+        };
         Ok(Self {
             audience: AdmissionAudience::new(audience).map_err(|_| invalid())?,
             device,
             predecessor: (slot != NO_PREDECESSOR).then_some(slot),
+            rotation,
         })
     }
 }
@@ -62,6 +97,7 @@ pub(super) struct SlotReservations {
 struct DeviceReservations {
     slots: Vec<u32>,
     replaced: bool,
+    pending_rotation: bool,
 }
 
 impl SlotReservations {
@@ -96,11 +132,9 @@ impl SlotReservations {
             File::open(entry.path())?.read_exact(&mut wire)?;
             let record = Reservation::decode(wire)?;
             records.insert(slot, record);
-            devices
-                .entry(record.device_key())
-                .or_default()
-                .slots
-                .push(slot);
+            let device = devices.entry(record.device_key()).or_default();
+            device.slots.push(slot);
+            device.pending_rotation |= record.rotation.is_some_and(|rotation| !rotation.committed);
         }
         for (slot, record) in &records {
             if let Some(prior) = record.predecessor {
@@ -118,6 +152,12 @@ impl SlotReservations {
                 }
                 prior_device.replaced = true;
             }
+        }
+        if devices
+            .values()
+            .any(|device| device.pending_rotation && (device.slots.len() != 1 || device.replaced))
+        {
+            return Err(invalid());
         }
         // Every successor has one predecessor and every predecessor at most
         // one successor. A walk starting at each root covers all records
@@ -157,6 +197,12 @@ impl SlotReservations {
             .is_some_and(|record| record.replaced)
     }
 
+    pub fn has_pending_rotation(&self, audience: AdmissionAudience, device: [u8; 32]) -> bool {
+        self.devices
+            .get(&(*audience.as_bytes(), device))
+            .is_some_and(|record| record.pending_rotation)
+    }
+
     pub fn device_slots(&self, audience: AdmissionAudience, device: [u8; 32]) -> Option<&[u32]> {
         self.devices
             .get(&(*audience.as_bytes(), device))
@@ -189,24 +235,45 @@ impl SlotReservations {
 
         // Stage in the private parent so an interrupted write cannot leave
         // a partial entry in the live namespace.
-        let parent = self.path.parent().ok_or_else(invalid)?;
-        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-        staged.write_all(&record.encode())?;
-        staged.as_file().sync_all()?;
+        let staged = self.stage(record)?;
         staged.persist_noclobber(self.path.join(slot.to_string()))?;
         // Keep the in-process decision conservative if directory sync fails
         // after the entry became visible. The caller withholds the offer.
         self.records.insert(slot, record);
-        self.devices
-            .entry(record.device_key())
-            .or_default()
-            .slots
-            .push(slot);
+        let device = self.devices.entry(record.device_key()).or_default();
+        device.slots.push(slot);
+        device.pending_rotation |= record.rotation.is_some_and(|rotation| !rotation.committed);
         if let Some((prior, old)) = previous {
             self.replaced.insert(prior, slot);
             self.devices.entry(old.device_key()).or_default().replaced = true;
         }
         File::open(&self.path)?.sync_all()
+    }
+
+    pub fn commit_rotation(&mut self, slot: u32) -> io::Result<()> {
+        let mut record = self.get(slot).ok_or_else(invalid)?;
+        let rotation = record
+            .rotation
+            .as_mut()
+            .filter(|rotation| !rotation.committed)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
+        rotation.committed = true;
+        let staged = self.stage(record)?;
+        staged.persist(self.path.join(slot.to_string()))?;
+        self.records.insert(slot, record);
+        self.devices
+            .entry(record.device_key())
+            .or_default()
+            .pending_rotation = false;
+        File::open(&self.path)?.sync_all()
+    }
+
+    fn stage(&self, record: Reservation) -> io::Result<tempfile::NamedTempFile> {
+        let parent = self.path.parent().ok_or_else(invalid)?;
+        let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+        staged.write_all(&record.encode())?;
+        staged.as_file().sync_all()?;
+        Ok(staged)
     }
 
     pub fn hash_into(&self, digest: &mut Sha256) {

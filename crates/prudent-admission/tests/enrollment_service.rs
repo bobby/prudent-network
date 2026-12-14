@@ -67,7 +67,7 @@ fn fixture_log_response(
     log_id: LogId,
     signer: &signed_note::Ed25519NoteSigner,
 ) -> (Vec<u8>, String) {
-    let (body, note, _) = fixture_log_entry(request, log_id, signer, None);
+    let (body, note, _, _) = fixture_log_entry(request, log_id, signer, &[]);
     (body, note)
 }
 
@@ -75,8 +75,8 @@ fn fixture_log_entry(
     request: &[u8],
     log_id: LogId,
     signer: &signed_note::Ed25519NoteSigner,
-    prior: Option<(u64, [u8; 32])>,
-) -> (Vec<u8>, String, [u8; 32]) {
+    peaks: &[(u64, [u8; 32])],
+) -> (Vec<u8>, String, [u8; 32], [u8; 32]) {
     let payload: Value = serde_json::from_slice(request).expect("public log request");
     let anchor = &payload["hashedRekordRequestV002"];
     assert_eq!(anchor.as_object().expect("anchor fields").len(), 2);
@@ -92,20 +92,17 @@ fn fixture_log_entry(
     leaf.update([0]);
     leaf.update(serde_json::to_vec(&canonical_entry).expect("canonical entry JSON"));
     let leaf: [u8; 32] = leaf.finalize().into();
-    let (index, root, siblings) = if let Some((size, previous_root)) = prior {
-        assert!(size.is_power_of_two());
-        let mut root = Sha256::new();
-        root.update([1]);
-        root.update(previous_root);
-        root.update(leaf);
-        (
-            size,
-            root.finalize().into(),
-            vec![STANDARD.encode(previous_root)],
-        )
-    } else {
-        (0, leaf, vec![])
-    };
+    let index: u64 = peaks.iter().map(|(size, _)| size).sum();
+    let mut root = leaf;
+    let mut siblings = Vec::new();
+    for (_, prior) in peaks.iter().rev() {
+        let mut parent = Sha256::new();
+        parent.update([1]);
+        parent.update(prior);
+        parent.update(root);
+        root = parent.finalize().into();
+        siblings.push(STANDARD.encode(prior));
+    }
     let text = format!("{ORIGIN}\n{}\n{}\n", index + 1, STANDARD.encode(root));
     let mut note = signed_note::Note::new(text.as_bytes(), &[]).expect("checkpoint");
     note.add_sigs(&[signer]).expect("signed checkpoint");
@@ -116,7 +113,7 @@ fn fixture_log_entry(
         "integratedTime": "0", "inclusionProof": {"hashes": siblings, "checkpoint": {"envelope": note}},
     }))
     .expect("log response JSON");
-    (body, note, root)
+    (body, note, root, leaf)
 }
 
 #[tokio::test]
@@ -676,14 +673,16 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
     let log_displaced_status = displaced_status.clone();
     let (first_note_tx, first_note) = tokio::sync::oneshot::channel();
     let (second_note_tx, second_note) = tokio::sync::oneshot::channel();
+    let (third_note_tx, third_note) = tokio::sync::oneshot::channel();
     let log_task = tokio::spawn(async move {
         let signer = signed_note::Ed25519NoteSigner::new(name, log_key);
         let mut previous_request = None;
         let mut checked_note = None;
         let mut first_note_tx = Some(first_note_tx);
         let mut second_note_tx = Some(second_note_tx);
-        let mut prior_root = None;
-        for attempt in 0..4 {
+        let mut third_note_tx = Some(third_note_tx);
+        let mut peaks = Vec::new();
+        for attempt in 0..5 {
             let (stream, _) = listener.accept().await.expect("log connection");
             let mut stream = acceptor.accept(stream).await.expect("pinned TLS");
             let mut headers = Vec::new();
@@ -702,12 +701,9 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
             assert!(length < 4096);
             let mut request = vec![0; length];
             stream.read_exact(&mut request).await.expect("log request");
-            let prior = if attempt >= 2 {
+            if attempt >= 2 {
                 assert_ne!(previous_request.as_ref(), Some(&request));
-                prior_root
-            } else {
-                None
-            };
+            }
             if attempt == 1 {
                 assert_eq!(
                     previous_request.as_ref(),
@@ -715,14 +711,17 @@ async fn stock_service_creates_and_issues_one_witnessed_offer() {
                     "retry must log the same credential commitment"
                 );
             }
-            let (body, note, log_root) = fixture_log_entry(&request, log_id, &signer, prior);
+            let (body, note, log_root, leaf) = fixture_log_entry(&request, log_id, &signer, &peaks);
             previous_request = Some(request);
             if attempt == 1 {
-                prior_root = Some((1, log_root));
+                peaks.push((1, log_root));
                 first_note_tx.take().unwrap().send(note.clone()).unwrap();
             } else if attempt == 2 {
-                prior_root = Some((2, log_root));
+                peaks[0] = (2, log_root);
                 second_note_tx.take().unwrap().send(note.clone()).unwrap();
+            } else if attempt == 3 {
+                peaks.push((1, leaf));
+                third_note_tx.take().unwrap().send(note.clone()).unwrap();
             }
             if attempt == 0 {
                 fs::rename(&log_status, &log_displaced_status)
@@ -1435,7 +1434,7 @@ log_verifier_key = "{key}"
     assert_eq!(claim.subject_pubkey_thumbprint, third_keys.thumbprint());
     assert_eq!(claim.status_list_ref.bucket_index, 5);
     assert!(claim.valid_until <= replacement_claim.valid_until);
-    let note = log_task.await.expect("added device logged");
+    let note = third_note.await.expect("added device logged");
     let checkpoint =
         verify_signed_checkpoint(note.as_bytes(), pin.verifier_key(), Some(pin.origin()), 0)
             .unwrap();
@@ -1463,13 +1462,70 @@ log_verifier_key = "{key}"
     let token = issue_added("pending-addition.json").await.unwrap();
     assert_eq!(token.status(), StatusCode::OK);
     let token: TokenResponse = serde_json::from_slice(&token.bytes().await.unwrap()).unwrap();
+    let (successor_keys, successor_secret) = derive_keyset_from_seed([0xD2; 32]);
+    let successor = hex::encode(successor_keys.thumbprint().as_bytes());
+    let rotation_path = root.join("private/planned-rotation.cbor");
+    fs::write(
+        &rotation_path,
+        approval(successor_keys.thumbprint(), 7)
+            .sign(DeviceApprovalAction::Rotate, audience, &new_device_keys)
+            .unwrap(),
+    )
+    .unwrap();
+    let prepare = || {
+        Command::new(BIN)
+            .args(["prepare-device-rotation", "--admin-socket"])
+            .arg(root.join("private/admin.sock"))
+            .args([
+                "--witnessed-device",
+                &successor,
+                "--status-index",
+                "7",
+                "--approving-credential",
+            ])
+            .arg(&member_file)
+            .arg("--rotation-approval")
+            .arg(&rotation_path)
+            .output()
+            .unwrap()
+    };
+    let prepared = prepare();
+    assert!(
+        prepared.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepared.stderr)
+    );
+    assert!(!prepare().status.success());
+    let complete = || {
+        Command::new(BIN)
+            .args(["offer", "--admin-socket"])
+            .arg(root.join("private/admin.sock"))
+            .args([
+                "--witnessed-device",
+                &successor,
+                "--status-index",
+                "7",
+                "--complete-rotation",
+                "--out",
+            ])
+            .arg(root.join("private/rotation-offer.json"))
+            .output()
+            .unwrap()
+    };
+    let prior_active = complete();
+    assert!(String::from_utf8_lossy(&prior_active.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/rotation-offer.json").exists());
+    let bypass = run_offer(root, &successor, 0, "unprepared-slot.json");
+    assert!(String::from_utf8_lossy(&bypass.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/unprepared-slot.json").exists());
+
     publish_status(
         &status_path,
         &did,
         &issuer_keys.ed25519,
         4,
         0b0111_1000,
-        true,
+        false,
     );
     let rejected = prove(&token, &fourth_secret).send().await.unwrap();
     assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
@@ -1477,7 +1533,93 @@ log_verifier_key = "{key}"
         serde_json::from_slice::<Value>(&rejected.bytes().await.unwrap()).unwrap(),
         json!({"error":"invalid_grant"})
     );
-    let frozen = run_offer(root, &fourth_device, 7, "frozen.json");
+    drop(restarted);
+    fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
+    fs::remove_file(root.join("private/admin.sock")).unwrap();
+    let rotation_config = root.join("config.toml");
+    let approved_config = fs::read_to_string(&rotation_config).unwrap();
+    let changed_scope = approved_config.replace(
+        "member_scope = \"mesh.peer\"",
+        "member_scope = \"mesh.offer\"",
+    );
+    assert_ne!(approved_config, changed_scope);
+    fs::write(&rotation_config, changed_scope).unwrap();
+    let changed = start(root).await;
+    let wrong_policy = complete();
+    assert!(String::from_utf8_lossy(&wrong_policy.stderr).contains("HTTP 409"));
+    assert!(!root.join("private/rotation-offer.json").exists());
+    drop(changed);
+    fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
+    fs::remove_file(root.join("private/admin.sock")).unwrap();
+    fs::write(&rotation_config, approved_config).unwrap();
+    let restarted = start(root).await;
+
+    let completed = complete();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let rotated_token = issue_added("rotation-offer.json").await.unwrap();
+    assert_eq!(rotated_token.status(), StatusCode::OK);
+    let rotated_token: TokenResponse =
+        serde_json::from_slice(&rotated_token.bytes().await.unwrap()).unwrap();
+    assert_eq!(
+        prove(&rotated_token, &new_device_keys)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let issued = prove(&rotated_token, &successor_secret)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issued.status(), StatusCode::OK);
+    let issued: CredentialResponse =
+        serde_json::from_slice(&issued.bytes().await.unwrap()).unwrap();
+    let successor_bundle = LoggedEnvelope44::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(issued.credential)
+            .unwrap(),
+    )
+    .unwrap();
+    let successor_claim = MemberVC::decode_from_envelope(&successor_bundle.envelope).unwrap();
+    assert_eq!(
+        successor_claim.subject_pubkey_thumbprint,
+        successor_keys.thumbprint()
+    );
+    assert_eq!(successor_claim.status_list_ref.bucket_index, 7);
+    assert!(successor_claim.valid_until <= replacement_claim.valid_until);
+    let last_note = log_task.await.expect("successor logged");
+    let last_checkpoint = verify_signed_checkpoint(
+        last_note.as_bytes(),
+        pin.verifier_key(),
+        Some(pin.origin()),
+        0,
+    )
+    .unwrap();
+    assert_eq!(last_checkpoint.tree_size, 4);
+    assert_eq!(
+        successor_bundle.receipt.inclusion.checkpoint.root_hash,
+        last_checkpoint.root_hash
+    );
+    let replay = complete();
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("offer output already exists"));
+    fs::remove_file(root.join("private/rotation-offer.json")).unwrap();
+    let replay = complete();
+    assert!(String::from_utf8_lossy(&replay.stderr).contains("HTTP 409"));
+
+    publish_status(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        5,
+        0b0111_1000,
+        true,
+    );
+    let frozen = run_offer(root, &fourth_device, 0, "frozen.json");
     assert!(!frozen.status.success());
     assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
 
@@ -1566,6 +1708,7 @@ log_verifier_key = "{key}"
     fs::write(&reservation, substituted).unwrap();
     assert!(!state_fingerprint(root, Some(approved)).status.success());
     fs::write(&reservation, original_reservation).unwrap();
+    let reservation = namespace.join("7");
     fs::rename(&reservation, &retained_reservation).unwrap();
     let older = state_fingerprint(root, None);
     assert!(

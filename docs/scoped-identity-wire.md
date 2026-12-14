@@ -339,10 +339,15 @@ An expired approval requires a new approval while the predecessor can still
 authorize a rotation, or witnessed recovery after withdrawal. Keep
 transition records private and require separate correspondent reverification.
 
-`prudent-enrollmentd approve-device-rotation` signs the approval with the
-same input options as `approve-device-addition`. The issuer's current
-addition endpoint rejects a rotation approval. The durable prepare and
-cutover workflow still needs to consume the rotation approval.
+Use the [Site rotation commands](site-enrollment-service.md#rotate-a-witnessed-device)
+to prepare and complete this transition. Preparation reserves one successor
+and blocks further enrollment of the prior device under this Site and
+deployment. Current credentials continue under their status policy until
+withdrawal. The protected reservation records the authority and credential
+deadlines and the digest of the approved Site root and grant scope. The Site
+checks that configuration again at cutover. Completion issues one offer and
+retains the committed reservation across restart. The same authority deadline
+applies through token exchange and credential release.
 
 ## Witnessed device replacement at one Site
 
@@ -358,11 +363,11 @@ Subsequent offers in that namespace and audience refuse the replaced keys.
 The new device uses the normal witnessed enrollment proof for fresh keys.
 The reservation does not reestablish application contact trust or move keys.
 
-The Site stores one [68-byte record](../spec/cddl/local/enrollment-reservation.cddl) per reserved index in the
-existing Site, status URL, and bucket namespace. In order, it contains the
-32-byte Admission audience, the 32-byte device thumbprint, and a
-four-byte big-endian predecessor slot. All-ones in the last field denotes
-ordinary enrollment. The reservation consumes its index across all
+The Site stores one [117-byte record](../spec/cddl/local/enrollment-reservation.cddl)
+per reserved index in the existing Site, status URL, and bucket namespace.
+The record contains the Admission audience, full device thumbprint,
+predecessor slot, and rotation state and limits. An all-ones predecessor
+denotes enrollment without a predecessor. The reservation consumes its index across all
 audiences served by the namespace. The private namespace lock and one
 atomic durable record prevent concurrent successor forks. The supervised
 state fingerprint includes the exact reservation contents, keyed by index

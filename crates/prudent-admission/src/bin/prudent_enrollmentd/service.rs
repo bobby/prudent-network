@@ -27,8 +27,9 @@ use prudent_admission::{
     did_resolver::{document::MAX_DID_DOCUMENT_BYTES, sign_did_document},
     issuer::oid4vci::{
         http::{wallet_routes_with_time, CredentialMaterial, RequestMaterial, TokenMaterial},
-        CredentialOffer, DeviceAdditionRequest, InMemoryAccessTokenStore, InMemoryPreAuthCodeStore,
-        OID4VCIError, OID4VCIIssuer, OID4VCIIssuerBuilder,
+        AuthorizedDeviceApproval, CredentialOffer, DeviceApprovalRequest, InMemoryAccessTokenStore,
+        InMemoryPreAuthCodeStore, OID4VCIError, OID4VCIIssuer, OID4VCIIssuerBuilder,
+        RotationOfferGrant,
     },
     issuer::x_site_tc::encode_x_site_publication,
     local_time::{load_operator_time, OPERATOR_TIME_PATH},
@@ -67,7 +68,7 @@ mod authenticated_time;
 mod federation;
 #[path = "reservations.rs"]
 mod reservations;
-use reservations::{Reservation, SlotReservations};
+use reservations::{Reservation, RotationReservation, SlotReservations};
 #[cfg(target_os = "linux")]
 #[path = "receiver_time.rs"]
 mod receiver_time;
@@ -188,6 +189,19 @@ enum Command {
     ApproveDeviceAddition(DeviceApprovalArgs),
     /// Sign approval for a planned replacement using the enrolled device's local keys.
     ApproveDeviceRotation(DeviceApprovalArgs),
+    /// Reserve an exact planned rotation before withdrawing the preceding device.
+    PrepareDeviceRotation {
+        #[arg(long)]
+        admin_socket: PathBuf,
+        #[arg(long)]
+        witnessed_device: String,
+        #[arg(long)]
+        status_index: u32,
+        #[arg(long)]
+        approving_credential: PathBuf,
+        #[arg(long)]
+        rotation_approval: PathBuf,
+    },
     /// Create an offer for the full thumbprint checked by the witness.
     Offer {
         #[arg(long)]
@@ -212,6 +226,9 @@ enum Command {
         /// Hybrid-signed device addition approval from the enrolled device.
         #[arg(long, requires = "approving_credential")]
         addition_approval: Option<PathBuf>,
+        /// Complete the prepared rotation for this exact device and slot.
+        #[arg(long, conflicts_with_all = ["replaces_device", "approving_credential"])]
+        complete_rotation: bool,
         #[arg(long)]
         pin_file: Option<PathBuf>,
         #[arg(long)]
@@ -290,7 +307,9 @@ struct WitnessedOffer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaces: Option<ReplacesDevice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    addition: Option<AdditionEvidence>,
+    addition: Option<DeviceApprovalEvidence>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    complete_rotation: bool,
     #[serde(default, deserialize_with = "read_pin")]
     pin: Option<String>,
 }
@@ -304,11 +323,19 @@ struct ReplacesDevice {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct AdditionEvidence {
+struct DeviceApprovalEvidence {
     #[serde(deserialize_with = "read_addition_text::<_, MAX_APPROVER_BYTES>")]
     member: String,
     #[serde(deserialize_with = "read_addition_text::<_, MAX_DEVICE_APPROVAL_BYTES>")]
     approval: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PrepareRotation {
+    device: [u8; 32],
+    status_index: u32,
+    evidence: DeviceApprovalEvidence,
 }
 
 fn read_addition_text<'de, D: Deserializer<'de>, const MAX_BYTES: usize>(
@@ -396,6 +423,7 @@ struct OfferPolicy {
     audience: AdmissionAudience,
     addition_checkpoints: Option<Arc<CheckpointHistory>>,
     scope: ScopeSet,
+    rotation_policy: [u8; 32],
     lifetime_ms: u64,
     status_url: String,
     status_bucket: u32,
@@ -408,6 +436,10 @@ fn operator_routes(policy: Arc<OfferPolicy>) -> Router {
         .route(
             "/offer",
             post(create_offer).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
+        )
+        .route(
+            "/prepare-rotation",
+            post(prepare_rotation).layer(DefaultBodyLimit::max(MAX_OPERATOR_BODY_BYTES)),
         )
         .with_state(policy)
 }
@@ -440,13 +472,175 @@ async fn create_offer(
     }
 }
 
+async fn prepare_rotation(
+    State(policy): State<Arc<OfferPolicy>>,
+    request: Result<Json<PrepareRotation>, JsonRejection>,
+) -> StatusCode {
+    let Ok(Json(request)) = request else {
+        return StatusCode::BAD_REQUEST;
+    };
+    match tokio::task::spawn_blocking(move || policy.prepare_rotation(request)).await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(status)) => status,
+        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    }
+}
+
 impl OfferPolicy {
+    fn authorize_device(
+        &self,
+        action: DeviceApprovalAction,
+        evidence: DeviceApprovalEvidence,
+        device: [u8; 32],
+        reference: &StatusListRef,
+        reservations: &SlotReservations,
+        time: &prudent_core::clock::DecisionTime,
+    ) -> Result<AuthorizedDeviceApproval, StatusCode> {
+        let checkpoints = self
+            .addition_checkpoints
+            .clone()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        let member = decode_addition_bytes(&evidence.member, MAX_APPROVER_BYTES)?;
+        let approval = decode_addition_bytes(&evidence.approval, MAX_DEVICE_APPROVAL_BYTES)?;
+        let membership = LoggedEnvelope44::decode(&member).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let authorized = self
+            .issuer
+            .authorize_device_approval(
+                action,
+                DeviceApprovalRequest {
+                    membership,
+                    approval: &approval,
+                    expected_device: PubkeyThumbprint(device),
+                    status: reference.clone(),
+                    capabilities: self.scope.clone(),
+                },
+                checkpoints,
+                time,
+            )
+            .map_err(offer_status)?;
+        let prior = authorized.approving_slot();
+        let approver = authorized.approving_device();
+        if prior.bucket_url != self.status_url
+            || prior.bucket != self.status_bucket
+            || !reservations.get(prior.bucket_index).is_some_and(|record| {
+                record.device == approver.0 && record.audience == self.audience
+            })
+            || reservations.is_replaced_device(self.audience, approver.0)
+            || reservations.has_pending_rotation(self.audience, approver.0)
+            || reservations.contains_device(self.audience, device)
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        Ok(authorized)
+    }
+
+    fn prepare_rotation(&self, request: PrepareRotation) -> Result<(), StatusCode> {
+        let invalid = StatusCode::BAD_REQUEST;
+        if request.status_index >= self.status_capacity {
+            return Err(invalid);
+        }
+        let reference =
+            StatusListRef::new(&self.status_url, self.status_bucket, request.status_index)
+                .map_err(|_| invalid)?;
+        let time = self.clock.decision();
+        let mut reservations = self
+            .reservations
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let rotation = self.authorize_device(
+            DeviceApprovalAction::Rotate,
+            request.evidence,
+            request.device,
+            &reference,
+            &reservations,
+            &time,
+        )?;
+        self.issuer
+            .check_offer_status(&reference, &time)
+            .map_err(offer_status)?;
+        time.check_interval_until(rotation.authority_deadline())
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        reservations
+            .reserve(
+                request.status_index,
+                Reservation {
+                    audience: self.audience,
+                    device: request.device,
+                    predecessor: Some(rotation.approving_slot().bucket_index),
+                    rotation: Some(RotationReservation {
+                        deadline: rotation.authority_deadline(),
+                        member_valid_until: rotation.member_valid_until(),
+                        policy: self.rotation_policy,
+                        committed: false,
+                    }),
+                },
+            )
+            .map_err(reservation_error)
+    }
+
+    fn complete_rotation(
+        &self,
+        reservations: &mut SlotReservations,
+        request: &WitnessedOffer,
+        reference: StatusListRef,
+        expires: u64,
+        pin: Option<String>,
+        time: prudent_core::clock::DecisionTime,
+    ) -> Result<CredentialOffer, StatusCode> {
+        let conflict = StatusCode::CONFLICT;
+        let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+        let record = reservations.get(request.status_index).ok_or(conflict)?;
+        if record.audience != self.audience || record.device != request.device {
+            return Err(conflict);
+        }
+        let rotation = record
+            .rotation
+            .filter(|rotation| !rotation.committed && rotation.policy == self.rotation_policy)
+            .ok_or(conflict)?;
+        let prior = record.predecessor.ok_or(unavailable)?;
+        let old = reservations.get(prior).ok_or(unavailable)?;
+        let old_ref = StatusListRef::new(&self.status_url, self.status_bucket, prior)
+            .map_err(|_| unavailable)?;
+        let slots = reservations
+            .device_slots(self.audience, old.device)
+            .ok_or(unavailable)?;
+        time.check_interval_until(rotation.deadline)
+            .map_err(|_| StatusCode::FORBIDDEN)?;
+        self.issuer
+            .check_replacement_status(&old_ref, slots, &time)
+            .map_err(offer_status)?;
+        let code = entropy().map_err(|_| unavailable)?;
+        let offer = self
+            .issuer
+            .generate_rotation_offer(
+                *code,
+                RotationOfferGrant {
+                    device: PubkeyThumbprint(request.device),
+                    capabilities: self.scope.clone(),
+                    status: reference,
+                    valid_until: expires.min(rotation.member_valid_until),
+                    deadline: rotation.deadline,
+                },
+                pin,
+                time.clone(),
+            )
+            .map_err(offer_status)?;
+        reservations
+            .commit_rotation(request.status_index)
+            .map_err(reservation_error)?;
+        time.check_interval_until(rotation.deadline)
+            .map_err(|_| unavailable)?;
+        Ok(offer)
+    }
+
     fn issue(&self, mut request: WitnessedOffer) -> Result<CredentialOffer, StatusCode> {
         let unavailable = StatusCode::SERVICE_UNAVAILABLE;
         let invalid = StatusCode::BAD_REQUEST;
         let pin = Zeroizing::new(request.pin.take());
         if request.status_index >= self.status_capacity
             || (request.replaces.is_some() && request.addition.is_some())
+            || (request.complete_rotation
+                && (request.replaces.is_some() || request.addition.is_some()))
         {
             return Err(invalid);
         }
@@ -460,44 +654,34 @@ impl OfferPolicy {
             .earliest_ms();
         let expires = now.checked_add(self.lifetime_ms).ok_or(unavailable)?;
         let mut reservations = self.reservations.lock().map_err(|_| unavailable)?;
-        if reservations.is_replaced_device(self.audience, request.device) {
+        if request.complete_rotation {
+            return self.complete_rotation(
+                &mut reservations,
+                &request,
+                reference,
+                expires,
+                pin.as_ref().cloned(),
+                time,
+            );
+        }
+        if reservations.is_replaced_device(self.audience, request.device)
+            || reservations.has_pending_rotation(self.audience, request.device)
+        {
             return Err(StatusCode::CONFLICT);
         }
-        let addition = if let Some(evidence) = request.addition {
-            let checkpoints = self.addition_checkpoints.clone().ok_or(unavailable)?;
-            let member = decode_addition_bytes(&evidence.member, MAX_APPROVER_BYTES)?;
-            let approval = decode_addition_bytes(&evidence.approval, MAX_DEVICE_APPROVAL_BYTES)?;
-            let membership = LoggedEnvelope44::decode(&member).map_err(|_| invalid)?;
-            let addition = self
-                .issuer
-                .authorize_device_addition(
-                    DeviceAdditionRequest {
-                        membership,
-                        approval: &approval,
-                        expected_device: PubkeyThumbprint(request.device),
-                        status: reference.clone(),
-                        capabilities: self.scope.clone(),
-                    },
-                    checkpoints,
+        let addition = request
+            .addition
+            .map(|evidence| {
+                self.authorize_device(
+                    DeviceApprovalAction::Add,
+                    evidence,
+                    request.device,
+                    &reference,
+                    &reservations,
                     &time,
                 )
-                .map_err(offer_status)?;
-            let prior = addition.approving_slot();
-            let device = addition.approving_device();
-            if prior.bucket_url != self.status_url
-                || prior.bucket != self.status_bucket
-                || !reservations.get(prior.bucket_index).is_some_and(|record| {
-                    record.device == device.0 && record.audience == self.audience
-                })
-                || reservations.is_replaced_device(self.audience, device.0)
-                || reservations.contains_device(self.audience, request.device)
-            {
-                return Err(StatusCode::CONFLICT);
-            }
-            Some(addition)
-        } else {
-            None
-        };
+            })
+            .transpose()?;
         let predecessor = if let Some(prior) = request.replaces {
             if prior.status_index == request.status_index
                 || prior.device == request.device
@@ -538,15 +722,10 @@ impl OfferPolicy {
                     audience: self.audience,
                     device: request.device,
                     predecessor,
+                    rotation: None,
                 },
             )
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::AlreadyExists {
-                    StatusCode::CONFLICT
-                } else {
-                    unavailable
-                }
-            })?;
+            .map_err(reservation_error)?;
         let pin = pin.as_ref().cloned();
         if let Some(addition) = addition {
             self.issuer
@@ -564,6 +743,14 @@ impl OfferPolicy {
             )
         }
         .map_err(offer_status)
+    }
+}
+
+fn reservation_error(error: io::Error) -> StatusCode {
+    if error.kind() == io::ErrorKind::AlreadyExists {
+        StatusCode::CONFLICT
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
@@ -707,7 +894,7 @@ fn checked_state_fingerprint(
     expected: Option<[u8; 32]>,
 ) -> Result<[u8; 32], Failure> {
     let mut digest = Sha256::new();
-    digest.update(b"prudent-enrollment-state-v3\0");
+    digest.update(b"prudent-enrollment-state-v4\0");
     digest.update(namespace);
     digest.update(issuer_key.0);
     digest.update(audience.as_bytes());
@@ -759,6 +946,11 @@ async fn serve(
     let reservations = SlotReservations::open(&slot_directory, config.status_capacity)?;
     require_directory(&config.site_keys, 0o077)?;
     let site_keys = load_keyset(&config.site_keys)?;
+    let mut rotation_policy = Sha256::new();
+    rotation_policy.update(b"prudent-enrollment-rotation-policy-v1\0");
+    rotation_policy.update(site_keys.public_keys().thumbprint().as_bytes());
+    rotation_policy.update(config.member_scope.as_bytes());
+    let rotation_policy = rotation_policy.finalize().into();
     let history = open_status_history(&config, issuer.clone(), site_keys.ed25519.verifying_key())?;
     if let Some(expected) = expected_state_fingerprint {
         checked_state_fingerprint(
@@ -847,6 +1039,7 @@ async fn serve(
         audience,
         addition_checkpoints,
         scope,
+        rotation_policy,
         lifetime_ms: config.member_validity_hours * HOUR_MS,
         status_url: config.status_url,
         status_bucket: config.status_bucket,
@@ -924,6 +1117,41 @@ fn read_bounded(path: &Path, limit: usize) -> io::Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+async fn operator_request(
+    socket: PathBuf,
+    url: &'static str,
+    body: Vec<u8>,
+    expected: StatusCode,
+) -> Result<reqwest::Response, Failure> {
+    let client = reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    let response = client
+        .post(url)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .send()
+        .await?;
+    if response.status() != expected {
+        return Err(format!(
+            "operator request failed with HTTP {}",
+            response.status().as_u16()
+        )
+        .into());
+    }
+    Ok(response)
+}
+
+fn approval_evidence(member: &Path, approval: &Path) -> Result<DeviceApprovalEvidence, Failure> {
+    Ok(DeviceApprovalEvidence {
+        member: URL_SAFE_NO_PAD.encode(read_bounded(member, MAX_APPROVER_BYTES)?),
+        approval: URL_SAFE_NO_PAD.encode(read_bounded(approval, MAX_DEVICE_APPROVAL_BYTES)?),
+    })
+}
+
 async fn write_offer(
     socket: PathBuf,
     mut request: WitnessedOffer,
@@ -951,25 +1179,13 @@ async fn write_offer(
         return Err("offer output already exists".into());
     }
     let mut output = tempfile::NamedTempFile::new_in(directory)?;
-    let client = reqwest::Client::builder()
-        .unix_socket(socket)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(10))
-        .build()?;
-    let response = client
-        .post("http://localhost/offer")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body.to_vec())
-        .send()
-        .await?;
-    if response.status() != StatusCode::OK {
-        return Err(format!(
-            "operator request failed with HTTP {}",
-            response.status().as_u16()
-        )
-        .into());
-    }
+    let response = operator_request(
+        socket,
+        "http://localhost/offer",
+        body.to_vec(),
+        StatusCode::OK,
+    )
+    .await?;
     let mut bytes = Zeroizing::new(Vec::new());
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -1229,6 +1445,29 @@ pub async fn run() -> Result<(), Failure> {
         Command::ApproveDeviceRotation(args) => {
             sign_device_approval(args, DeviceApprovalAction::Rotate)
         }
+        Command::PrepareDeviceRotation {
+            admin_socket,
+            witnessed_device,
+            status_index,
+            approving_credential,
+            rotation_approval,
+        } => {
+            let mut device = [0; 32];
+            hex::decode_to_slice(witnessed_device, &mut device)?;
+            let request = PrepareRotation {
+                device,
+                status_index,
+                evidence: approval_evidence(&approving_credential, &rotation_approval)?,
+            };
+            operator_request(
+                admin_socket,
+                "http://localhost/prepare-rotation",
+                serde_json::to_vec(&request)?,
+                StatusCode::NO_CONTENT,
+            )
+            .await?;
+            Ok(())
+        }
         Command::Offer {
             admin_socket,
             witnessed_device,
@@ -1237,6 +1476,7 @@ pub async fn run() -> Result<(), Failure> {
             replaces_device,
             approving_credential,
             addition_approval,
+            complete_rotation,
             pin_file,
             out,
         } => {
@@ -1255,11 +1495,7 @@ pub async fn run() -> Result<(), Failure> {
                 _ => return Err("supply the preceding slot and device together".into()),
             };
             let addition = match (approving_credential, addition_approval) {
-                (Some(member), Some(approval)) => Some(AdditionEvidence {
-                    member: URL_SAFE_NO_PAD.encode(read_bounded(&member, MAX_APPROVER_BYTES)?),
-                    approval: URL_SAFE_NO_PAD
-                        .encode(read_bounded(&approval, MAX_DEVICE_APPROVAL_BYTES)?),
-                }),
+                (Some(member), Some(approval)) => Some(approval_evidence(&member, &approval)?),
                 (None, None) => None,
                 _ => return Err("supply both the approving credential and its approval".into()),
             };
@@ -1268,6 +1504,7 @@ pub async fn run() -> Result<(), Failure> {
                 status_index,
                 replaces,
                 addition,
+                complete_rotation,
                 pin: None,
             };
             write_offer(admin_socket, request, pin_file, out).await

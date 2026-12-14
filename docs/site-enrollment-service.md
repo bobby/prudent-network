@@ -361,6 +361,39 @@ devices. The approving device must remain authorized until the response
 is released. The issued credential has separate status. Repeat the
 application's correspondent verification for the new device.
 
+### Rotate a witnessed device
+
+On the enrolled device, run `prudent-enrollmentd approve-device-rotation`
+with the same arguments as the addition signer above. Use the fresh device's
+full thumbprint and the unused slot supplied by the witness. Prepare the
+rotation while the old signed membership and approval are current. Use an
+authenticated checkpoint history as for device addition.
+
+```sh
+prudent-enrollmentd prepare-device-rotation --admin-socket "$admin_socket" \
+  --witnessed-device "$new_device_thumbprint" --status-index "$unused_slot" \
+  --approving-credential "$old_member_credential" \
+  --rotation-approval "$private_signed_rotation"
+```
+
+Confirm withdrawal of every prior status slot using the selected Site's
+signed status and confirm that consumers have enforced it. Complete the
+rotation for the same device and reserved slot.
+
+```sh
+prudent-enrollmentd offer --admin-socket "$admin_socket" \
+  --witnessed-device "$new_device_thumbprint" --status-index "$unused_slot" \
+  --complete-rotation --out "$private_offer"
+```
+
+Keep the Site root and grant scope fixed through this procedure. The new
+device must redeem the offer before the preparation's authority deadline,
+which can be earlier than the approval's ten-minute maximum. It proves
+possession of its own keys. The Site allows one release of the offer and
+keeps the reservation across restart. A prepared rotation with an elapsed
+deadline cannot issue an offer. Resolve expired or undelivered transitions
+through supervised witnessed recovery. Do not edit or reuse a reservation.
+
 ### Authorize a witnessed replacement
 
 Stop the Site enrollment service before reading its private reservations.
@@ -394,8 +427,8 @@ Use the same Site, deployment and bucket for this operation. The Site needs
 one current signed bucket publication withdrawing every reserved slot for
 the old device in that deployment. It refuses a second successor even when
 the request names another slot for the same device. All reservations survive
-restart. Existing pre-release zero-length reservations require fresh
-provisioning in a fresh bucket namespace. Keep the prior status publication
+restart. Existing pre-release reservation formats require fresh provisioning in a
+fresh bucket namespace. Keep the prior status publication
 available for its existing credentials. If the device also enrolled under
 other buckets or deployments, withdraw it there through their own authorities.
 Repeat correspondent verification on each application endpoint. [Scoped replacement contract](scoped-identity-wire.md#witnessed-device-replacement-at-one-site)
