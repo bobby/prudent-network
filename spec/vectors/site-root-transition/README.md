@@ -41,3 +41,11 @@ Regenerate with:
 PRUDENT_REGENERATE_ROOT_CUTOVER=1 cargo test --locked -p prudent-admission \
   --features durable-status --test site_root_transition committed_root_replaces_live_membership_and_federation_authority
 ```
+
+Rust and Go also reproduce the request, signed challenge, device proof and
+signed RAC before and after cutover. Both issuers refuse to release a RAC
+while the current status source is unavailable. The valid proof can retry
+once status is available, then cannot be redeemed again. The relying party
+can check already issued liveness against retained status during an outage.
+It refuses an interval that reaches the authority deadline, a RAC under
+the retired root, and a RAC whose member has a retained revocation.

@@ -3,6 +3,7 @@
 package credentials
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"errors"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 	"golang.org/x/mod/sumdb/note"
 )
@@ -104,6 +106,18 @@ func TestSiteRootCutoverMembershipCorpus(t *testing.T) {
 	assertAllowed(current, oldLink, oldSources)
 	assertDenied(current, newMember, newSources)
 	assertDenied(current, newLink, newSources)
+	originalRAC := runCutoverRAC(t, read, "before", 1, current, oldMember, oldSources, earlier)
+	bounds := func(upper uint64) func() (roughtime.Interval, error) {
+		return func() (roughtime.Interval, error) {
+			return roughtime.Interval{EarliestMS: rootCutoverMS, LatestMS: upper}, nil
+		}
+	}
+	if live, err := current.VerifyReaffirmationLivenessWithTime(originalRAC, earlier, authority.Issuer, statusBefore, beforeFloor, bounds(rootCutoverMS+1)); err != nil || live.ValidUntilMS != rootCutoverMS+90_000 {
+		t.Fatalf("retained RAC during outage: %v, %v", live.ValidUntilMS, err)
+	}
+	if live, err := current.VerifyReaffirmationLivenessWithTime(originalRAC, earlier, authority.Issuer, statusBefore, beforeFloor, bounds(rootCutoverMS+90_000)); !errors.Is(err, ErrTime) || live.ValidUntilMS != 0 {
+		t.Fatalf("RAC accepted uncertainty crossing expiry: %v", err)
+	}
 
 	_, _, err = lineage.VerifyAndCommit(genesis, nil, checkpoints, floor, commitTime(rootCutoverMS))
 	if err == nil {
@@ -134,6 +148,9 @@ func TestSiteRootCutoverMembershipCorpus(t *testing.T) {
 	if err := earlier.CheckTime(rootCutoverMS); !errors.Is(err, ErrSiteRootContinuity) {
 		t.Fatalf("old membership remained usable: %v", err)
 	}
+	if _, err := current.VerifyReaffirmationLivenessWithTime(originalRAC, earlier, authority.Issuer, statusBefore, beforeFloor, bounds(rootCutoverMS+1)); !errors.Is(err, ErrSiteRootContinuity) {
+		t.Fatalf("old RAC survived the cutover: %v", err)
+	}
 	if _, err := NewMembershipVerifierFromSiteRootLineage(lineage, head, statusBefore); !errors.Is(err, ErrStatusReference) {
 		t.Fatalf("old status pin returned %v", err)
 	}
@@ -153,10 +170,89 @@ func TestSiteRootCutoverMembershipCorpus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertAllowed(replacement, newMember, newSources)
+	rotatedMember := assertAllowed(replacement, newMember, newSources)
 	assertAllowed(replacement, newLink, newSources)
 	assertDenied(replacement, oldMember, newSources)
 	assertDenied(replacement, oldLink, newSources)
+	rotatedRAC := runCutoverRAC(t, read, "after", 2, replacement, newMember, newSources, rotatedMember)
+	if _, err := replacement.VerifyReaffirmationLivenessWithTime(rotatedRAC, rotatedMember, authority.Issuer, statusAfter, afterFloor, bounds(rootCutoverMS+1)); err != nil {
+		t.Fatalf("successor RAC refused: %v", err)
+	}
+	revokedFloor, err := statusAfter.Observe(afterFloor, read("status-revoked.cose"), authority.Issuer, rotatedMember.Member.Status, rootCutoverMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := replacement.VerifyReaffirmationLivenessWithTime(rotatedRAC, rotatedMember, authority.Issuer, statusAfter, revokedFloor, bounds(rootCutoverMS+1)); !errors.Is(err, ErrStatusKnownRevoked) {
+		t.Fatalf("RAC survived a retained revocation: %v", err)
+	}
+}
+
+func runCutoverRAC(t *testing.T, read func(string) []byte, phase string, seed byte, verifier *MembershipVerifier,
+	presentation []byte, sources MembershipSources, member VerifiedMembership) []byte {
+	t.Helper()
+	siteKey, _, site := fixtureKeys(t, seed)
+	memberKey, _, _ := fixtureKeys(t, 12)
+	issuer, err := NewReaffirmationIssuer(member.Member.Issuer, site.Ed25519, 10, commitTime(rootCutoverMS))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verify := func(at uint64) (VerifiedMembership, error) {
+		return verifier.Verify(presentation, nil, sources, at)
+	}
+	req := ReaffirmationRequest{MemberID: member.Member.ID, Digest: member.reaffirmation.digest,
+		Thumbprint: member.Member.Thumbprint, MemberTimestamp: rootCutoverMS, TargetSite: member.Member.Issuer}
+	request, err := req.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var nonce ReaffirmationNonce
+	for i := range nonce.ID {
+		nonce.ID[i], nonce.Nonce[i] = 0x24, 0x23
+	}
+	challenge, err := issuer.IssueChallenge(request, nonce, siteKey, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := DecodePresentation(presentation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logged, err := decodeLoggedHybrid44(decoded.Member, maxCarrierCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := SignReaffirmationProof(challenge, logged.wire, member.Member.Issuer, site.Ed25519, memberKey, rootCutoverMS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	racID := [16]byte(bytes.Repeat([]byte{0x25}, 16))
+	unavailable := sources
+	unavailable.status = func(string, StatusReference, uint64) (StatusObservation, error) {
+		return StatusObservation{}, ErrStatusHistoryMissing
+	}
+	if _, err := issuer.RedeemProof(proof, racID, siteKey, func(at uint64) (VerifiedMembership, error) {
+		return verifier.Verify(presentation, nil, unavailable, at)
+	}); !errors.Is(err, ErrStatusHistoryMissing) {
+		t.Fatalf("proof without current status returned %v", err)
+	}
+	rac, err := issuer.RedeemProof(proof, racID, siteKey, verify)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := issuer.RedeemProof(proof, racID, siteKey, verify); !errors.Is(err, ErrReaffirmationUnavailable) {
+		t.Fatalf("replayed proof returned %v", err)
+	}
+	for _, artifact := range []struct {
+		name string
+		wire []byte
+	}{
+		{"request", request}, {"challenge", challenge}, {"proof", proof}, {"rac", rac},
+	} {
+		if !bytes.Equal(artifact.wire, read(phase+"-"+artifact.name+".cbor")) {
+			t.Fatalf("%s %s differs from Rust wire bytes", phase, artifact.name)
+		}
+	}
+	return rac
 }
 
 func privateRootMembershipDirectory(t *testing.T) string {

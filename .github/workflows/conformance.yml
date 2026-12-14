@@ -108,7 +108,7 @@ jobs:
           cargo test --locked -p prudent-admission --features durable-status --lib transparency::checkpoint_tiles::
           go -C crates/reference-impl-go test -mod=readonly ./transparency \
             -run '^TestHTTPSCheckpointRecoveryCorpus$' -count=1 -args -regenerate-https-checkpoint
-      - name: Compare caller authorization across a retained Site root cutover
+      - name: Compare admission and re-affirmation across a retained Site root cutover
         env:
           PRUDENT_REGENERATE_ROOT_CUTOVER: "1"
         run: |
