@@ -252,8 +252,9 @@ The endpoint is unavailable until the host obtains a usable observation. A
 consumer in the same Linux time namespace can project the original observation
 until its holdover or uncertainty limit is reached. Install the
 [receiver time units](../dev/federation-testbed/README.md#require-authenticated-time-on-receivers)
-to gate Nebula startup and keep the receiver running only while its host clock
-agrees with current authenticated time and the shutdown margin is available.
+to gate Nebula startup. The guard requires the host clock to stay within
+current authenticated time without any observed backward step, and it
+reserves the shutdown margin from the current observation.
 
 The Go reference consumer uses `roughtime.LoadOperatorTime` on Linux and
 checks the original time namespace, observation age, uncertainty and shutdown

@@ -493,9 +493,11 @@ the [time guard unit](systemd/prudent-nebula-time-guard.service), and the
 alongside the withdrawal startup drop-in. Reload systemd and restart the
 receiver. The guard reports ready when the authenticated interval contains the
 receiver's wall-clock reading and the observation can cover another 2.5 seconds
-of boot-clock time. When this check fails, systemd stops the dependent Nebula
-service, including its established flows. Keep the supplied one-second bounds
-for the guard watchdog and the Nebula stop. The margin also reserves time for
+of boot-clock time. A backward step observed in the running guard also stops
+it, even within the authenticated interval. When the guard fails, systemd
+stops the dependent Nebula service, including its established flows. Keep
+the supplied one-second bounds for the guard watchdog and the Nebula stop.
+The margin also reserves time for
 scheduling and stop propagation. Choose a refresh period that leaves the
 margin available during normal operation.
 
