@@ -4,7 +4,7 @@ use std::{
     io,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroU64},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -54,39 +54,77 @@ struct Server {
 }
 
 #[derive(Debug, Default)]
-pub struct AuthenticatedClock(RwLock<Option<RoughtimeHoldover>>);
+pub struct AuthenticatedClock(Mutex<ClockState>);
+
+#[derive(Debug, Default)]
+struct ClockState {
+    holdover: Option<RoughtimeHoldover>,
+    published: Option<TimeInterval>,
+}
+
+impl ClockState {
+    fn holdover(&self) -> Result<&RoughtimeHoldover, DecisionTimeError> {
+        self.holdover
+            .as_ref()
+            .ok_or(DecisionTimeError::HoldoverUnavailable)
+    }
+
+    fn publish(&mut self, interval: TimeInterval) -> Result<TimeInterval, DecisionTimeError> {
+        if let Some(previous) = self.published {
+            for (now, last) in [
+                (interval.earliest_ms(), previous.earliest_ms()),
+                (interval.latest_ms(), previous.latest_ms()),
+            ] {
+                if now < last {
+                    return Err(DecisionTimeError::Regression { now, last });
+                }
+            }
+        }
+        self.published = Some(interval);
+        Ok(interval)
+    }
+}
 
 impl IntervalClock for AuthenticatedClock {
     fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
-        let unavailable = DecisionTimeError::HoldoverUnavailable;
-        self.0
-            .read()
-            .map_err(|_| unavailable)?
-            .as_ref()
-            .ok_or(unavailable)?
-            .checked_interval()
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| DecisionTimeError::HoldoverUnavailable)?;
+        let interval = state.holdover()?.checked_interval()?;
+        state.publish(interval)
     }
 }
 
 impl AuthenticatedClock {
     pub fn observation(&self) -> Result<LocalTimeObservation, LocalTimeError> {
-        let unavailable = DecisionTimeError::HoldoverUnavailable;
-        let source = self.0.read().map_err(|_| unavailable)?;
-        LocalTimeObservation::from_anchor(source.as_ref().ok_or(unavailable)?.trusted_anchor()?)
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| DecisionTimeError::HoldoverUnavailable)?;
+        let (anchor, interval) = state.holdover()?.trusted_anchor()?;
+        let observation = LocalTimeObservation::from_anchor(anchor)?;
+        state.publish(interval)?;
+        Ok(observation)
     }
 
     fn renew(&self, holdover: RoughtimeHoldover) -> Result<(), DecisionTimeError> {
-        let unavailable = DecisionTimeError::HoldoverUnavailable;
-        let mut current = self.0.write().map_err(|_| unavailable)?;
-        if let Some(previous) = current.as_ref().and_then(|old| old.checked_interval().ok()) {
-            let next = holdover.checked_interval()?;
+        let mut state = self
+            .0
+            .lock()
+            .map_err(|_| DecisionTimeError::HoldoverUnavailable)?;
+        let previous = state.holdover().and_then(IntervalClock::checked_interval);
+        let next = holdover.checked_interval()?;
+        if let Ok(previous) = previous {
             if previous.latest_ms() < next.earliest_ms()
                 || next.latest_ms() < previous.earliest_ms()
             {
                 return Err(DecisionTimeError::ClockDiscontinuity);
             }
         }
-        *current = Some(holdover);
+        // Expiry ends use of the old holdover without clearing either published bound.
+        state.publish(next)?;
+        state.holdover = Some(holdover);
         Ok(())
     }
 }
@@ -285,4 +323,93 @@ fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
     let mut bytes = Zeroizing::new([0; 32]);
     getrandom::fill(bytes.as_mut()).map_err(|_| io::Error::other("system entropy unavailable"))?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prudent_core::roughtime::RoughtimeAnchor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug, Default)]
+    struct BootClock(AtomicU64);
+
+    impl ElapsedClock for BootClock {
+        fn elapsed_ms(&self) -> Option<u64> {
+            Some(self.0.load(Ordering::Relaxed))
+        }
+    }
+
+    fn holdover(boot: &Arc<BootClock>, earliest: u64, latest: u64) -> RoughtimeHoldover {
+        let received_at_ms = boot.elapsed_ms().unwrap();
+        RoughtimeHoldover::from_trusted_anchor(
+            RoughtimeAnchor {
+                received: TimeInterval::new(earliest, latest).unwrap(),
+                received_at_ms,
+                oldest_at_ms: received_at_ms,
+                policy: HoldoverPolicy {
+                    max_elapsed_ms: NonZeroU64::new(100).unwrap(),
+                    max_width_ms: NonZeroU64::new(100).unwrap(),
+                    max_drift_ppm: 0,
+                },
+            },
+            boot.clone(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn expiry_retains_both_published_bounds_until_time_recovers() {
+        let boot = Arc::new(BootClock::default());
+        let clock = AuthenticatedClock::default();
+        clock.renew(holdover(&boot, 1_000, 1_020)).unwrap();
+
+        boot.0.store(40, Ordering::Relaxed);
+        let published = clock.checked_interval().unwrap();
+        assert_eq!(published, TimeInterval::new(1_039, 1_061).unwrap());
+
+        boot.0.store(100, Ordering::Relaxed);
+        assert_eq!(
+            clock.checked_interval(),
+            Err(DecisionTimeError::HoldoverUnavailable)
+        );
+        // Both replacements overlap the last published sample and advance one bound.
+        assert_eq!(
+            clock.renew(holdover(&boot, 1_038, 1_062)),
+            Err(DecisionTimeError::Regression {
+                now: 1_038,
+                last: 1_039,
+            })
+        );
+        assert_eq!(
+            clock.renew(holdover(&boot, 1_040, 1_059)),
+            Err(DecisionTimeError::Regression {
+                now: 1_060,
+                last: 1_061,
+            })
+        );
+        assert_eq!(
+            clock.checked_interval(),
+            Err(DecisionTimeError::HoldoverUnavailable)
+        );
+
+        clock.renew(holdover(&boot, 1_100, 1_120)).unwrap();
+        assert_eq!(clock.checked_interval(), TimeInterval::new(1_100, 1_121));
+    }
+
+    #[test]
+    fn refresh_must_overlap_live_holdover() {
+        let boot = Arc::new(BootClock::default());
+        let clock = AuthenticatedClock::default();
+        clock.renew(holdover(&boot, 1_000, 1_020)).unwrap();
+        boot.0.store(40, Ordering::Relaxed);
+
+        assert_eq!(
+            clock.renew(holdover(&boot, 1_062, 1_080)),
+            Err(DecisionTimeError::ClockDiscontinuity)
+        );
+        assert_eq!(clock.checked_interval(), TimeInterval::new(1_039, 1_061));
+        clock.renew(holdover(&boot, 1_060, 1_080)).unwrap();
+        assert_eq!(clock.checked_interval(), TimeInterval::new(1_060, 1_081));
+    }
 }

@@ -1938,7 +1938,7 @@ async fn receiver_time_service_runs_without_issuer_state_and_stops_serving_expir
     .await
     .expect("receiver obtains the first authenticated observation");
     assert_go_time(&socket, false).await;
-    let live_anchor = load_holdover(&socket)
+    let (live_anchor, _) = load_holdover(&socket)
         .await
         .unwrap()
         .trusted_anchor()
