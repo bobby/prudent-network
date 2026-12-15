@@ -54,8 +54,8 @@ tokio = { workspace = true, features = ["test-util"] }
 [features]
 default = []
 issuer-http = ["dep:axum"]
-authority-time = ["dep:rustix"]
-enrollment-service = ["issuer-http", "authority-time", "durable-status", "dep:clap", "dep:getrandom", "dep:hex", "dep:tempfile", "dep:toml"]
+authority-time = ["dep:rustix", "dep:getrandom", "dep:hex"]
+enrollment-service = ["issuer-http", "authority-time", "durable-status", "dep:clap", "dep:tempfile", "dep:toml"]
 # Persistent status, checkpoint and offline offer state. Memory-only callers need no SQLite.
 durable-status = ["dep:rusqlite"]
 # Phase 1C consumer-agent features. Each per-agent module under

@@ -188,6 +188,9 @@ pub enum DaemonError {
     Clock(#[from] std::time::SystemTimeError),
     #[error("authority time: {0}")]
     AuthorityTime(#[from] prudent_core::clock::DecisionTimeError),
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    #[error("native admission authenticated time: {0}")]
+    NativeAuthenticatedTime(#[from] prudent_admission::authenticated_time::PollError),
     #[cfg(all(unix, not(madsim)))]
     #[error("stats UDS: {0}")]
     Stats(#[from] stats::StatsError),
@@ -441,12 +444,31 @@ pub async fn run_daemon(
     let secrets = load_keyset(&cfg.keys_dir)?;
     let keyset = keyset_from_secrets(&secrets);
 
-    use prudent_core::clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock};
+    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
 
-    let clock: Arc<dyn Clock> = Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)));
+    let clock =
+        DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))));
+    #[cfg(feature = "admission-trust")]
+    let time_poller = cfg
+        .authenticated_time
+        .clone()
+        .map(prudent_admission::authenticated_time::Poller::new)
+        .transpose()?;
+    // JoinSet also cancels refresh if a later startup step fails.
+    #[cfg(feature = "admission-trust")]
+    let mut time_refresh = tokio::task::JoinSet::new();
+    #[cfg(feature = "admission-trust")]
+    let clock = if let Some(poller) = time_poller {
+        poller.refresh().await?;
+        let source = DecisionTimeSource::Interval(poller.clock());
+        time_refresh.spawn(prudent_admission::authenticated_time::run(Some(poller)));
+        source
+    } else {
+        clock
+    };
     let authority = {
         let cfg = cfg.clone();
-        let time = DecisionTime::new(clock.clone());
+        let time = clock.decision();
         tokio::task::spawn_blocking(move || trust_anchors::load_site_authority(&cfg, &time))
             .await
             .map_err(|_| DaemonError::BlockingStartup("load Site authority"))??
@@ -508,7 +530,7 @@ pub async fn run_daemon(
         cfg.status_history.clone(),
         cfg.checkpoint_history.clone(),
         cfg.status_source,
-        prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
+        clock.clone(),
         expected_history,
     )
     .await?;
@@ -766,6 +788,9 @@ pub async fn run_daemon(
     }
 
     #[cfg(feature = "admission-trust")]
+    time_refresh.shutdown().await;
+
+    #[cfg(feature = "admission-trust")]
     if let Some(task) = checkpoint_refresh {
         if let Err(error) = task.await {
             tracing::error!(%error, "checkpoint refresh worker ended unexpectedly");
@@ -885,16 +910,16 @@ fn spawn_kernel_runtime(
 fn load_daemon_bootstrap(
     cfg: &DaemonConfig,
     site: &crate::trust::SiteRootPubkey,
-    clock: Arc<dyn prudent_core::clock::Clock>,
+    clock: prudent_core::clock::DecisionTimeSource,
 ) -> Result<(BootstrapList, Option<prudent_core::clock::DecisionValidity>), DaemonError> {
     use crate::bootstrap::public_directory::{load_public_directory, PublicDirectoryError};
-    use prudent_core::clock::{DecisionTime, DecisionValidity};
+    use prudent_core::clock::DecisionValidity;
 
     if let Some(gid) = cfg.bootstrap_network_gid {
-        let time = DecisionTime::new(clock);
+        let time = clock.decision();
         let list = load_public_directory(&cfg.bootstrap_list_path, site, gid, &time)?;
-        let validity =
-            DecisionValidity::new(time, list.valid_until).map_err(PublicDirectoryError::from)?;
+        let validity = DecisionValidity::new_interval(time, list.valid_until)
+            .map_err(PublicDirectoryError::from)?;
         Ok((list, Some(validity)))
     } else {
         Ok((
@@ -942,7 +967,7 @@ fn load_daemon_bootstrap(
 fn handle_sighup_reload(
     config_path: &Path,
     in_memory_cfg: &DaemonConfig,
-    clock: Arc<dyn prudent_core::clock::Clock>,
+    clock: prudent_core::clock::DecisionTimeSource,
 ) -> Option<(bool, Vec<prudent_core::address::Ipv6Prefix>)> {
     // 1. Re-parse + re-validate the TOML config from disk. Catches:
     //    operator edited config.toml with a typo, added an over-cap
@@ -982,6 +1007,11 @@ fn handle_sighup_reload(
         tracing::warn!("reload: admission source configuration changed. Restart to apply");
     }
 
+    #[cfg(feature = "admission-trust")]
+    if probe_cfg.authenticated_time != in_memory_cfg.authenticated_time {
+        tracing::warn!("reload: authenticated time configuration changed. Restart to apply");
+    }
+
     // 2. Re-load the key set. Catches: operator rotated keys to a
     //    bad PEM, removed a file, dropped mode 0600.
     match load_keyset(&probe_cfg.keys_dir) {
@@ -994,11 +1024,8 @@ fn handle_sighup_reload(
     }
 
     // Probe the Site pin and verify any signed bootstrap directory with it.
-    let site_root = trust_anchors::load_site_authority(
-        probe_cfg,
-        &prudent_core::clock::DecisionTime::new(clock.clone()),
-    )
-    .map(|authority| authority.root);
+    let site_root = trust_anchors::load_site_authority(probe_cfg, &clock.decision())
+        .map(|authority| authority.root);
     match &site_root {
         Ok(_) => tracing::info!(
             site_root_path = %probe_cfg.site_root_pubkey_path.display(),
@@ -1153,7 +1180,12 @@ mod tests {
         std::fs::write(&path, signed).unwrap();
         let wall = FixedClock::new(100);
         let clock: Arc<dyn Clock> = Arc::new(RegressionCheckedClock::new(Arc::new(wall.clone())));
-        let (loaded, validity) = load_daemon_bootstrap(&config, &site, clock.clone()).unwrap();
+        let (loaded, validity) = load_daemon_bootstrap(
+            &config,
+            &site,
+            prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
+        )
+        .unwrap();
         assert_eq!(loaded, list);
         let validity = validity.unwrap();
         assert_eq!(validity.valid_until(), list.valid_until);
@@ -1171,7 +1203,11 @@ mod tests {
             })
         );
         assert!(matches!(
-            load_daemon_bootstrap(&config, &site, clock.clone()),
+            load_daemon_bootstrap(
+                &config,
+                &site,
+                prudent_core::clock::DecisionTimeSource::Point(clock.clone())
+            ),
             Err(DaemonError::PublicBootstrap(
                 crate::bootstrap::public_directory::PublicDirectoryError::Time(
                     DecisionTimeError::Regression { .. }
@@ -1182,7 +1218,11 @@ mod tests {
         wall.set(201);
         std::fs::write(&path, list.encode()).unwrap();
         assert!(matches!(
-            load_daemon_bootstrap(&config, &site, clock),
+            load_daemon_bootstrap(
+                &config,
+                &site,
+                prudent_core::clock::DecisionTimeSource::Point(clock)
+            ),
             Err(DaemonError::PublicBootstrap(_))
         ));
     }

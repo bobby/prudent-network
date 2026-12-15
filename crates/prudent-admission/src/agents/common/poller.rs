@@ -59,7 +59,7 @@ use crate::verifier::status::{
     CheckedStatusBucket, StatusBucketProvider, StatusCheckError, StatusChecks,
 };
 use crate::verifier::{KnownStatusRef, KnownStatusReferences, VerifiedClaim};
-use prudent_core::clock::{DecisionTime, DecisionTimeError};
+use prudent_core::clock::{DecisionTime, DecisionTimeError, DecisionTimeSource};
 
 /// Per-poller configuration. The Phase 1C default is a 30-second
 /// interval — fast enough to satisfy the p95 < 60s revocation
@@ -95,11 +95,8 @@ pub struct RevocationPoller {
 struct RevocationPollerInner {
     provider: Arc<dyn StatusBucketProvider>,
     config: PollerConfig,
-    /// Caller-supplied source of epoch-ms (L18). `run()` calls
-    /// `clock.now_ms()` once per tick; tests + the madsim lane pass
-    /// [`super::clock::FixedClock`] so multi-seed runs are
-    /// deterministic.
-    clock: Arc<dyn Clock>,
+    /// Caller-supplied point or interval source for status decisions.
+    clock: DecisionTimeSource,
     /// All registered members, keyed by their pubkey thumbprint so
     /// register/unregister is O(1).
     members: Mutex<HashMap<PubkeyThumbprint, RegisteredMember>>,
@@ -238,7 +235,16 @@ impl RevocationPoller {
         config: PollerConfig,
         clock: Arc<dyn Clock>,
     ) -> (Self, watch::Receiver<AgentState>) {
-        let now_ms = clock.now_ms();
+        Self::with_time_source(provider, config, DecisionTimeSource::Point(clock))
+    }
+
+    /// Construct a poller using the selected authority clock.
+    pub fn with_time_source(
+        provider: Arc<dyn StatusBucketProvider>,
+        config: PollerConfig,
+        clock: DecisionTimeSource,
+    ) -> (Self, watch::Receiver<AgentState>) {
+        let now_ms = clock.sample().map_or(0, |now| now.earliest_ms());
         let initial = AgentState {
             members: Arc::new(Vec::new()),
             now_ms,
@@ -372,7 +378,7 @@ impl RevocationPoller {
     /// Used by tests + the run loop. Returns the snapshot that was
     /// just published (or the error that prevented publication).
     pub fn tick(&self, time: DecisionTime) -> Result<AgentState, AgentError> {
-        let now_ms = time.now_ms()?;
+        let now_ms = time.interval()?.latest_ms();
         let inner = &*self.inner;
         let members_snapshot: Vec<RegisteredMember> = {
             let guard = inner.members.lock().expect("poller members poisoned");
@@ -417,7 +423,9 @@ impl RevocationPoller {
             .publication
             .lock()
             .map_err(|_| AgentError::PollerStateUnavailable)?;
-        let end = time.check_until(statuses.valid_until())?;
+        let end = time
+            .check_interval_until(statuses.valid_until())?
+            .latest_ms();
         if end < publication.now_ms {
             return Err(DecisionTimeError::Regression {
                 now: end,
@@ -479,7 +487,7 @@ impl RevocationPoller {
             .publication
             .lock()
             .map_err(|_| AgentError::PollerStateUnavailable)?;
-        let end = time.now_ms()?;
+        let end = time.interval()?.latest_ms();
         if end < publication.now_ms {
             return Err(DecisionTimeError::Regression {
                 now: end,
@@ -530,7 +538,7 @@ impl RevocationPoller {
         // poller emits a fresh snapshot as soon as `run()` starts.
         loop {
             interval.tick().await;
-            let time = DecisionTime::new(self.inner.clock.clone());
+            let time = self.inner.clock.decision();
             // Fatal: caller misuse (cap overflows). Transient: log
             // + continue — the watch channel keeps the last good
             // snapshot, so agents keep operating against it.
@@ -718,7 +726,23 @@ mod tests {
         let invalid = sample_view(4, 1024);
         let invalid_subject = invalid.subject_pubkey_thumbprint;
         poller.register_member(invalid).unwrap();
-        let outcome = poller.confirmed_withdrawals(clock.decision()).unwrap();
+        #[derive(Debug)]
+        struct BoundedTime(prudent_core::clock::TimeInterval);
+        impl prudent_core::clock::IntervalClock for BoundedTime {
+            fn checked_interval(
+                &self,
+            ) -> Result<prudent_core::clock::TimeInterval, DecisionTimeError> {
+                Ok(self.0)
+            }
+        }
+        let interval =
+            prudent_core::clock::TimeInterval::new(first.now_ms + 1, first.now_ms + 2).unwrap();
+        let outcome = poller
+            .confirmed_withdrawals(
+                DecisionTimeSource::Interval(Arc::new(BoundedTime(interval))).decision(),
+            )
+            .unwrap();
+        assert_eq!(outcome.observed_at_ms, interval.latest_ms());
         assert_eq!(outcome.revoked, expected_revoked);
         assert_eq!(outcome.unavailable_buckets, 1);
         assert_eq!(outcome.invalid_references, 1);

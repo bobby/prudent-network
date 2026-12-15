@@ -1,4 +1,4 @@
-//! Site-configured Roughtime polling for the enrollment authority.
+//! Site-configured Roughtime polling for an admission authority.
 
 use std::{
     io,
@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use prudent_admission::local_time::{boot_elapsed_clock, LocalTimeError, LocalTimeObservation};
+use crate::local_time::{boot_elapsed_clock, LocalTimeError, LocalTimeObservation};
 use prudent_core::{
     clock::{DecisionTimeError, ElapsedClock, IntervalClock, TimeInterval},
     roughtime::{
@@ -22,14 +22,14 @@ use tokio::{
     net::TcpStream,
 };
 
-use super::entropy;
+use zeroize::Zeroizing;
 
 const INITIAL_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Config {
+pub struct Config {
     servers: [ServerConfig; 3],
     refresh_ms: NonZeroU64,
     max_round_trip_ms: NonZeroU64,
@@ -39,11 +39,12 @@ pub(super) struct Config {
     max_drift_ppm: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct ServerConfig {
     tcp_address: SocketAddr,
-    public_key: String,
+    #[serde(deserialize_with = "time_server_key")]
+    public_key: [u8; 32],
 }
 
 #[derive(Clone, Copy)]
@@ -53,7 +54,7 @@ struct Server {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct AuthenticatedClock(RwLock<Option<RoughtimeHoldover>>);
+pub struct AuthenticatedClock(RwLock<Option<RoughtimeHoldover>>);
 
 impl IntervalClock for AuthenticatedClock {
     fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
@@ -68,7 +69,7 @@ impl IntervalClock for AuthenticatedClock {
 }
 
 impl AuthenticatedClock {
-    pub(super) fn observation(&self) -> Result<LocalTimeObservation, LocalTimeError> {
+    pub fn observation(&self) -> Result<LocalTimeObservation, LocalTimeError> {
         let unavailable = DecisionTimeError::HoldoverUnavailable;
         let source = self.0.read().map_err(|_| unavailable)?;
         LocalTimeObservation::from_anchor(source.as_ref().ok_or(unavailable)?.trusted_anchor()?)
@@ -90,7 +91,7 @@ impl AuthenticatedClock {
     }
 }
 
-pub(super) struct Poller {
+pub struct Poller {
     servers: [Server; 3],
     policy: MeasurementPolicy,
     refresh: Duration,
@@ -99,7 +100,11 @@ pub(super) struct Poller {
 }
 
 #[derive(Debug, thiserror::Error)]
-enum PollError {
+pub enum PollError {
+    #[error("invalid authenticated time configuration: {0}")]
+    Config(&'static str),
+    #[error(transparent)]
+    Local(#[from] LocalTimeError),
     #[error("time transport unavailable")]
     Transport(#[from] io::Error),
     #[error("time response deadline exceeded")]
@@ -111,14 +116,14 @@ enum PollError {
 }
 
 impl Poller {
-    pub(super) fn new(config: Config) -> Result<Self, super::Failure> {
+    pub fn new(config: Config) -> Result<Self, PollError> {
         let refresh = Duration::from_millis(config.refresh_ms.get());
         if refresh < INITIAL_RETRY
             || refresh > MAX_RETRY
             || config.refresh_ms >= config.max_holdover_ms
             || config.max_round_trip_ms >= config.refresh_ms
         {
-            return Err("invalid enrollment time refresh or holdover bounds".into());
+            return Err(PollError::Config("refresh or holdover bounds"));
         }
         let [first, second, third] = config.servers;
         let servers = [
@@ -131,7 +136,7 @@ impl Poller {
                 .iter()
                 .any(|other| other.address == server.address)
             {
-                return Err("duplicate enrollment time server address".into());
+                return Err(PollError::Config("duplicate server address"));
             }
         }
         let policy = MeasurementPolicy {
@@ -154,7 +159,7 @@ impl Poller {
         })
     }
 
-    pub(super) fn clock(&self) -> Arc<AuthenticatedClock> {
+    pub fn clock(&self) -> Arc<AuthenticatedClock> {
         self.clock.clone()
     }
 
@@ -189,22 +194,25 @@ impl Poller {
         Ok(measurement.finish()?)
     }
 
-    async fn refresh(&self) -> Result<(), PollError> {
+    pub async fn refresh(&self) -> Result<(), PollError> {
         Ok(self.clock.renew(self.measure().await?)?)
     }
 }
 
-pub(super) async fn run(poller: Option<Poller>) -> io::Result<()> {
+pub async fn run(poller: Option<Poller>) -> io::Result<()> {
     let Some(poller) = poller else {
         return Ok(());
     };
+    if poller.clock.checked_interval().is_ok() {
+        tokio::time::sleep(poller.refresh).await;
+    }
     let mut failed = false;
     let mut retry = INITIAL_RETRY;
     loop {
         let delay = match poller.refresh().await {
             Ok(()) => {
                 if failed {
-                    eprintln!("enrollment authenticated time refresh recovered");
+                    eprintln!("authenticated time refresh recovered");
                     failed = false;
                 }
                 retry = INITIAL_RETRY;
@@ -213,7 +221,7 @@ pub(super) async fn run(poller: Option<Poller>) -> io::Result<()> {
             Err(error) => {
                 if !failed || matches!(error, PollError::Invalid(RoughtimeError::CausalOrder)) {
                     // Packet contents and Site source addresses are private configuration.
-                    eprintln!("enrollment authenticated time refresh failed: {error}");
+                    eprintln!("authenticated time refresh failed: {error}");
                     failed = true;
                 }
                 let delay = retry;
@@ -240,18 +248,41 @@ async fn exchange(
     Ok(size)
 }
 
-fn parse_server(config: ServerConfig) -> Result<Server, super::Failure> {
-    let mut key = [0; 32];
-    hex::decode_to_slice(config.public_key, &mut key)
-        .map_err(|_| "invalid time server public key")?;
+fn time_server_key<'de, D: serde::Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
+    struct KeyVisitor;
+
+    impl serde::de::Visitor<'_> for KeyVisitor {
+        type Value = [u8; 32];
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a 64-character hexadecimal time server key")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, encoded: &str) -> Result<Self::Value, E> {
+            let mut key = [0; 32];
+            hex::decode_to_slice(encoded, &mut key).map_err(E::custom)?;
+            Ok(key)
+        }
+    }
+
+    de.deserialize_str(KeyVisitor)
+}
+
+fn parse_server(config: ServerConfig) -> Result<Server, PollError> {
     if config.tcp_address.port() == 0
         || config.tcp_address.ip().is_unspecified()
         || config.tcp_address.ip().is_multicast()
     {
-        return Err("invalid enrollment time server address".into());
+        return Err(PollError::Config("invalid server address"));
     }
     Ok(Server {
         address: config.tcp_address,
-        key,
+        key: config.public_key,
     })
+}
+
+fn entropy() -> io::Result<Zeroizing<[u8; 32]>> {
+    let mut bytes = Zeroizing::new([0; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| io::Error::other("system entropy unavailable"))?;
+    Ok(bytes)
 }

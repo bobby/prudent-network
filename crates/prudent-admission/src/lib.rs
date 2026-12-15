@@ -56,3 +56,6 @@ pub mod operations;
 
 #[cfg(all(feature = "authority-time", unix, not(madsim)))]
 pub mod local_time;
+
+#[cfg(all(feature = "authority-time", unix, not(madsim)))]
+pub mod authenticated_time;

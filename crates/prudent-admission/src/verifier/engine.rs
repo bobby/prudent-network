@@ -199,29 +199,34 @@ impl core::fmt::Debug for AdmissionValidity {
 }
 
 impl AdmissionValidity {
-    /// Check the claim's clock and local Site root without blocking an async
-    /// runtime worker on durable storage. Status and capabilities are unchanged.
+    /// Check both time bounds and the local Site root without blocking an
+    /// async runtime worker on durable storage. Return the checked upper bound.
     pub async fn check_time_async(&self) -> Result<u64, VerifierError> {
         #[cfg(all(feature = "durable-status", not(madsim)))]
         if self.root.is_some() {
             let validity = self.clone();
-            return tokio::task::spawn_blocking(move || validity.check())
-                .await
-                .map_err(|error| {
-                    if error.is_panic() {
-                        VerifierError::WorkerPanicked
-                    } else {
-                        VerifierError::WorkerCancelled
-                    }
-                })?;
+            return tokio::task::spawn_blocking(move || {
+                validity.check_interval().map(TimeInterval::latest_ms)
+            })
+            .await
+            .map_err(|error| {
+                if error.is_panic() {
+                    VerifierError::WorkerPanicked
+                } else {
+                    VerifierError::WorkerCancelled
+                }
+            })?;
         }
-        self.check()
+        self.check_interval().map(TimeInterval::latest_ms)
     }
 
-    /// Fast deadline check for per-packet dispatch. Established sessions must
-    /// separately recheck retained authority with `check_time_async`.
+    /// Check the conservative deadline for per-packet dispatch and return the
+    /// upper bound. Sessions separately recheck retained authority.
     pub fn check_deadline(&self) -> Result<u64, VerifierError> {
-        Ok(self.time.check()?)
+        self.time
+            .check_interval()
+            .map(TimeInterval::latest_ms)
+            .map_err(Into::into)
     }
 
     fn check(&self) -> Result<u64, VerifierError> {

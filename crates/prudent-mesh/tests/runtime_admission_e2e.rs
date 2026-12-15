@@ -149,7 +149,7 @@ fn admission_ctx(
             chain_cbor: vec![],
             federation_groups_cbor: Vec::new(),
         }),
-        clock: Arc::new(FixedClock::new(NOW_MS)),
+        clock: prudent_core::clock::DecisionTimeSource::Point(Arc::new(FixedClock::new(NOW_MS))),
         revocation_source: None,
         admitted_members: Arc::new(Mutex::new(HashMap::new())),
     }
@@ -733,7 +733,7 @@ async fn check_snapshot_withdrawal(expire_before_poll: bool) {
             chain_cbor: vec![],
             federation_groups_cbor: Vec::new(),
         }),
-        clock: clock.clone(),
+        clock: prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
         revocation_source: Some(RevocationSource {
             provider,
             poll_interval: Duration::from_millis(200),
@@ -902,16 +902,35 @@ async fn native_session_ends_on_observed_clock_regression() {
     session_authority_end(AuthorityEnd::ClockRegression).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_session_uses_the_upper_bound_of_authenticated_time() {
+    session_authority_end(AuthorityEnd::IntervalExpiry).await;
+}
+
+#[derive(Debug)]
+struct BoundedClock(Arc<FixedClock>);
+
+impl prudent_core::clock::IntervalClock for BoundedClock {
+    fn checked_interval(
+        &self,
+    ) -> Result<prudent_core::clock::TimeInterval, prudent_core::clock::DecisionTimeError> {
+        use prudent_core::clock::{Clock, TimeInterval};
+        let upper = self.0.now_ms();
+        TimeInterval::new(upper.saturating_sub(5), upper)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AuthorityEnd {
     IdleExpiry,
+    IntervalExpiry,
     ExpiryWithFailedStatus,
     ClockRegression,
 }
 
 async fn session_authority_end(scenario: AuthorityEnd) {
     use prudent_admission::verifier::InMemoryStatusProvider;
-    use prudent_core::clock::DecisionTime;
+    use prudent_core::clock::DecisionTimeSource;
     use prudent_mesh::quic::connect;
 
     let issuer = Party::from_seed(0x60, "issuer.authority.example");
@@ -929,9 +948,15 @@ async fn session_authority_end(scenario: AuthorityEnd) {
     let src = derive_address_rfc4193(TEST_GID, &client.self_keyset).unwrap();
 
     let clock = Arc::new(FixedClock::new(NOW_MS));
+    let time = if scenario == AuthorityEnd::IntervalExpiry {
+        clock.advance(10);
+        DecisionTimeSource::Interval(Arc::new(BoundedClock(clock.clone())))
+    } else {
+        DecisionTimeSource::Point(clock.clone())
+    };
     let mut context = admission_ctx(&alice_env, client.thumb);
     let failed_status = scenario == AuthorityEnd::ExpiryWithFailedStatus;
-    context.clock = clock.clone();
+    context.clock = time.clone();
     context.revocation_source = failed_status.then(|| RevocationSource {
         provider: Arc::new(InMemoryStatusProvider::new()),
         poll_interval: Duration::from_millis(10),
@@ -974,7 +999,7 @@ async fn session_authority_end(scenario: AuthorityEnd) {
         federation_groups_cbor: vec![],
     };
     connection
-        .vc_negotiate(true, &presentation, DecisionTime::new(clock.clone()))
+        .vc_negotiate(true, &presentation, time.decision())
         .await
         .unwrap();
     timeout(Duration::from_secs(3), async {
@@ -1006,7 +1031,9 @@ async fn session_authority_end(scenario: AuthorityEnd) {
     );
 
     match scenario {
-        AuthorityEnd::IdleExpiry | AuthorityEnd::ExpiryWithFailedStatus => clock.set(deadline),
+        AuthorityEnd::IdleExpiry
+        | AuthorityEnd::IntervalExpiry
+        | AuthorityEnd::ExpiryWithFailedStatus => clock.set(deadline),
         AuthorityEnd::ClockRegression => clock.set(deadline - 2),
     }
     if scenario != AuthorityEnd::IdleExpiry {

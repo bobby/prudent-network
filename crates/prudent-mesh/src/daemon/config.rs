@@ -466,6 +466,9 @@ struct DaemonConfigRaw {
     checkpoint_history: Option<CheckpointHistoryConfig>,
     #[serde(default)]
     status_source: StatusSourceKind,
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    #[serde(default)]
+    authenticated_time: Option<prudent_admission::authenticated_time::Config>,
 
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
@@ -537,6 +540,9 @@ pub struct DaemonConfig {
     pub status_history: Option<StatusHistoryConfig>,
     pub checkpoint_history: Option<CheckpointHistoryConfig>,
     pub status_source: StatusSourceKind,
+    /// Optional pinned Roughtime sources for admission decisions.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    pub authenticated_time: Option<prudent_admission::authenticated_time::Config>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
     /// ADR-0077: internet-gateway role — `true` when this node holds a
@@ -643,6 +649,8 @@ impl DaemonConfigRaw {
             status_history: self.status_history,
             checkpoint_history: self.checkpoint_history,
             status_source: self.status_source,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            authenticated_time: self.authenticated_time,
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,

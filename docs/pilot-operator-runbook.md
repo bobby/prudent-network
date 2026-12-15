@@ -244,6 +244,15 @@ and status authority changes in the field acceptance record.
 
 ## Exercise outage and return to service
 
+On a Linux native mesh receiver, put the same approved `[authenticated_time]`
+server pins and holdover policy in the `prudent-meshd` TOML. With this section
+configured, startup requires a signed time observation before it loads
+admission authority. The daemon refreshes the observation independently of
+peer traffic. Reconnect, installed-session deadlines, and withdrawal polling
+use the authenticated interval. During a time-source outage the receiver can
+use its current holdover until its original time or uncertainty limit. An
+expired holdover stops new admission and ends time-bound sessions.
+
 1. Record a successful baseline on both sites. Disconnect the approved
    uplinks and cellular fallback while leaving local infrastructure powered.
    Test local delivery after a relay and endpoint restart. Record the status of

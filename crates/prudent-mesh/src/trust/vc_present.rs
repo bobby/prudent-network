@@ -431,7 +431,9 @@ async fn negotiate_vc_inner(
 
     // The peer exchange/FIN acknowledgement may outlive the evidence window.
     let claim = verify_outcome?;
-    claim.check_time().map_err(|_| TrustError::PeerVcInvalid)?;
+    claim
+        .check_interval()
+        .map_err(|_| TrustError::PeerVcInvalid)?;
     Ok(claim)
 }
 

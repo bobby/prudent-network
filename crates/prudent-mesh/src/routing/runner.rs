@@ -1397,7 +1397,7 @@ impl TreeRunner {
     ) -> Result<bool, crate::trust::TrustError> {
         let mut s = self.state.lock().await;
         claim
-            .check_time()
+            .check_interval()
             .map_err(|_| crate::trust::TrustError::PeerVcInvalid)?;
         if !admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics) {
             return Ok(false);

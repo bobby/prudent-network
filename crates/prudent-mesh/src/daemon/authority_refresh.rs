@@ -6,7 +6,7 @@ use prudent_admission::{
     transparency::{CheckpointHistoryError, CheckpointTileError, CheckpointTileSource},
     verifier::HttpsStatusProvider,
 };
-use prudent_core::clock::{Clock, DecisionTime};
+use prudent_core::clock::DecisionTimeSource;
 use tokio::{sync::broadcast, time::sleep};
 
 const STATUS_PERIOD: Duration = Duration::from_secs(15);
@@ -14,13 +14,13 @@ const STATUS_PERIOD: Duration = Duration::from_secs(15);
 pub(super) async fn run_checkpoint(
     source: CheckpointTileSource,
     interval: Duration,
-    clock: Arc<dyn Clock>,
+    clock: DecisionTimeSource,
     shutdown: broadcast::Receiver<()>,
 ) {
     let source = &source;
     let clock = &clock;
     periodically(interval, interval, shutdown, || async move {
-        match source.refresh(DecisionTime::new(Arc::clone(clock))).await {
+        match source.refresh(clock.decision()).await {
             Ok(head) => tracing::debug!(
                 tree_size = head.tree_size,
                 observed_at = head.observed_at,

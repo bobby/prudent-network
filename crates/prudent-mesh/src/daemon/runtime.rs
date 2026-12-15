@@ -995,7 +995,7 @@ pub struct AdmissionContext {
     /// Authority clock shared by negotiation and installed sessions.
     /// The daemon supplies a process-wide regression check. Tests can
     /// inject a controllable source per L26.
-    pub clock: Arc<dyn prudent_core::clock::Clock>,
+    pub clock: prudent_core::clock::DecisionTimeSource,
     /// Configured status source for polling and retiring inactive member
     /// connections. Online authoritative refresh remains #14.
     pub revocation_source: Option<RevocationSource>,
@@ -1223,7 +1223,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                 return Ok(());
             }
 
-            let time = prudent_core::clock::DecisionTime::new(admission.clock.clone());
+            let time = admission.clock.decision();
             let presentation = admission
                 .recipient_presentations
                 .get(&peer_thumb)
@@ -1283,7 +1283,7 @@ async fn handle_accepted_connection<T: crate::tun::TunDevice + 'static>(
                     return Err(CommitGateError::PolicyChanged);
                 }
                 if let Some(claim) = &verified_admission {
-                    claim.check_time().map_err(|_| CommitGateError::Time)?;
+                    claim.check_interval().map_err(|_| CommitGateError::Time)?;
                 }
                 Ok(())
             },
@@ -1615,7 +1615,7 @@ struct DirectoryDialValidity {
 
 impl DirectoryDialValidity {
     fn allows_dial(&self) -> bool {
-        if let Err(error) = self.validity.check() {
+        if let Err(error) = self.validity.check_interval() {
             if !self.unavailable.swap(true, Ordering::SeqCst) {
                 tracing::warn!(%error, "public bootstrap directory no longer permits new dials");
             }
@@ -2396,7 +2396,7 @@ pub async fn run_runtime<T: crate::tun::TunDevice + 'static>(
         context.revocation_source.clone().map(|source| {
             (
                 Arc::clone(&context.admitted_members),
-                Arc::clone(&context.clock),
+                context.clock.clone(),
                 source,
             )
         })
@@ -2584,20 +2584,20 @@ async fn revocation_poll_loop(
     admitted_members: AdmittedMemberRegistry,
     peers: Arc<QuicPeerLinks>,
     provider: Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-    clock: Arc<dyn prudent_core::clock::Clock>,
+    clock: prudent_core::clock::DecisionTimeSource,
     poll_interval: Duration,
     metrics: Arc<MeshMetrics>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     use prudent_admission::agents::{PollerConfig, RevocationPoller};
 
-    let (poller, _initial) = RevocationPoller::new(
+    let (poller, _initial) = RevocationPoller::with_time_source(
         provider,
         PollerConfig {
             interval: poll_interval,
             ..Default::default()
         },
-        Arc::clone(&clock),
+        clock.clone(),
     );
 
     let mut registered = HashMap::<_, Arc<_>>::new();
@@ -2610,7 +2610,7 @@ async fn revocation_poll_loop(
             biased;
             _ = shutdown_rx.recv() => return,
             _ = ticker.tick() => {
-                let time = prudent_core::clock::DecisionTime::new(clock.clone());
+                let time = clock.decision();
 
                 // Match each checked view to the physical owner under the
                 // admission lock. Source I/O runs after releasing both locks.

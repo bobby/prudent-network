@@ -62,8 +62,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::UnixListener;
 use zeroize::{Zeroize, Zeroizing};
 
-#[path = "time.rs"]
-mod authenticated_time;
+use prudent_admission::authenticated_time;
 #[path = "federation.rs"]
 mod federation;
 #[path = "reservations.rs"]
