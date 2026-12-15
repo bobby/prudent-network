@@ -45,8 +45,6 @@
 //! keepalive layered on top.
 
 use std::net::SocketAddr;
-#[cfg(feature = "admission-trust")]
-use std::sync::LazyLock;
 
 use bytes::Bytes;
 use quinn::{Connecting, Connection, Incoming};
@@ -62,21 +60,8 @@ use crate::trust::{negotiate_vc, TrustError, TrustMode, VcPresentation};
 #[cfg(feature = "admission-trust")]
 use prudent_admission::verifier::VerifiedClaim;
 
-/// Required scope used when [`TrustMode::Disaster`] runs `negotiate_vc`.
-///
-/// ADR-0065 ratifies `mesh.peer` as *the* required scope under disaster
-/// mode — same scope as `AdmissionGated`, by deliberate design. The
-/// cached-snapshot staleness window (`CachedSnapshot::MAX_AGE_MS = 30
-/// days`) is the security bound; the admission scope is not. Narrowing
-/// the scope would not tighten the staleness bound, only disenfranchise
-/// members during a partition — the opposite of disaster mode's purpose.
-///
-/// Lazily constructed once per process instead of per call.
 #[cfg(feature = "admission-trust")]
-static DISASTER_REQUIRED_SCOPE: LazyLock<prudent_core::capability::Scope> = LazyLock::new(|| {
-    prudent_core::capability::Scope::admission("mesh.peer")
-        .expect("mesh.peer is a valid admission scope")
-});
+use crate::trust::disaster::DISASTER_REQUIRED_SCOPE;
 
 use super::endpoint::PeerEndpoint;
 use super::error::QuicError;
@@ -536,13 +521,12 @@ impl PeerConnection {
                 verifier,
                 cached_snapshot,
             } => {
-                if !cached_snapshot
-                    .is_valid_at(time.now_ms().map_err(|_| TrustError::PeerVcInvalid)?)
+                if verifier.admission_audience().is_none()
+                    || !cached_snapshot
+                        .is_valid_at(time.now_ms().map_err(|_| TrustError::PeerVcInvalid)?)
                 {
                     return Err(TrustError::PeerVcInvalid);
                 }
-                // ADR-0065: `mesh.peer` is the required scope under disaster
-                // mode (not a fallback). See DISASTER_REQUIRED_SCOPE doc above.
                 let snapshot_deadline = cached_snapshot
                     .captured_at_ms
                     .checked_add(crate::trust::disaster::CachedSnapshot::MAX_AGE_MS)

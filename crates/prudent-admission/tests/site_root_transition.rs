@@ -824,6 +824,16 @@ mod admission_cutover {
         )
         .unwrap()
         .with_admission_audience(audience());
+        let fallback = verifier.with_evidence_sources(original_status.clone(), cache.clone());
+        assert!(fallback.preserves_authority_of(&verifier));
+        let without_lineage = Verifier::new(
+            verifier.trusted_roots().to_vec(),
+            original_status.clone(),
+            cache.clone(),
+            verifier.checkpoint_log_id(),
+        )
+        .with_admission_audience(audience());
+        assert!(!without_lineage.preserves_authority_of(&verifier));
         let direct = |envelope| {
             VerifierInput::new(
                 envelope,
@@ -838,6 +848,7 @@ mod admission_cutover {
         };
         assert!(discovery(&verifier, &old_companion).is_ok());
         assert!(discovery(&verifier, &new_companion).is_err());
+        assert!(fallback.verify(direct(old_member.clone())).is_ok());
         let earlier = verifier
             .verify(direct(old_member.clone()))
             .unwrap()
@@ -914,6 +925,10 @@ mod admission_cutover {
         ));
         assert!(matches!(
             verifier.verify(direct(old_member.clone())),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
+            fallback.verify(direct(old_member.clone())),
             Err(VerifierError::RootLineage(_))
         ));
         assert!(matches!(

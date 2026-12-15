@@ -50,9 +50,17 @@ use prudent_admission::transparency::ContentLogSubmitter;
 #[cfg(feature = "admission-trust")]
 use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
 #[cfg(feature = "admission-trust")]
-use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
+use prudent_admission::verifier::{InMemoryStatusProvider, Verifier};
 #[cfg(feature = "admission-trust")]
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+
+/// ADR-0065 selects the ordinary mesh peer scope during Disaster Mode.
+#[cfg(feature = "admission-trust")]
+pub(crate) static DISASTER_REQUIRED_SCOPE: LazyLock<prudent_core::capability::Scope> =
+    LazyLock::new(|| {
+        prudent_core::capability::Scope::admission("mesh.peer")
+            .expect("mesh.peer is a valid admission scope")
+    });
 
 /// Discriminated errors raised by the Disaster Mode entry path.
 ///
@@ -73,6 +81,13 @@ pub enum DisasterModeError {
         /// Configured cap ([`MAX_CACHED_STATUS_BUCKETS`]).
         max: usize,
     },
+
+    /// The fallback must have a deployment and preserve the live policy.
+    #[error("disaster verifier requires the approved deployment and current authority policy")]
+    AuthorityPolicyMismatch,
+    /// The cached checkpoint must belong to the live verifier's pinned log.
+    #[error("disaster snapshot checkpoint does not match the configured log")]
+    CheckpointLogMismatch,
 
     /// The supplied [`CachedSnapshot`] is older than
     /// [`CachedSnapshot::MAX_AGE_MS`] at `now_ms`. The verifier must not
@@ -188,7 +203,7 @@ impl CachedSnapshot {
     /// - An [`InMemoryStatusProvider`] seeded from `status_buckets`.
     /// - A separate [`MemorySTHCache`] seeded from `rekor_sth` with a fixed
     ///   snapshot freshness ceiling (ADR-0147).
-    /// - The supplied `trusted_roots` and `log_id`.
+    /// - The live verifier's deployment, root lineage, log and status age policy.
     ///
     /// Returns [`DisasterModeError::TooManyCachedBuckets`] when the
     /// snapshot carries more than [`MAX_CACHED_STATUS_BUCKETS`] entries
@@ -198,17 +213,18 @@ impl CachedSnapshot {
     /// [`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`]
     /// which performs both checks at the public boundary.
     #[cfg(feature = "admission-trust")]
-    pub fn build_verifier(
-        &self,
-        trusted_roots: Vec<TrustedRoot>,
-        log_id: LogId,
-    ) -> Result<Arc<Verifier>, DisasterModeError> {
+    pub fn build_verifier(&self, live: &Verifier) -> Result<Arc<Verifier>, DisasterModeError> {
         if self.status_buckets.len() > MAX_CACHED_STATUS_BUCKETS {
             return Err(DisasterModeError::TooManyCachedBuckets {
                 count: self.status_buckets.len(),
                 max: MAX_CACHED_STATUS_BUCKETS,
             });
         }
+
+        if live.admission_audience().is_none() {
+            return Err(DisasterModeError::AuthorityPolicyMismatch);
+        }
+        let log_id = live.checkpoint_log_id();
 
         let status = Arc::new(InMemoryStatusProvider::new());
         for b in &self.status_buckets {
@@ -217,13 +233,16 @@ impl CachedSnapshot {
 
         let sth_cache = Arc::new(MemorySTHCache::for_disaster_snapshot());
         if let Some(sth) = &self.rekor_sth {
+            if LogId(sth.log_id) != log_id {
+                return Err(DisasterModeError::CheckpointLogMismatch);
+            }
             // `advance` can only fail on a non-monotonic / same-size-root
             // conflict against a pre-existing entry. The cache was just
             // constructed empty, so the first advance cannot collide; the
             // `.expect` is a regression guard, not a runtime branch.
             sth_cache
                 .advance(
-                    &LogId(sth.log_id),
+                    &log_id,
                     SignedCheckpoint {
                         origin: "disaster-snapshot".into(),
                         tree_size: sth.tree_size,
@@ -234,12 +253,7 @@ impl CachedSnapshot {
                 )
                 .expect("freshly-constructed MemorySTHCache cannot reject first advance");
         }
-        Ok(Arc::new(Verifier::new(
-            trusted_roots,
-            status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-            sth_cache as Arc<dyn STHCache>,
-            log_id,
-        )))
+        Ok(Arc::new(live.with_evidence_sources(status, sth_cache)))
     }
 }
 
@@ -254,7 +268,8 @@ impl CachedSnapshot {
 #[cfg(feature = "admission-trust")]
 pub struct DisasterModeConfig {
     /// A `Verifier` pre-configured for disaster mode. Construct via
-    /// [`CachedSnapshot::build_verifier`] or supply a custom one.
+    /// [`CachedSnapshot::build_verifier`] using the live verifier. A custom
+    /// verifier must preserve the live endpoint's configured authority policy.
     ///
     /// This verifier is used for new QUIC connections (via
     /// `TrustMode::Disaster`) while disaster mode is active.

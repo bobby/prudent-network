@@ -1754,6 +1754,10 @@ impl TreeRunner {
     /// [`exit_disaster_mode_with_batch`] restores it exactly rather
     /// than blindly resetting to `TofuOpen`.
     ///
+    /// The fallback must have a deployment audience. On an admission-gated
+    /// endpoint it must retain the active authority policy and the endpoint
+    /// must already use the ordinary mesh peer scope.
+    ///
     /// When no endpoint handle is attached the runner still records the
     /// disaster state machine + the metric flip, and bumps
     /// `endpoint_trust_mode_switch_skipped_total` (L11) so a deployment
@@ -1773,7 +1777,9 @@ impl TreeRunner {
         config: crate::trust::disaster::DisasterModeConfig,
         now_ms: u64,
     ) -> Result<(), crate::trust::disaster::DisasterModeError> {
-        use crate::trust::disaster::{DisasterModeError, MAX_CACHED_STATUS_BUCKETS};
+        use crate::trust::disaster::{
+            DisasterModeError, DISASTER_REQUIRED_SCOPE, MAX_CACHED_STATUS_BUCKETS,
+        };
 
         if !config.cached_snapshot.is_valid_at(now_ms) {
             return Err(DisasterModeError::SnapshotExpired {
@@ -1800,15 +1806,27 @@ impl TreeRunner {
         if let Some(entered_at_ms) = s.disaster_entered_at_ms {
             return Err(DisasterModeError::AlreadyInDisasterMode { entered_at_ms });
         }
+        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
+        let prior = endpoint_swap.as_ref().map(|handle| handle.load_full());
+        let prior_verifier = match prior.as_deref() {
+            Some(crate::trust::TrustMode::AdmissionGated { required_scope, .. })
+                if required_scope != &*DISASTER_REQUIRED_SCOPE =>
+            {
+                return Err(DisasterModeError::AuthorityPolicyMismatch);
+            }
+            Some(crate::trust::TrustMode::AdmissionGated { verifier, .. })
+            | Some(crate::trust::TrustMode::Disaster { verifier, .. }) => Some(verifier),
+            _ => None,
+        };
+        if config.verifier.admission_audience().is_none()
+            || prior_verifier.is_some_and(|live| !config.verifier.preserves_authority_of(live))
+        {
+            return Err(DisasterModeError::AuthorityPolicyMismatch);
+        }
+
         s.disaster_entered_at_ms = Some(now_ms);
         s.disaster_batch_submitter = config.batch_submitter;
-
-        // Phase 3E (ADR-0063): swap the endpoint's TrustMode if a
-        // handle is attached. The prior mode is captured so
-        // exit_disaster_mode_with_batch restores it exactly.
-        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
-        if let Some(handle) = &endpoint_swap {
-            let prior = handle.load_full();
+        if let (Some(handle), Some(prior)) = (&endpoint_swap, prior) {
             s.pre_disaster_trust_mode = Some((*prior).clone());
             handle.store(Arc::new(disaster_mode));
         }

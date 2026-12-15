@@ -811,6 +811,12 @@ catalogue IDs for independently maintained bucket or sequence namespaces.
 Each bucket number occurs once at most. Admission still checks the applicable
 signed bucket, an authorized status reference and current bounded time.
 
+An explicit mesh transition to a cached verifier retains the approved
+Admission audience, trust anchors, Site-root lineage and checkpoint log pin.
+The cached verifier must enforce the live status age limit or a stricter one.
+The endpoint uses the ordinary peer scope in both modes. A mismatched fallback
+is rejected before the endpoint or the runner enters Disaster Mode.
+
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains
 gated by #63/#79/#80: the stock Ed25519 bucket's signed lifetime is at most 24

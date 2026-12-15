@@ -23,7 +23,7 @@
 
 #[path = "../../prudent-admission/tests/support/content.rs"]
 mod content_log;
-use prudent_admission::transparency::{ContentLogSubmitter, MemoryContentLog};
+use prudent_admission::transparency::{ContentLogSubmitter, MemoryContentLog, MemorySTHCache};
 use prudent_core::transparency::{CheckpointRef, LoggedEnvelope44};
 fn fixture_checkpoint() -> CheckpointRef {
     // Control-state tests without a presented credential need only a cached
@@ -38,11 +38,11 @@ use std::time::Duration;
 
 use prudent_admission::disaster::{build_batch, DisasterIssuer, InMemoryDisasterLog};
 use prudent_admission::transparency::LogId;
-use prudent_admission::verifier::{TrustedRoot, Verifier, VerifierInput};
+use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierInput};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{Clock, DecisionTime, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
-use prudent_core::credentials::{DidUri, MemberVC, StatusListRef};
+use prudent_core::credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef};
 use prudent_core::disaster::{
     officer_signing_input, DisasterAuthorization, DisasterOfficerSet, IssuanceTarget, Officer,
     OfficerSig,
@@ -68,6 +68,10 @@ const VALID_FROM: u64 = 1_700_000_000_000;
 const VALID_UNTIL: u64 = 1_900_000_000_000;
 const LOG_BYTE: u8 = 0xDD;
 const BUCKET_URL: &str = "https://issuer.example/status/0.cbor";
+
+fn audience() -> AdmissionAudience {
+    AdmissionAudience::new([0x31; 32]).unwrap()
+}
 
 fn log_id() -> LogId {
     LogId([LOG_BYTE; 32])
@@ -140,10 +144,12 @@ fn build_vc_envelope(
             .expect("URL within cap"),
     };
     let payload = vc.encode_payload();
+    let audience = audience();
+    let context = audience.context(prudent_core::codec::CosePurpose::MemberVc);
 
     let sig = prudent_core::codec::cose::HybridEnvelope44::sign(
         payload.to_vec(),
-        prudent_core::codec::CosePurpose::MemberVc,
+        context,
         &issuer.secrets.ed25519,
         &issuer.secrets.mldsa,
     )
@@ -155,7 +161,7 @@ fn build_vc_envelope(
             payload,
             signature: sig,
         },
-        prudent_core::codec::CosePurpose::MemberVc,
+        context,
         &issuer.keyset_bytes,
         log_id(),
     )
@@ -181,12 +187,21 @@ fn build_cached_snapshot(
     }
 }
 
+fn configured_verifier(issuer: &Party) -> Verifier {
+    Verifier::new(
+        vec![TrustedRoot {
+            site: issuer.did.clone(),
+            root_pubkeys: issuer.keyset_bytes.clone(),
+        }],
+        Arc::new(InMemoryStatusProvider::new()),
+        Arc::new(MemorySTHCache::new()),
+        log_id(),
+    )
+    .with_admission_audience(audience())
+}
+
 fn build_verifier_from_snapshot(issuer: &Party, snap: &CachedSnapshot) -> Arc<Verifier> {
-    let trusted_roots = vec![TrustedRoot {
-        site: issuer.did.clone(),
-        root_pubkeys: issuer.keyset_bytes.clone(),
-    }];
-    snap.build_verifier(trusted_roots, log_id())
+    snap.build_verifier(&configured_verifier(issuer))
         .expect("snapshot within caps")
 }
 
@@ -243,6 +258,22 @@ async fn cached_snapshot_cannot_extend_signed_bucket_expiry() {
             prudent_core::clock::FixedClock::new(NOW_MS).decision(),
         ))
         .expect("fresh signed status is accepted");
+    let age_limited = configured_verifier(&issuer)
+        .with_status_max_age(std::num::NonZeroU64::new(60_000).unwrap());
+    let limited_snapshot = snap.build_verifier(&age_limited).unwrap();
+    let at_age_limit = VerifierInput::new(
+        vc_envelope.clone(),
+        required_scope.clone(),
+        FixedClock::new(NOW_MS + 60_000).decision(),
+    );
+    assert!(disaster_verifier.verify(at_age_limit.clone()).is_ok());
+    assert!(matches!(
+        limited_snapshot.verify(at_age_limit),
+        Err(prudent_admission::verifier::VerifierError::DecisionTime(
+            prudent_core::clock::DecisionTimeError::Expired { valid_until, .. }
+        )) if valid_until == NOW_MS + 60_000
+    ));
+
     // A fresh-enough disaster checkpoint cannot renew an expired signed bucket.
     let at_25_days = NOW_MS + 25 * 24 * 60 * 60 * 1_000;
     let verifier_input = VerifierInput::new(
@@ -724,6 +755,17 @@ impl ContentLogSubmitter for FailingContentLogSubmitter {
     }
 }
 
+#[test]
+fn snapshot_rejects_a_foreign_checkpoint_log() {
+    let issuer = Party::from_seed(0xE0, "checkpoint-issuer.example");
+    let mut snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    snapshot.rekor_sth.as_mut().unwrap().log_id[31] ^= 1;
+    assert!(matches!(
+        snapshot.build_verifier(&configured_verifier(&issuer)),
+        Err(DisasterModeError::CheckpointLogMismatch)
+    ));
+}
+
 /// `build_verifier` rejects a snapshot with more than
 /// [`MAX_CACHED_STATUS_BUCKETS`] entries.
 #[test]
@@ -741,11 +783,9 @@ fn build_verifier_rejects_oversized_snapshot() {
         rekor_sth: None,
     };
 
-    let trusted_roots = vec![TrustedRoot {
-        site: issuer.did.clone(),
-        root_pubkeys: issuer.keyset_bytes.clone(),
-    }];
-    let result = snap.build_verifier(trusted_roots, log_id()).map(|_| ());
+    let result = snap
+        .build_verifier(&configured_verifier(&issuer))
+        .map(|_| ());
     let err = result.expect_err("must reject");
     match err {
         DisasterModeError::TooManyCachedBuckets { count, max } => {

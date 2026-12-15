@@ -645,8 +645,50 @@ impl Verifier {
         verifier
     }
 
-    pub(crate) fn admission_audience(&self) -> Option<&AdmissionAudience> {
+    /// The independently configured deployment for membership authority.
+    pub fn admission_audience(&self) -> Option<&AdmissionAudience> {
         self.audience.as_ref()
+    }
+
+    /// The configured checkpoint identity, independent of supplied receipts.
+    pub fn checkpoint_log_id(&self) -> LogId {
+        self.rekor_log_id
+    }
+
+    /// Use alternate evidence sources with the same configured authority.
+    /// Previously authenticated membership belongs to the original sources.
+    pub fn with_evidence_sources(
+        &self,
+        status_provider: Arc<dyn StatusBucketProvider>,
+        sth_cache: Arc<dyn STHCache>,
+    ) -> Self {
+        let mut verifier = self.clone();
+        verifier.status_provider = status_provider;
+        verifier.sth_cache = sth_cache;
+        verifier.policy_context = Arc::new(());
+        verifier
+    }
+
+    /// Check whether a replacement verifier retains the same deployment and
+    /// authority pins and enforces at least the current status age limit.
+    pub fn preserves_authority_of(&self, current: &Self) -> bool {
+        if self.audience != current.audience
+            || self.trusted_roots != current.trusted_roots
+            || self.rekor_log_id != current.rekor_log_id
+            || self.status_max_age_ms > current.status_max_age_ms
+        {
+            return false;
+        }
+        #[cfg(feature = "durable-status")]
+        match (&self.root_lineage, &current.root_lineage) {
+            (Some(candidate), Some(active)) => {
+                Arc::ptr_eq(&candidate.lineage, &active.lineage) && candidate.floor == active.floor
+            }
+            (None, None) => true,
+            _ => false,
+        }
+        #[cfg(not(feature = "durable-status"))]
+        true
     }
 
     /// Apply a stricter age limit measured from each status bucket's signed
