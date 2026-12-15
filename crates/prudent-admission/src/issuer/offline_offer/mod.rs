@@ -9,14 +9,14 @@
 //!
 //! # Surface
 //!
-//! - [`issuer::build_offer`] — sign an
+//! - [`issuer::build_offer_for_deployment`] — sign an
 //!   [`prudent_core::credentials::OfflineCredentialOffer`] payload
 //!   with the Site root Ed25519 signing key and return the
 //!   [`prudent_core::codec::cose_sign1::Ed25519Envelope`] ready for QR
 //!   rendering.
 //! - [`qr::encode_qr`] / [`qr::decode_qr`] — base64url-no-pad codec
 //!   for the envelope bytes.
-//! - [`validator::validate_offer`] — receiver-side offer verification
+//! - [`validator::validate_offer_for_deployment`] — receiver-side offer verification
 //!   followed by atomic redemption.
 //! - [`validator::ReplayCache`] + [`validator::InMemoryReplayCache`]
 //!   — single-use tracking of `offer_id` to defend against QR
@@ -24,15 +24,11 @@
 //!
 //! # Trust model
 //!
-//! The receiver must pin the issuing Site's Ed25519 root verifying
-//! key (the `KeySetBytes::ed25519` half of the four-key keyset).
-//! Validation requires both the pinned key AND the pinned DID
-//! string — a valid signature under the wrong DID is rejected with
-//! [`error::OfferError::IssuerDidMismatch`]. This bundles the
-//! caller's intent ("I want a credential from Site X") with the
-//! cryptographic check so a wallet that's been MITM'd to pin a
-//! different Site's key won't silently accept a different-Site
-//! credential.
+//! The receiver supplies its configured deployment verifier, exact issuing
+//! Site and full witnessed device thumbprint. The offer signature and the
+//! logged Member VC both bind that deployment. Check membership status,
+//! checkpoint evidence and the entire trusted time interval before recording
+//! a redemption.
 //!
 //! # Replay protection
 //!
@@ -68,11 +64,11 @@ fn logged_offer_member(
 }
 
 pub use error::OfferError;
-pub use issuer::{build_offer, build_offer_for_deployment};
+pub use issuer::build_offer_for_deployment;
 pub use qr::{decode_qr, encode_qr};
 #[cfg(feature = "durable-status")]
 pub use sqlite::{SqliteReplayCache, SqliteReplayCacheError, MAX_DURABLE_REDEEMED_OFFERS};
 pub use validator::{
-    validate_offer, validate_offer_for_deployment, validate_offer_with_time, InMemoryReplayCache,
-    ReplayCache, ReplayCacheError, ValidatedOffer, MAX_REDEEMED_OFFERS,
+    validate_offer_for_deployment, InMemoryReplayCache, ReplayCache, ReplayCacheError,
+    ValidatedOffer, MAX_REDEEMED_OFFERS,
 };

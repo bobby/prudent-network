@@ -564,32 +564,30 @@ OfflineCredentialOffer = {
   "v": 1,
   "type": "offline_credential_offer",
   "issuer_did": "did:web:site.example",
-  "credential": <pre-issued Member VC envelope bytes>,
+  "credential": <pre-issued logged Member VC carrier bytes>,
   "offer_id": <16-byte UUIDv7>,
   "expires_at": <epoch ms>
 }
 ```
 
-The receiver rejects an offer when `now > expires_at`. After checking the
-expected issuer and verifying the delivery signature, it atomically records
-the pair `(issuer_did, offer_id)` and returns the embedded credential for
-normal admission verification. The store permits only one successful
-redemption for that pair. Receivers that require this guarantee across
-processes or restart share a durable store with atomic claims. On a single
-host, the SDK's SQLite replay cache can supply that store under the
-`durable-status` feature. See ADR-0139 and ADR-0140.
+Use the full configured Admission audience as the COSE external binding.
+Before recording redemption, the receiver MUST authenticate the delivery
+signature, the logged Member VC for the same issuing Site and audience, and
+the full expected device thumbprint. Verify the credential against retained
+status and checkpoint policy. The receiver checks that its trusted time
+interval ends strictly before the offer and membership deadlines immediately
+before and after recording redemption.
 
-For an offline offer in a provisioned deployment, use the full Admission
-audience as the COSE external binding and put the logged Member VC carrier
-in `credential`. Before recording redemption, the receiver MUST authenticate
-that carrier for the same issuing Site and audience against its retained
-status and checkpoint policy, and check the full expected device thumbprint.
-The receiver checks the trusted time interval against the offer and membership
-deadlines immediately before and after recording redemption. A decision that
-expires after commit leaves the offer claimed. The Site allocates offer IDs
-uniquely across its deployments.
+The store atomically records `(issuer_did, offer_id)` and allows one
+successful redemption for that pair. A decision that expires after commit
+leaves the offer claimed. The Site allocates offer IDs uniquely across its
+deployments. Receivers that require single use across processes or restart
+share a durable store with atomic claims. On one host the SDK's SQLite
+replay cache can supply that store under the `durable-status` feature.
+See ADR-0139 and ADR-0140.
 
-The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
+The Site must know the witnessed device's full public keys before issuing
+the credential. Each device generates and retains its own private keys.
 
 ### 6.3 Member key generation requirements
 

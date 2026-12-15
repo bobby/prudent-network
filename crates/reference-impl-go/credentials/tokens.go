@@ -193,19 +193,20 @@ func (claim *OfflineOfferClaim) Encode() ([]byte, error) {
 	return appendText(appendText(wire, "issuer_did"), claim.Issuer), nil
 }
 
-// VerifyOfflineOffer checks the signed delivery claim. Redemption still
-// requires a replay check and separate validation of the embedded credential.
-func VerifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64) (*OfflineOfferClaim, error) {
-	return verifyOfflineOffer(wire, issuer, edPublic, now, nil)
-}
-
 // VerifyOfflineOfferForAudience checks the delivery signature against a
 // provisioned deployment. The credential and redemption require separate checks.
 func VerifyOfflineOfferForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*OfflineOfferClaim, error) {
 	if audience == ([32]byte{}) {
 		return nil, ErrMembershipPolicy
 	}
-	return verifyOfflineOffer(wire, issuer, edPublic, now, audience[:])
+	claim, err := verifyOfflineOffer(wire, issuer, edPublic, now, audience[:])
+	if err != nil {
+		return nil, err
+	}
+	if now >= claim.ExpiresAt {
+		return nil, ErrTime
+	}
+	return claim, nil
 }
 
 func verifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64, binding []byte) (*OfflineOfferClaim, error) {

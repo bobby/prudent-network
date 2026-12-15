@@ -65,10 +65,10 @@ using the independently retained store ID and fingerprint. A mismatch
 leaves redemption closed pending supervised recovery. A matching fingerprint
 does not establish fresh time or the embedded credential's authority.
 
-Use Rust `validate_offer_with_time` or Go `RedeemWithTime` to enforce the
-ADR-0141 bounded outage policy. Both require trustworthy interval time
-through release and reject an interval that reaches the offer's expiry.
-A claim that commits before a time failure remains spent even if the
-credential cannot be released. The returned credential still goes through
-ordinary admission. For a SQLite filesystem backup, close every database
+Use Rust `validate_offer_for_deployment` or Go `RedeemForDeploymentWithTime`
+to enforce the ADR-0141 bounded outage policy. Both authenticate the logged
+direct membership and expected device before committing. They require
+trustworthy interval time through release and reject an interval that reaches
+the offer's expiry. A claim that commits before a time failure remains spent
+even if the credential cannot be released. For a SQLite filesystem backup, close every database
 handle first so the main file includes committed WAL state.

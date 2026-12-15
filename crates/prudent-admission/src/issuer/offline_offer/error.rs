@@ -40,11 +40,6 @@ pub enum OfferError {
     #[error("offer issuer DID mismatch: expected {expected}, got {actual}")]
     IssuerDidMismatch { expected: String, actual: String },
 
-    /// `now > expires_at`. The offer expired before the receiver
-    /// presented it.
-    #[error("offer expired: now={now} > expires_at={expires_at}")]
-    Expired { now: u64, expires_at: u64 },
-
     /// Trusted interval time could not establish authority to redeem.
     #[error(transparent)]
     Time(#[from] prudent_core::clock::DecisionTimeError),
