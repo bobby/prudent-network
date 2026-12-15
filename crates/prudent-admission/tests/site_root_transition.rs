@@ -202,6 +202,22 @@ fn delivered_bundles_reject_duplicate_recovery_proofs_and_unregistered_fields() 
     );
 }
 
+fn time_bounds(lower: u64, upper: u64) -> prudent_core::clock::DecisionTime {
+    use prudent_core::clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Bounds(TimeInterval);
+
+    impl IntervalClock for Bounds {
+        fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+            Ok(self.0)
+        }
+    }
+
+    DecisionTime::from_interval_clock(Arc::new(Bounds(TimeInterval::new(lower, upper).unwrap())))
+}
+
 #[test]
 fn scheduled_and_recovery_proofs_verify_only_in_the_cutover_window() {
     for kind in [
@@ -219,6 +235,24 @@ fn scheduled_and_recovery_proofs_verify_only_in_the_cutover_window() {
         assert_eq!(verified.claim().kind, kind);
         assert_eq!(verified.claim().successor_epoch, 5);
         assert_eq!(verified.claim().event_id().unwrap(), verified.event_id());
+        let verify_at = |lower, upper| {
+            verify_site_root_transition(
+                &fixture.state,
+                &fixture.proofs,
+                &fixture.cache,
+                time_bounds(lower, upper),
+            )
+        };
+        assert!(matches!(
+            verify_at(CUTOVER - 1, CUTOVER + 1),
+            Err(SiteRootTransitionError::BeforeCutover)
+        ));
+        let verified_interval = verify_at(CUTOVER, CUTOVER + 1).unwrap();
+        assert_eq!(verified_interval.check_fresh().unwrap(), CUTOVER);
+        assert!(matches!(
+            verify_at(DEADLINE - 1, DEADLINE),
+            Err(SiteRootTransitionError::Time(_))
+        ));
         fixture.clock.set(DEADLINE);
         assert!(verified.check_fresh().is_err());
         assert!(matches!(
@@ -386,7 +420,11 @@ mod durable {
         assert_eq!(store.floor().unwrap(), baseline);
         assert_eq!(
             store
-                .verify_and_commit_bundle(&wire, &fixture.cache, fixture.clock.decision())
+                .verify_and_commit_bundle(
+                    &wire,
+                    &fixture.cache,
+                    time_bounds(CUTOVER, CUTOVER + 999)
+                )
                 .unwrap(),
             SiteRootLineageCommit::Accepted
         );
@@ -517,7 +555,7 @@ mod admission_cutover {
     };
     use prudent_core::{
         capability::{Scope, ScopeSet},
-        clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval},
+        clock::DecisionTime,
         codec::cose_sign1::Ed25519Envelope,
         credentials::{AdmissionAudience, MemberVC, StatusListRef, XSiteTC},
         identity::KeySetTyped,
@@ -677,14 +715,7 @@ mod admission_cutover {
     }
 
     fn bounded(upper: u64) -> DecisionTime {
-        #[derive(Debug)]
-        struct Bounds(u64);
-        impl IntervalClock for Bounds {
-            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
-                TimeInterval::new(CUTOVER, self.0)
-            }
-        }
-        DecisionTime::from_interval_clock(Arc::new(Bounds(upper)))
+        time_bounds(CUTOVER, upper)
     }
 
     #[tokio::test]

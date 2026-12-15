@@ -405,6 +405,33 @@ pub fn validate_config(path: &Path) -> Result<DaemonConfig, DaemonError> {
 // `keyset_from_secrets` moved to `prudent_core::identity::keyfile`
 // alongside the PKCS#8 I/O; re-exported below for API stability.
 
+/// Start the configured authority clock. One-shot commands keep the
+/// authenticated observation for their decision without running a poll loop.
+#[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+pub async fn configured_authority_clock(
+    cfg: &DaemonConfig,
+) -> Result<
+    (
+        prudent_core::clock::DecisionTimeSource,
+        Option<prudent_admission::authenticated_time::Poller>,
+    ),
+    DaemonError,
+> {
+    use prudent_admission::authenticated_time::Poller;
+    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
+
+    if let Some(config) = cfg.authenticated_time.clone() {
+        let poller = Poller::new(config)?;
+        poller.refresh().await?;
+        Ok((DecisionTimeSource::Interval(poller.clock()), Some(poller)))
+    } else {
+        Ok((
+            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock)))),
+            None,
+        ))
+    }
+}
+
 /// Daemon entry point for `prudent-meshd run`.
 ///
 /// Loads the config + keys + bootstrap list, builds the hybrid
@@ -444,28 +471,20 @@ pub async fn run_daemon(
     let secrets = load_keyset(&cfg.keys_dir)?;
     let keyset = keyset_from_secrets(&secrets);
 
-    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
-
-    let clock =
-        DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))));
+    #[cfg(not(feature = "admission-trust"))]
+    let clock = {
+        use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
+        DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))))
+    };
     #[cfg(feature = "admission-trust")]
-    let time_poller = cfg
-        .authenticated_time
-        .clone()
-        .map(prudent_admission::authenticated_time::Poller::new)
-        .transpose()?;
+    let (clock, time_poller) = configured_authority_clock(&cfg).await?;
     // JoinSet also cancels refresh if a later startup step fails.
     #[cfg(feature = "admission-trust")]
     let mut time_refresh = tokio::task::JoinSet::new();
     #[cfg(feature = "admission-trust")]
-    let clock = if let Some(poller) = time_poller {
-        poller.refresh().await?;
-        let source = DecisionTimeSource::Interval(poller.clock());
+    if let Some(poller) = time_poller {
         time_refresh.spawn(prudent_admission::authenticated_time::run(Some(poller)));
-        source
-    } else {
-        clock
-    };
+    }
     let authority = {
         let cfg = cfg.clone();
         let time = clock.decision();

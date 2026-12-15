@@ -10,10 +10,14 @@ use std::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use prudent_admission::{
     transparency::{CheckpointHistory, PinnedContentLog},
-    verifier::{AdmissionSnapshot, ADMISSION_SNAPSHOT_VERSION},
+    verifier::{AdmissionSnapshot, StatusHistory, StatusHistoryId, ADMISSION_SNAPSHOT_VERSION},
 };
 use prudent_core::clock::{Clock, SystemClock};
 use sha2::{Digest, Sha256};
+
+#[cfg(target_os = "linux")]
+#[path = "../../prudent-admission/tests/support/roughtime.rs"]
+mod roughtime;
 
 const ORIGIN: &str = "log.example/mesh";
 
@@ -47,13 +51,39 @@ fn fingerprint(config: &Path, extra: &[&str]) -> Output {
 
 #[test]
 fn cli_pins_the_seed_and_commits_only_proven_growth() {
+    exercise_checkpoint_history("", |_| {});
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checkpoint_commands_require_configured_authority_time() {
+    let servers = roughtime::TimeServers::start().await;
+    tokio::task::spawn_blocking(move || {
+        exercise_checkpoint_history(&servers.config(), |available| {
+            servers.set_available(available)
+        });
+    })
+    .await
+    .unwrap();
+}
+
+fn exercise_checkpoint_history(time_config: &str, time_available: impl Fn(bool)) {
     let dir = tempfile::tempdir().unwrap();
     let snapshot_path = dir.path().join("snapshot.cbor");
     let store = dir.path().join("checkpoint.sqlite");
     let config = dir.path().join("mesh.toml");
     let note_path = dir.path().join("checkpoint");
     let proof_path = dir.path().join("proof");
-    let (_, key) = prudent_core::identity::derive_keyset_from_seed([0x9c; 32]);
+    let (keys, key) = prudent_core::identity::derive_keyset_from_seed([0x9c; 32]);
+    let site_root = dir.path().join("root.cbor");
+    let site = prudent_core::credentials::DidUri::new("did:web:site.example").unwrap();
+    fs::write(
+        &site_root,
+        prudent_mesh::trust::SiteRootPubkey::new(site, (&keys).into()).encode(),
+    )
+    .unwrap();
+    let status_id = StatusHistoryId::new([0xaa; 32]).unwrap();
+    StatusHistory::initialize(&dir.path().join("status.sqlite"), status_id).unwrap();
     let name = signed_note::KeyName::new(ORIGIN.into()).unwrap();
     let verifier_key =
         signed_note::new_encoded_ed25519_verifier_key(&name, &key.ed25519.verifying_key());
@@ -79,13 +109,14 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
     fs::write(
         &config,
         format!(
-            "site_root_pubkey_path='root.cbor'\nbootstrap_list_path='bootstrap.cbor'\n\
+            "site_root_pubkey_path='{}'\nbootstrap_list_path='bootstrap.cbor'\n\
              member_vc_paths=[]\nadmission_snapshot_path='{}'\n\
              [status_history]\npath='{}/status.sqlite'\nid='{}'\n\
-             [checkpoint_history]\npath='{}'\norigin='{ORIGIN}'\nverifier_key='{verifier_key}'\n",
+             [checkpoint_history]\npath='{}'\norigin='{ORIGIN}'\nverifier_key='{verifier_key}'\n{time_config}",
+            site_root.display(),
             snapshot_path.display(),
             dir.path().display(),
-            "a".repeat(64),
+            status_id,
             store.display(),
         ),
     )
@@ -107,6 +138,14 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
 
     snapshot.log_id = pin.id().0;
     fs::write(&snapshot_path, snapshot.encode()).unwrap();
+    if !time_config.is_empty() {
+        time_available(false);
+        let rejected = init();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("authenticated time"));
+        assert!(!store.exists());
+        time_available(true);
+    }
     let result = init();
     assert!(
         result.status.success(),
@@ -154,6 +193,28 @@ fn cli_pins_the_seed_and_commits_only_proven_growth() {
     assert!(!advance().status.success());
     assert_eq!(history.current().unwrap().root_hash, seed);
     fs::write(&proof_path, sibling).unwrap();
+    if !time_config.is_empty() {
+        let original = history.current().unwrap();
+        time_available(false);
+        let rejected = advance();
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("authenticated time"));
+        assert_eq!(history.current().unwrap(), original);
+        let readable = fingerprint(&config, &[]);
+        assert!(readable.status.success());
+        assert_eq!(readable.stdout, seed_digest.stdout);
+        let readable_status = Command::new(env!("CARGO_BIN_EXE_prudent-meshd"))
+            .args(["status-history-fingerprint", "--config"])
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert!(
+            readable_status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&readable_status.stderr)
+        );
+        time_available(true);
+    }
     let result = advance();
     assert!(
         result.status.success(),

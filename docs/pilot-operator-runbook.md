@@ -253,6 +253,12 @@ use the authenticated interval. During a time-source outage the receiver can
 use its current holdover until its original time or uncertainty limit. An
 expired holdover stops new admission and ends time-bound sessions.
 
+Checkpoint initialization, checkpoint advancement, and Site-root cutover use
+the receiver's configured time policy. During source loss, use the history
+fingerprint and inspection commands to compare retained state with the
+independently saved floor. These reads remain available while fresh time is
+unavailable.
+
 1. Record a successful baseline on both sites. Disconnect the approved
    uplinks and cellular fallback while leaving local infrastructure powered.
    Test local delivery after a relay and endpoint restart. Record the status of

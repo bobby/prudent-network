@@ -85,9 +85,13 @@ pub fn initialize(
     config: &CheckpointHistoryConfig,
     note: &Path,
     observed_at_seconds: u64,
+    time: DecisionTime,
 ) -> Result<(), DaemonError> {
     let pin = config.pin()?;
     let note = read_bounded(note, MAX_CHECKPOINT_BYTES)?;
+    if observed_at_seconds > time.interval()?.earliest_ms() / 1_000 {
+        return Err(DaemonError::CheckpointObservationInFuture);
+    }
     CheckpointHistory::initialize(&config.path, &pin, &note, observed_at_seconds)
         .map_err(|source| store_error(config, source))
 }
