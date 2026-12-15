@@ -1729,10 +1729,10 @@ impl TreeRunner {
 
     /// Enter Disaster Mode with a full [`crate::trust::disaster::DisasterModeConfig`].
     ///
-    /// Validates the supplied snapshot at the public boundary:
-    /// - Snapshot age: rejects with
-    ///   [`DisasterModeError::SnapshotExpired`] if
-    ///   `!config.cached_snapshot.is_valid_at(now_ms)` (30-day window per
+    /// Validates the approved outage window at the public boundary:
+    /// - Window age: rejects with
+    ///   [`DisasterModeError::WindowExpired`] if
+    ///   `!config.disaster_window.is_valid_at(now_ms)` (30-day window per
     ///   `ADMISSION.md §14`).
     /// - Re-entry: rejects with
     ///   [`DisasterModeError::AlreadyInDisasterMode`] if the runner is
@@ -1742,7 +1742,7 @@ impl TreeRunner {
     /// [`exit_disaster_mode_with_batch`] and — if an endpoint trust-mode
     /// handle has been attached via [`attach_endpoint_trust_mode`] —
     /// atomically publishes
-    /// `TrustMode::Disaster { verifier: config.verifier, cached_snapshot: config.cached_snapshot.clone() }`
+    /// `TrustMode::Disaster { verifier: config.verifier, disaster_window: config.disaster_window }`
     /// to the endpoint (Phase 3E, ADR-0063). The next
     /// [`crate::quic::transport::PeerConnection::vc_negotiate`] call
     /// loads the disaster verifier lock-free. The prior `TrustMode` is
@@ -1750,8 +1750,8 @@ impl TreeRunner {
     /// [`exit_disaster_mode_with_batch`] restores it exactly rather
     /// than blindly resetting to `TofuOpen`.
     ///
-    /// The fallback must have a deployment audience and use retained status. On an admission-gated
-    /// endpoint it must retain the active authority policy and the endpoint
+    /// The fallback must have a deployment audience and use retained evidence.
+    /// On an admission-gated endpoint it must retain the active authority policy and the endpoint
     /// must already use the ordinary mesh peer scope.
     ///
     /// When no endpoint handle is attached the runner still records the
@@ -1764,7 +1764,7 @@ impl TreeRunner {
     ///
     /// [`attach_endpoint_trust_mode`]: TreeRunner::attach_endpoint_trust_mode
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
-    /// [`DisasterModeError::SnapshotExpired`]: crate::trust::disaster::DisasterModeError::SnapshotExpired
+    /// [`DisasterModeError::WindowExpired`]: crate::trust::disaster::DisasterModeError::WindowExpired
     /// [`DisasterModeError::AlreadyInDisasterMode`]: crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode
     #[cfg(feature = "admission-trust")]
     pub async fn enter_disaster_mode_with_config(
@@ -1774,17 +1774,15 @@ impl TreeRunner {
     ) -> Result<(), crate::trust::disaster::DisasterModeError> {
         use crate::trust::disaster::{DisasterModeError, DISASTER_REQUIRED_SCOPE};
 
-        if !config.cached_snapshot.is_valid_at(now_ms) {
-            return Err(DisasterModeError::SnapshotExpired {
-                age_ms: config.cached_snapshot.age_ms(now_ms),
-                max_age_ms: crate::trust::disaster::CachedSnapshot::MAX_AGE_MS,
+        if !config.disaster_window.is_valid_at(now_ms) {
+            return Err(DisasterModeError::WindowExpired {
+                age_ms: config.disaster_window.age_ms(now_ms),
+                max_age_ms: crate::trust::disaster::DisasterWindow::MAX_AGE_MS,
             });
         }
-        // Build the Disaster TrustMode value before taking the state
-        // lock so the (rare) clone work stays off the critical section.
         let disaster_mode = crate::trust::TrustMode::Disaster {
             verifier: Arc::clone(&config.verifier),
-            cached_snapshot: config.cached_snapshot.clone(),
+            disaster_window: config.disaster_window,
         };
 
         let mut s = self.state.lock().await;
@@ -1804,7 +1802,7 @@ impl TreeRunner {
             _ => None,
         };
         if config.verifier.admission_audience().is_none()
-            || !config.verifier.uses_retained_status()
+            || !config.verifier.is_disaster_mode()
             || prior_verifier.is_some_and(|live| !config.verifier.preserves_authority_of(live))
         {
             return Err(DisasterModeError::AuthorityPolicyMismatch);

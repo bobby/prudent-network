@@ -428,7 +428,7 @@ Goal: admission + routing together; Sybil resistance becomes a property of the i
 - **Gate met:** `v2_admin_wins_over_sybil` — lex-MAX admin defeats 4 Sybil lex-min nodes; `v1_sybil_wins_lex_min` confirms V1 behavior unaffected; 4 new unit tests including regression guard for the `handle_tick` convergence bug.
 
 **3D — Disaster Mode integrated path** ✅ (ADR-0062, this commit)
-- `CachedSnapshot` (status-list buckets + Rekor STH) with 30-day validity window + `build_verifier()` that flips `MemorySTHCache` into disaster mode for QUIC VC verification.
+- Explicit `DisasterWindow` for QUIC VC verification, using retained authenticated status and checkpoint history per ADR-0147.
 - `DisasterModeConfig` (`admission-trust` feature-gated) carries pre-built verifier + optional `BatchSubmitter` for retroactive Rekor ingestion.
 - `TreeRunner` gains `enter_disaster_mode` / `exit_disaster_mode` (unconditional) and `enter_disaster_mode_with_config` / `exit_disaster_mode_with_batch` (feature-gated). On `exit_disaster_mode_with_batch`, runner calls `BatchSubmitter::submit(envelope)` and bumps `retroactive_ingestions_completed`.
 - QUIC `PeerEndpoint` trust mode switch deferred to Phase 3E (closed by ADR-0063).

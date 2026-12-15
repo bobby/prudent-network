@@ -222,12 +222,22 @@ pub(crate) fn verify_receipt_at(
     proof: &ContentInclusion,
     now_secs: u64,
 ) -> Result<u64, ContentLogError> {
-    let deadline = cache
-        .receipt_deadline(&log, &proof.checkpoint, now_secs)
-        .map_err(|error| match error {
-            RekorError::Proof(error) => ContentLogError::Proof(error),
-            error => ContentLogError::Rekor(error),
-        })?;
+    verify_receipt_against(
+        cache.receipt_deadline(&log, &proof.checkpoint, now_secs),
+        leaf,
+        proof,
+    )
+}
+
+pub(crate) fn verify_receipt_against(
+    deadline: Result<u64, RekorError>,
+    leaf: &[u8; 32],
+    proof: &ContentInclusion,
+) -> Result<u64, ContentLogError> {
+    let deadline = deadline.map_err(|error| match error {
+        RekorError::Proof(error) => ContentLogError::Proof(error),
+        error => ContentLogError::Rekor(error),
+    })?;
     verify_content_math(leaf, proof)?;
     Ok(deadline)
 }

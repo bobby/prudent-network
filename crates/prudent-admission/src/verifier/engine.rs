@@ -38,7 +38,10 @@ use super::{HttpsStatusProvider, ObservedStatusBuckets};
 use crate::discovery::{
     publication::bundle_matches, BundleFetcher, DiscoveryError, PublicationCache,
 };
-use crate::transparency::{content::verify_receipt_at, ContentLogError, LogId, STHCache};
+use crate::transparency::{
+    content::{verify_receipt_against, verify_receipt_at},
+    ContentLogError, LogId, STHCache,
+};
 #[cfg(feature = "durable-status")]
 use std::sync::Mutex;
 
@@ -375,7 +378,7 @@ pub struct Verifier {
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
     status_max_age_ms: u64,
-    retained_status_only: bool,
+    disaster_mode: bool,
     sth_cache: Arc<dyn STHCache>,
     rekor_log_id: LogId,
     #[cfg(feature = "durable-status")]
@@ -384,6 +387,7 @@ pub struct Verifier {
 
 enum ReceiptPolicy<'a> {
     Cached(&'a dyn STHCache),
+    Disaster(&'a dyn STHCache),
     #[cfg(all(feature = "durable-status", not(madsim)))]
     Collect(&'a mut Vec<CheckpointRef>),
 }
@@ -426,10 +430,17 @@ impl ReceiptChecks<'_> {
                 proof,
                 self.time.interval()?.earliest_ms() / 1000,
             )
-            .map_err(|error| match error {
-                ContentLogError::Rekor(error) => VerifierError::Rekor(error),
-                error => VerifierError::ContentLog(error),
-            }),
+            .map_err(Self::receipt_error),
+            ReceiptPolicy::Disaster(cache) => verify_receipt_against(
+                cache.disaster_receipt_deadline(
+                    &self.log,
+                    &proof.checkpoint,
+                    self.time.interval()?.earliest_ms() / 1000,
+                ),
+                &leaf,
+                proof,
+            )
+            .map_err(Self::receipt_error),
             #[cfg(all(feature = "durable-status", not(madsim)))]
             ReceiptPolicy::Collect(refs) => {
                 crate::transparency::content::verify_content_math(&leaf, proof)?;
@@ -439,6 +450,12 @@ impl ReceiptChecks<'_> {
                 // Only the later real cache checks determine receipt authority.
                 Ok(u64::MAX)
             }
+        }
+    }
+    fn receipt_error(error: ContentLogError) -> VerifierError {
+        match error {
+            ContentLogError::Rekor(error) => VerifierError::Rekor(error),
+            error => VerifierError::ContentLog(error),
         }
     }
 }
@@ -630,7 +647,7 @@ impl Verifier {
             trusted_roots,
             status_provider,
             status_max_age_ms: u64::MAX,
-            retained_status_only: false,
+            disaster_mode: false,
             sth_cache,
             rekor_log_id,
             #[cfg(feature = "durable-status")]
@@ -657,29 +674,29 @@ impl Verifier {
         self.rekor_log_id
     }
 
-    /// Read the existing authenticated status history without consulting its
-    /// source. Earlier decisions belong to the original verifier instance.
-    pub fn with_retained_status(&self, sth_cache: Arc<dyn STHCache>) -> Self {
+    /// Retain the configured authority sources and select local Disaster Mode
+    /// lookups. Earlier decisions belong to the original verifier instance.
+    pub fn for_disaster_mode(&self) -> Self {
         let mut verifier = self.clone();
-        verifier.sth_cache = sth_cache;
-        verifier.retained_status_only = true;
+        verifier.disaster_mode = true;
         verifier.policy_context = Arc::new(());
         verifier
     }
 
-    /// Whether verification reads status exclusively from retained local history.
-    pub fn uses_retained_status(&self) -> bool {
-        self.retained_status_only
+    /// Whether this verifier has been explicitly selected for Disaster Mode.
+    pub fn is_disaster_mode(&self) -> bool {
+        self.disaster_mode
     }
 
     /// Check whether a replacement verifier retains the deployment, authority
-    /// pins and status provider and enforces the current status age limit or
-    /// a stricter limit.
+    /// pins and both evidence sources and enforces the current status age
+    /// limit or a stricter limit.
     pub fn preserves_authority_of(&self, current: &Self) -> bool {
         if self.audience != current.audience
             || self.trusted_roots != current.trusted_roots
             || self.rekor_log_id != current.rekor_log_id
             || !Arc::ptr_eq(&self.status_provider, &current.status_provider)
+            || !Arc::ptr_eq(&self.sth_cache, &current.sth_cache)
             || self.status_max_age_ms > current.status_max_age_ms
         {
             return false;
@@ -959,11 +976,13 @@ impl Verifier {
         evidence: &MembershipEvidence,
         time: DecisionTime,
     ) -> Result<AuthenticatedMembership, VerifierError> {
-        self.authenticate_member_with_receipts(
-            evidence,
-            time,
-            ReceiptPolicy::Cached(self.sth_cache.as_ref()),
-        )
+        let cache = self.sth_cache.as_ref();
+        let receipts = if self.disaster_mode {
+            ReceiptPolicy::Disaster(cache)
+        } else {
+            ReceiptPolicy::Cached(cache)
+        };
+        self.authenticate_member_with_receipts(evidence, time, receipts)
     }
 
     fn authenticate_signed_membership(
@@ -1128,7 +1147,7 @@ impl Verifier {
         // Step 6: status bucket check.
         let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone())
             .with_max_age(self.status_max_age_ms)
-            .retained_only(self.retained_status_only);
+            .retained_only(self.disaster_mode);
         let revoked = statuses
             .is_revoked(&claim.issuer, &claim.status_list_ref)
             .map_err(|error| match error {

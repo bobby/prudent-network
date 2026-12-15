@@ -821,7 +821,11 @@ During mesh Disaster Mode, the same authenticated status history supplies
 current buckets and retained withdrawals without fetching from a publisher.
 Each decision requires a local observation for every applicable reference.
 A later authenticated withdrawal in that history applies to new decisions
-even when the verifier entered Disaster Mode before the withdrawal arrived.
+even when the verifier entered Disaster Mode before the withdrawal arrived. The explicit
+disaster lookup checks the exact receipt against the current authenticated
+checkpoint head and retained ancestry. It measures the disaster freshness
+window from the original observation and leaves ordinary checkpoint freshness
+policy in force for other verifiers.
 
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains

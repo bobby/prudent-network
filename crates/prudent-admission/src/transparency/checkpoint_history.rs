@@ -10,7 +10,7 @@ use sigstore_merkle::verify_consistency_proof;
 use sigstore_types::Sha256Hash;
 
 use super::{
-    cache::{checkpoint_window, observation_advances, NOMINAL_TTL_SECS},
+    cache::{checkpoint_window, observation_advances, DISASTER_TTL_SECS, NOMINAL_TTL_SECS},
     proof::{check_checkpoint_matches, MAX_CHECKPOINT_BYTES},
     verify_signed_checkpoint, CacheStats, LogId, PinnedContentLog, ProofError, RekorError,
     STHCache, STHError, STHLookup, SignedCheckpoint,
@@ -176,6 +176,7 @@ impl CheckpointHistory {
         &self,
         requested: &CheckpointRef,
         now_secs: u64,
+        ttl_secs: u64,
     ) -> Result<u64, CheckpointHistoryError> {
         let store = self
             .store
@@ -187,8 +188,7 @@ impl CheckpointHistory {
         // The signed head and links must come from the same SQLite snapshot.
         let tx = store.connection.unchecked_transaction()?;
         let head = read(&tx, &self.pin)?;
-        let (head, deadline) =
-            checkpoint_window(head, now_secs, NOMINAL_TTL_SECS).require_fresh()?;
+        let (head, deadline) = checkpoint_window(head, now_secs, ttl_secs).require_fresh()?;
         let mut proven = reference(&head);
         if requested.tree_size < proven.tree_size {
             proven = verify_ancestry(&tx, proven, requested.tree_size, |_, _| {})?;
@@ -197,6 +197,26 @@ impl CheckpointHistory {
             .map_err(RekorError::from)?;
         tx.commit()?;
         Ok(deadline)
+    }
+
+    fn retained_receipt_deadline(
+        &self,
+        log: &LogId,
+        requested: &CheckpointRef,
+        now_secs: u64,
+        ttl_secs: u64,
+    ) -> Result<u64, RekorError> {
+        if *log != self.pin.id() {
+            return Err(RekorError::NoCachedSTH);
+        }
+        self.read_receipt(requested, now_secs, ttl_secs)
+            .map_err(|error| match error {
+                CheckpointHistoryError::Receipt(error) => error,
+                error => {
+                    tracing::error!(%error, "could not authenticate the retained checkpoint chain");
+                    RekorError::STHUnavailable
+                }
+            })
     }
 
     /// Verify a signed observation and its append-only path to the current
@@ -279,17 +299,16 @@ impl STHCache for CheckpointHistory {
         requested: &CheckpointRef,
         now_secs: u64,
     ) -> Result<u64, RekorError> {
-        if *log != self.pin.id() {
-            return Err(RekorError::NoCachedSTH);
-        }
-        self.read_receipt(requested, now_secs)
-            .map_err(|error| match error {
-                CheckpointHistoryError::Receipt(error) => error,
-                error => {
-                    tracing::error!(%error, "could not authenticate the retained checkpoint chain");
-                    RekorError::STHUnavailable
-                }
-            })
+        self.retained_receipt_deadline(log, requested, now_secs, NOMINAL_TTL_SECS)
+    }
+
+    fn disaster_receipt_deadline(
+        &self,
+        log: &LogId,
+        requested: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        self.retained_receipt_deadline(log, requested, now_secs, DISASTER_TTL_SECS)
     }
 
     fn advance(&self, _log: &LogId, _new: SignedCheckpoint) -> Result<(), STHError> {
@@ -299,7 +318,6 @@ impl STHCache for CheckpointHistory {
     fn cache_stats(&self) -> CacheStats {
         CacheStats {
             entries: usize::from(self.current().is_ok()),
-            disaster_mode: false,
         }
     }
 }
@@ -698,6 +716,26 @@ mod tests {
             Err(RekorError::STHStale)
         ));
 
+        let disaster_expiry = NOW + 1 + DISASTER_TTL_SECS;
+        assert_eq!(
+            history
+                .disaster_receipt_deadline(&pin.id(), &retained, expiry)
+                .unwrap(),
+            disaster_expiry * 1_000
+        );
+        assert!(matches!(
+            history.disaster_receipt_deadline(&pin.id(), &first, expiry),
+            Err(RekorError::Proof(ProofError::CheckpointSizeMismatch { .. }))
+        ));
+        assert!(matches!(
+            history.disaster_receipt_deadline(&pin.id(), &wrong, expiry),
+            Err(RekorError::Proof(ProofError::CheckpointRootMismatch { .. }))
+        ));
+        assert!(matches!(
+            history.disaster_receipt_deadline(&pin.id(), &retained, disaster_expiry),
+            Err(RekorError::STHStale)
+        ));
+
         let disk = open_database(&path).unwrap();
         assert_eq!(
             disk.query_row(
@@ -715,6 +753,10 @@ mod tests {
         .unwrap();
         assert!(matches!(
             history.receipt_deadline(&pin.id(), &retained, NOW + 1),
+            Err(RekorError::STHUnavailable)
+        ));
+        assert!(matches!(
+            history.disaster_receipt_deadline(&pin.id(), &retained, expiry),
             Err(RekorError::STHUnavailable)
         ));
         assert!(matches!(

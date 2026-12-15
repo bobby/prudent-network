@@ -824,7 +824,7 @@ mod admission_cutover {
         )
         .unwrap()
         .with_admission_audience(audience());
-        let fallback = verifier.with_retained_status(cache.clone());
+        let fallback = verifier.for_disaster_mode();
         assert!(fallback.preserves_authority_of(&verifier));
         let without_lineage = Verifier::new(
             verifier.trusted_roots().to_vec(),

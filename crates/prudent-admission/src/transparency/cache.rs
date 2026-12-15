@@ -114,7 +114,6 @@ pub enum STHError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CacheStats {
     pub entries: usize,
-    pub disaster_mode: bool,
 }
 
 /// Result of an [`STHCache::lookup`] call.
@@ -209,6 +208,18 @@ pub trait STHCache: Send + Sync {
         Ok(deadline)
     }
 
+    /// Check a receipt during explicitly selected Disaster Mode. Cache
+    /// implementations may apply the disaster window to the original
+    /// observation while retaining their usual authenticated ancestry checks.
+    fn disaster_receipt_deadline(
+        &self,
+        log: &LogId,
+        reference: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        self.receipt_deadline(log, reference, now_secs)
+    }
+
     /// Point-query convenience over [`STHCache::lookup`].
     ///
     /// Returns the cached STH only when it is fresh against the active
@@ -247,26 +258,22 @@ pub trait STHCache: Send + Sync {
 #[derive(Debug)]
 pub struct MemorySTHCache {
     inner: Mutex<HashMap<LogId, SignedCheckpoint>>,
-    ttl_secs: u64,
 }
 
 impl MemorySTHCache {
     /// Construct a cache with the nominal freshness window.
     pub fn new() -> Self {
-        Self::with_ttl(NOMINAL_TTL_SECS)
-    }
-
-    /// Construct a separate cache for an explicitly selected mesh snapshot.
-    /// The caller must independently authorize and enforce its snapshot policy.
-    pub fn for_disaster_snapshot() -> Self {
-        Self::with_ttl(DISASTER_TTL_SECS)
-    }
-
-    fn with_ttl(ttl_secs: u64) -> Self {
         Self {
             inner: Mutex::new(HashMap::new()),
-            ttl_secs,
         }
+    }
+
+    fn lookup_with_window(&self, log: &LogId, now_secs: u64, ttl_secs: u64) -> STHLookup {
+        let guard = self.inner.lock().expect("STH cache mutex poisoned");
+        let Some(entry) = guard.get(log) else {
+            return STHLookup::Missing;
+        };
+        checkpoint_window(entry.clone(), now_secs, ttl_secs)
     }
 }
 
@@ -305,11 +312,20 @@ pub(crate) fn observation_advances(
 
 impl STHCache for MemorySTHCache {
     fn lookup(&self, log: &LogId, now_secs: u64) -> STHLookup {
-        let guard = self.inner.lock().expect("STH cache mutex poisoned");
-        let Some(entry) = guard.get(log) else {
-            return STHLookup::Missing;
-        };
-        checkpoint_window(entry.clone(), now_secs, self.ttl_secs)
+        self.lookup_with_window(log, now_secs, NOMINAL_TTL_SECS)
+    }
+
+    fn disaster_receipt_deadline(
+        &self,
+        log: &LogId,
+        reference: &CheckpointRef,
+        now_secs: u64,
+    ) -> Result<u64, RekorError> {
+        let (head, deadline) = self
+            .lookup_with_window(log, now_secs, DISASTER_TTL_SECS)
+            .require_fresh()?;
+        check_checkpoint_matches(reference, head.tree_size, &head.root_hash)?;
+        Ok(deadline)
     }
 
     fn advance(&self, log: &LogId, new: SignedCheckpoint) -> Result<(), STHError> {
@@ -327,7 +343,6 @@ impl STHCache for MemorySTHCache {
         let guard = self.inner.lock().expect("STH cache mutex poisoned");
         CacheStats {
             entries: guard.len(),
-            disaster_mode: self.ttl_secs == DISASTER_TTL_SECS,
         }
     }
 }
@@ -450,37 +465,40 @@ mod tests {
     }
 
     #[test]
-    fn separate_snapshot_cache_has_its_own_fixed_window() {
-        let normal = MemorySTHCache::new();
-        let snapshot = MemorySTHCache::for_disaster_snapshot();
+    fn disaster_receipt_lookup_preserves_nominal_freshness_and_exact_root() {
+        let cache = MemorySTHCache::new();
         let checkpoint = sth(5, 0x11, 0);
-        normal.advance(&LOG, checkpoint.clone()).unwrap();
-        snapshot.advance(&LOG, checkpoint).unwrap();
-        assert!(normal.latest(&LOG, NOMINAL_TTL_SECS).is_none());
-        assert!(snapshot.latest(&LOG, NOMINAL_TTL_SECS).is_some());
-        assert!(snapshot.latest(&LOG, DISASTER_TTL_SECS - 1).is_some());
-        assert!(snapshot.latest(&LOG, DISASTER_TTL_SECS).is_none());
-        assert!(snapshot.cache_stats().disaster_mode);
+        let reference = CheckpointRef {
+            tree_size: 5,
+            root_hash: checkpoint.root_hash,
+        };
+        cache.advance(&LOG, checkpoint).unwrap();
+        assert_eq!(
+            cache
+                .disaster_receipt_deadline(&LOG, &reference, DISASTER_TTL_SECS - 1)
+                .unwrap(),
+            DISASTER_TTL_SECS * 1000
+        );
+        assert!(matches!(
+            cache.disaster_receipt_deadline(&LOG, &reference, DISASTER_TTL_SECS),
+            Err(RekorError::STHStale)
+        ));
+        let other = CheckpointRef {
+            tree_size: 5,
+            root_hash: [0x22; 32],
+        };
+        assert!(cache
+            .disaster_receipt_deadline(&LOG, &other, NOMINAL_TTL_SECS)
+            .is_err());
+        assert_eq!(cache.lookup(&LOG, NOMINAL_TTL_SECS), STHLookup::Stale);
     }
 
     #[test]
     fn cache_stats_reports_entries() {
         let c = MemorySTHCache::new();
-        assert_eq!(
-            c.cache_stats(),
-            CacheStats {
-                entries: 0,
-                disaster_mode: false
-            }
-        );
+        assert_eq!(c.cache_stats(), CacheStats { entries: 0 });
         c.advance(&LOG, sth(5, 0x11, 0)).unwrap();
-        assert_eq!(
-            c.cache_stats(),
-            CacheStats {
-                entries: 1,
-                disaster_mode: false
-            }
-        );
+        assert_eq!(c.cache_stats(), CacheStats { entries: 1 });
     }
 
     #[test]

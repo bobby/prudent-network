@@ -519,18 +519,19 @@ impl PeerConnection {
             }
             TrustMode::Disaster {
                 verifier,
-                cached_snapshot,
+                disaster_window,
             } => {
+                let now = time.interval().map_err(|_| TrustError::PeerVcInvalid)?;
                 if verifier.admission_audience().is_none()
-                    || !verifier.uses_retained_status()
-                    || !cached_snapshot
-                        .is_valid_at(time.now_ms().map_err(|_| TrustError::PeerVcInvalid)?)
+                    || !verifier.is_disaster_mode()
+                    || !disaster_window.is_valid_at(now.earliest_ms())
+                    || !disaster_window.is_valid_at(now.latest_ms())
                 {
                     return Err(TrustError::PeerVcInvalid);
                 }
-                let snapshot_deadline = cached_snapshot
-                    .captured_at_ms
-                    .checked_add(crate::trust::disaster::CachedSnapshot::MAX_AGE_MS)
+                let window_deadline = disaster_window
+                    .opened_at_ms
+                    .checked_add(crate::trust::disaster::DisasterWindow::MAX_AGE_MS)
                     .ok_or(TrustError::PeerVcInvalid)?;
                 let claim = negotiate_vc(
                     &self.connection,
@@ -542,7 +543,7 @@ impl PeerConnection {
                 )
                 .await?;
                 claim
-                    .restrict_valid_until(snapshot_deadline)
+                    .restrict_valid_until(window_deadline)
                     .map_err(|_| TrustError::PeerVcInvalid)
             }
         }

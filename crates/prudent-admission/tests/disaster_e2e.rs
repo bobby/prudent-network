@@ -281,8 +281,7 @@ fn happy_path_round_issuance_batch_and_verify() {
         log_id,
     );
 
-    // Cache starts in normal mode.
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = round_open_envelope(&*log);
@@ -300,7 +299,7 @@ fn happy_path_round_issuance_batch_and_verify() {
     );
     assert_eq!(claim.issuer, site_did);
 
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 
     // Chain verifies end-to-end too — defensive cross-check that the
     // issuer signed every entry correctly.
@@ -1250,7 +1249,7 @@ fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
         matches!(err, VerifierError::DisasterOfficerSetSigFailed(_)),
         "expected officer-set sig failure; got {err:?}"
     );
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
@@ -1315,7 +1314,7 @@ fn verifier_rejects_round_open_with_wrong_round_id() {
         err,
         VerifierError::DisasterRoundOpenInvalid { .. }
     ));
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
@@ -1369,7 +1368,7 @@ fn verifier_rejects_authorization_missing_inline_site_root_sig() {
         matches!(err, VerifierError::DisasterSiteRootSigFailed(_)),
         "expected site_root_sig failure; got {err:?}"
     );
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
