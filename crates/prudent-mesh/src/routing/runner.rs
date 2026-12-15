@@ -1734,10 +1734,6 @@ impl TreeRunner {
     ///   [`DisasterModeError::SnapshotExpired`] if
     ///   `!config.cached_snapshot.is_valid_at(now_ms)` (30-day window per
     ///   `ADMISSION.md §14`).
-    /// - Bucket count: rejects with
-    ///   [`DisasterModeError::TooManyCachedBuckets`] if the snapshot
-    ///   carries more than
-    ///   [`crate::trust::disaster::MAX_CACHED_STATUS_BUCKETS`] (L7).
     /// - Re-entry: rejects with
     ///   [`DisasterModeError::AlreadyInDisasterMode`] if the runner is
     ///   already in disaster mode.
@@ -1754,7 +1750,7 @@ impl TreeRunner {
     /// [`exit_disaster_mode_with_batch`] restores it exactly rather
     /// than blindly resetting to `TofuOpen`.
     ///
-    /// The fallback must have a deployment audience. On an admission-gated
+    /// The fallback must have a deployment audience and use retained status. On an admission-gated
     /// endpoint it must retain the active authority policy and the endpoint
     /// must already use the ordinary mesh peer scope.
     ///
@@ -1769,7 +1765,6 @@ impl TreeRunner {
     /// [`attach_endpoint_trust_mode`]: TreeRunner::attach_endpoint_trust_mode
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
     /// [`DisasterModeError::SnapshotExpired`]: crate::trust::disaster::DisasterModeError::SnapshotExpired
-    /// [`DisasterModeError::TooManyCachedBuckets`]: crate::trust::disaster::DisasterModeError::TooManyCachedBuckets
     /// [`DisasterModeError::AlreadyInDisasterMode`]: crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode
     #[cfg(feature = "admission-trust")]
     pub async fn enter_disaster_mode_with_config(
@@ -1777,9 +1772,7 @@ impl TreeRunner {
         config: crate::trust::disaster::DisasterModeConfig,
         now_ms: u64,
     ) -> Result<(), crate::trust::disaster::DisasterModeError> {
-        use crate::trust::disaster::{
-            DisasterModeError, DISASTER_REQUIRED_SCOPE, MAX_CACHED_STATUS_BUCKETS,
-        };
+        use crate::trust::disaster::{DisasterModeError, DISASTER_REQUIRED_SCOPE};
 
         if !config.cached_snapshot.is_valid_at(now_ms) {
             return Err(DisasterModeError::SnapshotExpired {
@@ -1787,14 +1780,6 @@ impl TreeRunner {
                 max_age_ms: crate::trust::disaster::CachedSnapshot::MAX_AGE_MS,
             });
         }
-        let bucket_count = config.cached_snapshot.status_buckets.len();
-        if bucket_count > MAX_CACHED_STATUS_BUCKETS {
-            return Err(DisasterModeError::TooManyCachedBuckets {
-                count: bucket_count,
-                max: MAX_CACHED_STATUS_BUCKETS,
-            });
-        }
-
         // Build the Disaster TrustMode value before taking the state
         // lock so the (rare) clone work stays off the critical section.
         let disaster_mode = crate::trust::TrustMode::Disaster {
@@ -1819,6 +1804,7 @@ impl TreeRunner {
             _ => None,
         };
         if config.verifier.admission_audience().is_none()
+            || !config.verifier.uses_retained_status()
             || prior_verifier.is_some_and(|live| !config.verifier.preserves_authority_of(live))
         {
             return Err(DisasterModeError::AuthorityPolicyMismatch);

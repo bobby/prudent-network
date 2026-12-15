@@ -824,7 +824,7 @@ mod admission_cutover {
         )
         .unwrap()
         .with_admission_audience(audience());
-        let fallback = verifier.with_evidence_sources(original_status.clone(), cache.clone());
+        let fallback = verifier.with_retained_status(cache.clone());
         assert!(fallback.preserves_authority_of(&verifier));
         let without_lineage = Verifier::new(
             verifier.trusted_roots().to_vec(),
@@ -848,12 +848,12 @@ mod admission_cutover {
         };
         assert!(discovery(&verifier, &old_companion).is_ok());
         assert!(discovery(&verifier, &new_companion).is_err());
-        assert!(fallback.verify(direct(old_member.clone())).is_ok());
         let earlier = verifier
             .verify(direct(old_member.clone()))
             .unwrap()
             .validity()
             .clone();
+        assert!(fallback.verify(direct(old_member.clone())).is_ok());
         assert_eq!(earlier.check_time_async().await.unwrap(), CUTOVER);
         let earlier_membership = Arc::new(
             verifier

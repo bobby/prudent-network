@@ -522,6 +522,7 @@ impl PeerConnection {
                 cached_snapshot,
             } => {
                 if verifier.admission_audience().is_none()
+                    || !verifier.uses_retained_status()
                     || !cached_snapshot
                         .is_valid_at(time.now_ms().map_err(|_| TrustError::PeerVcInvalid)?)
                 {

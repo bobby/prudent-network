@@ -303,8 +303,7 @@ impl StatusHistory {
         })
     }
 
-    #[cfg(not(madsim))]
-    pub(crate) fn read_current(
+    pub(super) fn read_current(
         &self,
         issuer: &DidUri,
         reference: &StatusListRef,

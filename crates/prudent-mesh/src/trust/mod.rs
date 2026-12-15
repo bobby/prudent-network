@@ -152,17 +152,16 @@ pub enum TrustMode {
     /// **Disaster Mode.**
     ///
     /// Like `AdmissionGated`, but the verifier is pre-configured with a
-    /// cached status-list snapshot (≤ 30 days old) and accepts VCs whose
-    /// revocation check falls within the snapshot window
+    /// retained status history and accepts VCs within their signed authority
+    /// limits and the checkpoint snapshot window
     /// (`ADMISSION.md §14`).
     ///
     /// Requires the `admission-trust` Cargo feature.
     #[cfg(feature = "admission-trust")]
     Disaster {
-        /// The admission verifier pre-configured with a cached snapshot.
+        /// The admission verifier configured for local retained status reads.
         verifier: Arc<Verifier>,
-        /// The cached status-list + Rekor-STH snapshot used in place of
-        /// live queries when the transparency log is unreachable.
+        /// The cached checkpoint used when the transparency log is unreachable.
         cached_snapshot: CachedSnapshot,
     },
 }

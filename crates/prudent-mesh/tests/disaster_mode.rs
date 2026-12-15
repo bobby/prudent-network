@@ -38,7 +38,10 @@ use std::time::Duration;
 
 use prudent_admission::disaster::{build_batch, DisasterIssuer, InMemoryDisasterLog};
 use prudent_admission::transparency::LogId;
-use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier, VerifierInput};
+use prudent_admission::verifier::{
+    InMemoryRawStatusProvider, InMemoryStatusProvider, SignedStatusProvider, StatusBucketProvider,
+    StatusError, StatusHistory, TrustedRoot, Verifier, VerifierError, VerifierInput,
+};
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::{Clock, DecisionTime, FixedClock};
 use prudent_core::codec::cose::HybridEnvelope44;
@@ -51,8 +54,7 @@ use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBund
 use prudent_core::status_list::StatusListBucket;
 use prudent_mesh::routing::runner::{AdapterConfig, RunnerConfig, TreeRunner};
 use prudent_mesh::trust::disaster::{
-    CachedRekorSth, CachedSnapshot, CachedStatusBucket, DisasterModeConfig, DisasterModeError,
-    MAX_CACHED_STATUS_BUCKETS,
+    CachedRekorSth, CachedSnapshot, DisasterModeConfig, DisasterModeError,
 };
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
 use prudent_sim::aggregator::TickReport;
@@ -99,11 +101,15 @@ impl Party {
 }
 
 fn gzip_bits(size: u32) -> Vec<u8> {
-    use std::io::Write as _;
     let bytes_needed = (size as usize).div_ceil(8);
     let bits = vec![0u8; bytes_needed];
+    gzip_status(&bits)
+}
+
+fn gzip_status(bits: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
     let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    enc.write_all(&bits).expect("encode");
+    enc.write_all(bits).expect("encode");
     enc.finish().expect("gzip finalise")
 }
 
@@ -167,17 +173,9 @@ fn build_vc_envelope(
     )
 }
 
-fn build_cached_snapshot(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    captured_at_ms: u64,
-) -> CachedSnapshot {
+fn build_cached_snapshot(checkpoint: &CheckpointRef, captured_at_ms: u64) -> CachedSnapshot {
     CachedSnapshot {
         captured_at_ms,
-        status_buckets: vec![CachedStatusBucket {
-            url: BUCKET_URL.to_string(),
-            bucket: make_bucket(&issuer.did),
-        }],
         rekor_sth: Some(CachedRekorSth {
             log_id: [LOG_BYTE; 32],
             tree_size: checkpoint.tree_size,
@@ -188,12 +186,18 @@ fn build_cached_snapshot(
 }
 
 fn configured_verifier(issuer: &Party) -> Verifier {
+    let status = Arc::new(InMemoryStatusProvider::new());
+    status.insert(BUCKET_URL, make_bucket(&issuer.did));
+    verifier_with_status(issuer, status)
+}
+
+fn verifier_with_status(issuer: &Party, status: Arc<dyn StatusBucketProvider>) -> Verifier {
     Verifier::new(
         vec![TrustedRoot {
             site: issuer.did.clone(),
             root_pubkeys: issuer.keyset_bytes.clone(),
         }],
-        Arc::new(InMemoryStatusProvider::new()),
+        status,
         Arc::new(MemorySTHCache::new()),
         log_id(),
     )
@@ -213,7 +217,6 @@ fn build_verifier_from_snapshot(issuer: &Party, snap: &CachedSnapshot) -> Arc<Ve
 fn cached_snapshot_validity_window() {
     let snap = CachedSnapshot {
         captured_at_ms: NOW_MS,
-        status_buckets: vec![],
         rekor_sth: None,
     };
 
@@ -245,7 +248,7 @@ async fn cached_snapshot_cannot_extend_signed_bucket_expiry() {
     let mut vc_envelope = build_vc_envelope(&vc_id, &subject, &issuer, mesh_peer, 10);
     let checkpoint = content_log::checkpoint(&mut [&mut vc_envelope]);
 
-    let snap = build_cached_snapshot(&issuer, &checkpoint, NOW_MS);
+    let snap = build_cached_snapshot(&checkpoint, NOW_MS);
     assert!(snap.is_valid_at(NOW_MS + 25 * 24 * 60 * 60 * 1_000));
 
     let disaster_verifier = build_verifier_from_snapshot(&issuer, &snap);
@@ -291,6 +294,77 @@ async fn cached_snapshot_cannot_extend_signed_bucket_expiry() {
         ),
         "disaster mode must not override signed status expiry: {result:?}",
     );
+}
+
+#[test]
+fn disaster_verifier_uses_authenticated_retained_status_during_source_outage() {
+    use prudent_core::codec::{cose_sign1::Ed25519Envelope, CosePurpose};
+
+    let issuer = Party::from_seed(0xD0, "retained-issuer.example");
+    let subject = Party::from_seed(0xD1, "retained-member.example");
+    let mesh_peer = ScopeSet::from_strings(["mesh.peer"]).unwrap();
+    let mut member = build_vc_envelope(&[0xD1; 16], &subject, &issuer, mesh_peer, 10);
+    let checkpoint = content_log::checkpoint(&mut [&mut member]);
+    let snapshot = build_cached_snapshot(&checkpoint, NOW_MS);
+    let raw = InMemoryRawStatusProvider::new();
+    let history = StatusHistory::in_memory(
+        [(issuer.did.clone(), issuer.secrets.ed25519.verifying_key())].into(),
+    );
+    let status = Arc::new(SignedStatusProvider::new(raw.clone(), history));
+    let live = verifier_with_status(&issuer, status.clone());
+    let disaster = snapshot.build_verifier(&live).unwrap();
+    let reference = StatusListRef::new(BUCKET_URL, 0, 10).unwrap();
+    let input = |now| {
+        VerifierInput::new(
+            member.clone(),
+            Scope::admission("mesh.peer").unwrap(),
+            FixedClock::new(now).decision(),
+        )
+    };
+    let mut bucket = make_bucket(&issuer.did);
+    let sign = |bucket: &StatusListBucket| {
+        Ed25519Envelope::sign(
+            bucket.encode_payload(),
+            CosePurpose::StatusBucket,
+            &issuer.secrets.ed25519,
+        )
+        .unwrap()
+    };
+    raw.insert(BUCKET_URL, sign(&bucket));
+    assert!(matches!(
+        disaster.verify(input(NOW_MS)),
+        Err(VerifierError::StatusFetch(StatusError::MissingObservation(
+            _
+        )))
+    ));
+
+    status.fetch(&issuer.did, &reference, NOW_MS).unwrap();
+    raw.remove(BUCKET_URL).unwrap();
+    assert!(matches!(
+        status.fetch(&issuer.did, &reference, NOW_MS),
+        Err(StatusError::NotFound(_))
+    ));
+    assert!(disaster.verify(input(NOW_MS)).is_ok());
+
+    bucket.generation += 1;
+    bucket.issued_at += 1;
+    let mut bits = vec![0; 128];
+    bits[1] = 1 << (7 - (10 % 8));
+    bucket.bitstring = gzip_status(&bits);
+    raw.insert(BUCKET_URL, sign(&bucket));
+    status.fetch(&issuer.did, &reference, NOW_MS + 1).unwrap();
+    raw.remove(BUCKET_URL).unwrap();
+    assert!(matches!(
+        disaster.verify(input(NOW_MS + 1)),
+        Err(VerifierError::Revoked {
+            bucket_index: 10,
+            ..
+        })
+    ));
+    assert!(matches!(
+        disaster.verify(input(NOW_MS)),
+        Err(VerifierError::StatusFetch(StatusError::Rollback(_)))
+    ));
 }
 
 // ── Runner helper ──────────────────────────────────────────────────────────
@@ -425,7 +499,7 @@ async fn exit_with_batch_submits_retroactively() {
 
     let issuer = Party::from_seed(0xD2, "disaster-issuer.example");
     let _vc_id = [0xD2u8; 16];
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
     let submitter = Arc::new(MemoryContentLog::new(
         prudent_admission::transparency::LogId([0xAB; 32]),
@@ -638,7 +712,7 @@ async fn seven_day_partition_and_24h_recovery() {
     let issuer = Party::from_seed(0xD6, "disaster-issuer.example");
     let _vc_id = [0xD6u8; 16];
     // Snapshot captured at the start (before the partition began).
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
 
     // ── Phase 2: all nodes enter disaster mode ─────────────────────────
     let submitters: Vec<Arc<MemoryContentLog>> = (0..N)
@@ -758,42 +832,12 @@ impl ContentLogSubmitter for FailingContentLogSubmitter {
 #[test]
 fn snapshot_rejects_a_foreign_checkpoint_log() {
     let issuer = Party::from_seed(0xE0, "checkpoint-issuer.example");
-    let mut snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let mut snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     snapshot.rekor_sth.as_mut().unwrap().log_id[31] ^= 1;
     assert!(matches!(
         snapshot.build_verifier(&configured_verifier(&issuer)),
         Err(DisasterModeError::CheckpointLogMismatch)
     ));
-}
-
-/// `build_verifier` rejects a snapshot with more than
-/// [`MAX_CACHED_STATUS_BUCKETS`] entries.
-#[test]
-fn build_verifier_rejects_oversized_snapshot() {
-    let issuer = Party::from_seed(0xE0, "oversize-issuer.example");
-    let bucket = CachedStatusBucket {
-        url: BUCKET_URL.to_string(),
-        bucket: make_bucket(&issuer.did),
-    };
-    let snap = CachedSnapshot {
-        captured_at_ms: NOW_MS,
-        status_buckets: (0..MAX_CACHED_STATUS_BUCKETS + 1)
-            .map(|_| bucket.clone())
-            .collect(),
-        rekor_sth: None,
-    };
-
-    let result = snap
-        .build_verifier(&configured_verifier(&issuer))
-        .map(|_| ());
-    let err = result.expect_err("must reject");
-    match err {
-        DisasterModeError::TooManyCachedBuckets { count, max } => {
-            assert_eq!(count, MAX_CACHED_STATUS_BUCKETS + 1);
-            assert_eq!(max, MAX_CACHED_STATUS_BUCKETS);
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
 }
 
 /// `enter_disaster_mode_with_config` rejects a snapshot already past the
@@ -810,7 +854,7 @@ async fn enter_rejects_expired_snapshot() {
 
     let issuer = Party::from_seed(0xE1, "expired-issuer.example");
     let _vc_id = [0xE1u8; 16];
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     // now_ms is 1 ms past the snapshot's 30-day window.
     let now_after_window = NOW_MS + CachedSnapshot::MAX_AGE_MS + 1;
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
@@ -833,61 +877,6 @@ async fn enter_rejects_expired_snapshot() {
         other => panic!("unexpected error: {other:?}"),
     }
     // Runner must NOT have flipped the gauge or stored any state.
-    assert!(!node.runner().is_disaster_mode_active().await);
-    assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
-
-    node.shutdown().await;
-    drop(agg_tx);
-    let _ = drain.await;
-}
-
-/// `enter_disaster_mode_with_config` rejects an oversized snapshot at the
-/// runner boundary (L7 cap), without flipping the gauge.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn enter_rejects_oversized_snapshot() {
-    let clock = FixedClock::new(NOW_MS);
-    let nonce_rng = Arc::new(std::sync::Mutex::new(ChaCha20Rng::seed_from_u64(0xE2_E2)));
-    let (agg_tx, mut agg_rx) =
-        mpsc::channel::<TickReport<prudent_mesh::routing::runner::RunnerSnapshot>>(32);
-    let drain = tokio::spawn(async move { while agg_rx.recv().await.is_some() {} });
-
-    let node = spawn_test_node(0xE2, &clock, nonce_rng, agg_tx.clone());
-
-    let issuer = Party::from_seed(0xE2, "oversize-issuer.example");
-    let bucket = CachedStatusBucket {
-        url: BUCKET_URL.to_string(),
-        bucket: make_bucket(&issuer.did),
-    };
-    let snap = CachedSnapshot {
-        captured_at_ms: NOW_MS,
-        status_buckets: (0..MAX_CACHED_STATUS_BUCKETS + 1)
-            .map(|_| bucket.clone())
-            .collect(),
-        rekor_sth: None,
-    };
-    // Build a small verifier so we can construct the config; oversize is
-    // a runner-boundary check, not a verifier-construction one (the
-    // verifier never sees the bloated snapshot).
-    let small_snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
-    let verifier = build_verifier_from_snapshot(&issuer, &small_snap);
-
-    let config = DisasterModeConfig {
-        verifier,
-        cached_snapshot: snap,
-        batch_submitter: None,
-    };
-    let err = node
-        .runner()
-        .enter_disaster_mode_with_config(config, NOW_MS)
-        .await
-        .expect_err("must reject oversized snapshot");
-    match err {
-        DisasterModeError::TooManyCachedBuckets { count, max } => {
-            assert_eq!(count, MAX_CACHED_STATUS_BUCKETS + 1);
-            assert_eq!(max, MAX_CACHED_STATUS_BUCKETS);
-        }
-        other => panic!("unexpected error: {other:?}"),
-    }
     assert!(!node.runner().is_disaster_mode_active().await);
     assert_eq!(node.runner().metrics().disaster_mode_active_gauge(), 0);
 
@@ -936,7 +925,7 @@ async fn re_entry_is_rejected() {
 
     // Re-entry with config also rejected, and rejected before we touch state.
     let issuer = Party::from_seed(0xE3, "reentry-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
     let submitter = Arc::new(MemoryContentLog::new(
         prudent_admission::transparency::LogId([0xAB; 32]),
@@ -992,7 +981,7 @@ async fn exit_with_failing_submitter_bumps_failure_counter() {
     let node = spawn_test_node(0xE4, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xE4, "failing-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
     let failing: Arc<dyn ContentLogSubmitter> = Arc::new(FailingContentLogSubmitter);
     let config = DisasterModeConfig {
@@ -1050,7 +1039,7 @@ async fn unconditional_exit_drops_stored_submitter() {
     let node = spawn_test_node(0xE5, &clock, nonce_rng, agg_tx.clone());
 
     let issuer = Party::from_seed(0xE5, "leak-issuer.example");
-    let snap = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS);
+    let snap = build_cached_snapshot(&fixture_checkpoint(), NOW_MS);
     let verifier = build_verifier_from_snapshot(&issuer, &snap);
     let leaked = Arc::new(MemoryContentLog::new(
         prudent_admission::transparency::LogId([0xAB; 32]),

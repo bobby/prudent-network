@@ -357,6 +357,10 @@ fn cached_rac_reads_a_revocation_committed_by_an_independent_sql_connection() {
     let verifier = Verifier::new(vec![w.sites[0].root()], provider, w.cache.clone(), LOG)
         .with_admission_audience(support::rac_audience());
     let (member, rac) = cached(&w, &verifier, &clock);
+    let disaster = verifier.with_retained_status(w.cache.clone());
+    assert!(disaster
+        .authenticate_member(&w.evidence, clock.decision())
+        .is_ok());
     let writer = SignedStatusProvider::new(
         w.raw.clone(),
         StatusHistory::open_existing(&path, id, pins()).unwrap(),
@@ -380,6 +384,21 @@ fn cached_rac_reads_a_revocation_committed_by_an_independent_sql_connection() {
         Err(VerifierError::KnownStatusRejected(
             StatusError::KnownRevoked(_)
         ))
+    ));
+    assert!(matches!(
+        disaster.authenticate_member(&w.evidence, clock.decision()),
+        Err(VerifierError::DeltaRevoked { .. })
+    ));
+    let reopened = Arc::new(SignedStatusProvider::new(
+        w.raw.clone(),
+        StatusHistory::open_existing(&path, id, pins()).unwrap(),
+    ));
+    let restored = Verifier::new(vec![w.sites[0].root()], reopened, w.cache.clone(), LOG)
+        .with_admission_audience(support::rac_audience())
+        .with_retained_status(w.cache.clone());
+    assert!(matches!(
+        restored.authenticate_member(&w.evidence, clock.decision()),
+        Err(VerifierError::DeltaRevoked { .. })
     ));
 }
 

@@ -817,6 +817,12 @@ The cached verifier must enforce the live status age limit or a stricter one.
 The endpoint uses the ordinary peer scope in both modes. A mismatched fallback
 is rejected before the endpoint or the runner enters Disaster Mode.
 
+During mesh Disaster Mode, the same authenticated status history supplies
+current buckets and retained withdrawals without fetching from a publisher.
+Each decision requires a local observation for every applicable reference.
+A later authenticated withdrawal in that history applies to new decisions
+even when the verifier entered Disaster Mode before the withdrawal arrived.
+
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains
 gated by #63/#79/#80: the stock Ed25519 bucket's signed lifetime is at most 24

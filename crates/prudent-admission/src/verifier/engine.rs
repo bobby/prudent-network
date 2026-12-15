@@ -375,6 +375,7 @@ pub struct Verifier {
     trusted_roots: Vec<TrustedRoot>,
     status_provider: Arc<dyn StatusBucketProvider>,
     status_max_age_ms: u64,
+    retained_status_only: bool,
     sth_cache: Arc<dyn STHCache>,
     rekor_log_id: LogId,
     #[cfg(feature = "durable-status")]
@@ -629,6 +630,7 @@ impl Verifier {
             trusted_roots,
             status_provider,
             status_max_age_ms: u64::MAX,
+            retained_status_only: false,
             sth_cache,
             rekor_log_id,
             #[cfg(feature = "durable-status")]
@@ -655,26 +657,29 @@ impl Verifier {
         self.rekor_log_id
     }
 
-    /// Use alternate evidence sources with the same configured authority.
-    /// Previously authenticated membership belongs to the original sources.
-    pub fn with_evidence_sources(
-        &self,
-        status_provider: Arc<dyn StatusBucketProvider>,
-        sth_cache: Arc<dyn STHCache>,
-    ) -> Self {
+    /// Read the existing authenticated status history without consulting its
+    /// source. Earlier decisions belong to the original verifier instance.
+    pub fn with_retained_status(&self, sth_cache: Arc<dyn STHCache>) -> Self {
         let mut verifier = self.clone();
-        verifier.status_provider = status_provider;
         verifier.sth_cache = sth_cache;
+        verifier.retained_status_only = true;
         verifier.policy_context = Arc::new(());
         verifier
     }
 
-    /// Check whether a replacement verifier retains the same deployment and
-    /// authority pins and enforces at least the current status age limit.
+    /// Whether verification reads status exclusively from retained local history.
+    pub fn uses_retained_status(&self) -> bool {
+        self.retained_status_only
+    }
+
+    /// Check whether a replacement verifier retains the deployment, authority
+    /// pins and status provider and enforces the current status age limit or
+    /// a stricter limit.
     pub fn preserves_authority_of(&self, current: &Self) -> bool {
         if self.audience != current.audience
             || self.trusted_roots != current.trusted_roots
             || self.rekor_log_id != current.rekor_log_id
+            || !Arc::ptr_eq(&self.status_provider, &current.status_provider)
             || self.status_max_age_ms > current.status_max_age_ms
         {
             return false;
@@ -1122,7 +1127,8 @@ impl Verifier {
 
         // Step 6: status bucket check.
         let mut statuses = StatusChecks::new(self.status_provider.as_ref(), time.clone())
-            .with_max_age(self.status_max_age_ms);
+            .with_max_age(self.status_max_age_ms)
+            .retained_only(self.retained_status_only);
         let revoked = statuses
             .is_revoked(&claim.issuer, &claim.status_list_ref)
             .map_err(|error| match error {

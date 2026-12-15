@@ -69,7 +69,7 @@ use prudent_mesh::quic::{accept, connect, PeerEndpoint};
 use prudent_mesh::routing::runner::{AdapterConfig, RunnerConfig, RunnerSnapshot, TreeRunner};
 use prudent_mesh::tls::{build_self_signed_hybrid_cert, HybridCertParams};
 use prudent_mesh::trust::disaster::{
-    CachedRekorSth, CachedSnapshot, CachedStatusBucket, DisasterModeConfig, DisasterModeError,
+    CachedRekorSth, CachedSnapshot, DisasterModeConfig, DisasterModeError,
 };
 use prudent_mesh::trust::{TrustMode, VcPresentation};
 use prudent_sim::actor::{NodeActor, NodeActorConfig};
@@ -215,17 +215,9 @@ fn build_live_verifier(issuer: &Party, checkpoint: &CheckpointRef) -> Arc<Verifi
     )
 }
 
-fn build_cached_snapshot(
-    issuer: &Party,
-    checkpoint: &CheckpointRef,
-    captured_at_ms: u64,
-) -> CachedSnapshot {
+fn build_cached_snapshot(checkpoint: &CheckpointRef, captured_at_ms: u64) -> CachedSnapshot {
     CachedSnapshot {
         captured_at_ms,
-        status_buckets: vec![CachedStatusBucket {
-            url: BUCKET_URL.to_string(),
-            bucket: make_bucket(&issuer.did),
-        }],
         rekor_sth: Some(CachedRekorSth {
             log_id: [LOG_BYTE; 32],
             tree_size: checkpoint.tree_size,
@@ -368,7 +360,7 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
         .await
         .expect("attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS - 1_000);
     let disaster_verifier = snapshot.build_verifier(&live).unwrap();
     let pre_disaster = endpoint.trust_mode();
     let mut other = *audience().as_bytes();
@@ -387,13 +379,15 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
         Err(DisasterModeError::AuthorityPolicyMismatch)
     ));
     for verifier in [
-        Arc::new(unscoped),
-        Arc::new(live.with_admission_audience(other_audience)),
-        Arc::new(
-            build_live_verifier(&other_root, &fixture_checkpoint())
-                .with_status_max_age(std::num::NonZeroU64::new(60_000).unwrap()),
-        ),
-        build_live_verifier(&issuer, &fixture_checkpoint()),
+        Arc::new(unscoped.with_retained_status(Arc::new(MemorySTHCache::new()))),
+        Arc::clone(&live),
+        Arc::new(disaster_verifier.with_admission_audience(other_audience)),
+        snapshot
+            .build_verifier(&build_live_verifier(&other_root, &fixture_checkpoint()))
+            .unwrap(),
+        snapshot
+            .build_verifier(&build_live_verifier(&issuer, &fixture_checkpoint()))
+            .unwrap(),
     ] {
         assert_eq!(
             node.runner()
@@ -482,8 +476,9 @@ async fn runner_enter_disaster_mode_swaps_endpoint_trust_mode() {
 async fn runner_enter_disaster_mode_with_no_handle_bumps_skipped() {
     let issuer = Party::from_seed(0x10, "issuer.example");
     let _vc_id = [0x02u8; 16];
-    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
-    let disaster_verifier = build_live_verifier(&issuer, &fixture_checkpoint());
+    let snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS - 1_000);
+    let live = build_live_verifier(&issuer, &fixture_checkpoint());
+    let disaster_verifier = snapshot.build_verifier(&live).unwrap();
 
     let metrics = MeshMetrics::arc();
     let (agg_tx, mut agg_rx) = mpsc::channel(8);
@@ -553,9 +548,9 @@ async fn unconditional_exit_after_enter_with_config_restores_endpoint() {
         .await
         .expect("attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
+        verifier: snapshot.build_verifier(&live).unwrap(),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };
@@ -645,7 +640,7 @@ async fn vc_negotiate_picks_up_disaster_verifier_after_swap() {
     // Flip alice into disaster mode BEFORE the handshake. The disaster
     // verifier is a distinct Arc from the live one; we assert the swap
     // by pointer identity on the loaded mode.
-    let snapshot = build_cached_snapshot(&issuer, &checkpoint, NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&checkpoint, NOW_MS - 1_000);
     let alice_disaster_verifier = snapshot.build_verifier(&alice_live).unwrap();
     alice_node
         .runner()
@@ -749,9 +744,9 @@ async fn late_attach_does_not_overwrite_foreign_endpoint_mode() {
     let node = spawn_idle_node(0x28, Arc::clone(&metrics), agg_tx.clone());
     // Note: NO attach yet.
 
-    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
+        verifier: snapshot.build_verifier(&live).unwrap(),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };
@@ -838,9 +833,9 @@ async fn attach_endpoint_trust_mode_refused_while_prior_captured() {
         .await
         .expect("initial attach ok");
 
-    let snapshot = build_cached_snapshot(&issuer, &fixture_checkpoint(), NOW_MS - 1_000);
+    let snapshot = build_cached_snapshot(&fixture_checkpoint(), NOW_MS - 1_000);
     let config = DisasterModeConfig {
-        verifier: build_live_verifier(&issuer, &fixture_checkpoint()),
+        verifier: snapshot.build_verifier(&live).unwrap(),
         cached_snapshot: snapshot,
         batch_submitter: None,
     };

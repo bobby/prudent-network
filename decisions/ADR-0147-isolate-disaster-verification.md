@@ -23,3 +23,10 @@ Network and Site operators still need an authorized outage policy under
 ADR-0141. This change does not give the snapshot age alone authority, extend
 signed status lifetime, or implement emergency activation, trusted time or
 federated acceptance.
+
+
+The mesh's explicit Disaster Mode transition retains the live status history
+and uses its local-only read path. An independently copied bucket set can
+predate an observed withdrawal, so the checkpoint snapshot carries no
+replacement status buckets. The signed status interval and the live
+verifier's configured age ceiling continue to bound admission.

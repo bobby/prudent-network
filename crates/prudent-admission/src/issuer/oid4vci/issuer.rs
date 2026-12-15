@@ -228,12 +228,12 @@ fn current_enrollment_bucket(
     time: &DecisionTime,
 ) -> Result<CheckedStatusBucket, OID4VCIError> {
     let read_time = time.interval()?;
-    CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time).map_err(|error| {
-        match error {
+    CheckedStatusBucket::fetch(provider, issuer, reference, time, read_time, false).map_err(
+        |error| match error {
             StatusCheckError::Time(error) => OID4VCIError::Clock(error),
             _ => OID4VCIError::StatusUnavailable,
-        }
-    })
+        },
+    )
 }
 
 fn enrollment_bucket_deadline(
