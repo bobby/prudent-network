@@ -1,12 +1,14 @@
 """Cross-check the measured two-Site outage with the approved operating limits."""
 
 import hashlib
+import os
 from pathlib import Path
 import re
+import stat
 
 import pilot_time
 from pilot_evidence import (
-    EVIDENCE, SHA256, InputError, duration, object_fields, read_bounded, read_json, text_pattern, version_one,
+    EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one,
 )
 
 SITES = ("a", "b")
@@ -18,8 +20,8 @@ SOURCE_FILES = {
 ISSUER_STATUS_FILES = {"issuer-status-tls-root", "issuer-status-snapshot"}
 STATUS_PIN = re.compile(r"status-pin-(?:0[1-9]|[1-5][0-9]|6[0-4])")
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
-# Match the stock enrollment service's limit for its TOML configuration.
-MAX_ISSUER_CONFIG_BYTES = 16 * 1024
+# Match the stock binaries' limits for their TOML configuration.
+SOURCE_CONFIG_LIMITS = {"issuer-config": 16 * 1024, "projection-config": 64 * 1024}
 # The signed Prudent status format caps the interval at 24 hours.
 MAX_SIGNED_STATUS_AGE_MS = 86_400_000
 STATUS_AGE_TRIAL_FIELDS = {
@@ -103,21 +105,82 @@ def validate_source_policy(policy):
             validate_source_files(files)
 
 
-def check_issuer_config(raw, age, deployment):
+def parse_source_config(raw, label):
     try:
         from tomllib import TOMLDecodeError, loads
     except ImportError as error:
-        raise InputError("issuer configuration verification requires Python 3.11 or newer") from error
+        raise InputError("authority configuration verification requires Python 3.11 or newer") from error
     try:
-        configured = loads(raw.decode("utf-8"))
+        return loads(raw.decode("utf-8"))
     except (TOMLDecodeError, UnicodeDecodeError, RecursionError) as error:
-        raise InputError("invalid issuer configuration TOML") from error
+        raise InputError(f"invalid {label.removesuffix('-config')} configuration TOML") from error
+
+
+def check_issuer_config(configured, age, deployment):
     configured_age = configured.get("status_max_age_ms")
     if type(configured_age) is not int or configured_age != age:
         raise InputError("issuer status age differs from the approved retained authority bound")
     audience = configured.get("admission_audience")
     if not isinstance(audience, str) or audience.lower() != deployment:
         raise InputError("issuer admission audience differs from the approved deployment")
+
+
+def source_file_id(path, label):
+    if not isinstance(path, (str, Path)) or not path:
+        raise InputError(f"missing or invalid authority source path for {label}")
+    try:
+        info = Path(path).stat()
+    except (OSError, ValueError) as error:
+        raise InputError(f"unable to inspect authority source for {label}") from error
+    return regular_file_id(info, label)
+
+
+def regular_file_id(info, label):
+    if not stat.S_ISREG(info.st_mode):
+        raise InputError(f"authority source for {label} must be a regular file")
+    return info.st_dev, info.st_ino
+
+
+def read_source_file(path, label):
+    maximum = SOURCE_CONFIG_LIMITS.get(label, MAX_SOURCE_FILE_BYTES)
+    try:
+        # Open nonblocking so a substituted FIFO cannot stall the field check.
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as source:
+            identity = regular_file_id(os.fstat(source.fileno()), label)
+            raw = source.read(maximum + 1)
+    except (OSError, ValueError) as error:
+        raise InputError("unable to read authority source file") from error
+    if len(raw) > maximum:
+        raise InputError("file exceeds the byte limit")
+    return raw, identity
+
+
+def check_source_references(configs, files):
+    issuer = configs["issuer-config"]
+    projection = configs["projection-config"]
+    status_sources = {"issuer-status-tls-root": "status_tls_root_der", "issuer-status-snapshot": "status_snapshot"}
+    configured_status = {label for label, field in status_sources.items() if field in issuer}
+    if configured_status != files.keys() & ISSUER_STATUS_FILES:
+        raise InputError("configured issuer status source differs from the approved source kind")
+    status_label, = configured_status
+    referenced = {
+        "issuer-log-tls-root": issuer.get("log_tls_root_der"),
+        status_label: issuer[status_sources[status_label]],
+        "projection-catalogue": projection.get("admission_snapshot_path"),
+        "projection-site-root": projection.get("site_root_pubkey_path"),
+    }
+    for label, path in referenced.items():
+        if source_file_id(path, label) != files[label]:
+            raise InputError(f"configured authority source differs from the approved file for {label}")
+
+    history = projection.get("status_history")
+    pins = history.get("issuer_key_paths", []) if isinstance(history, dict) else None
+    approved_pins = [value for label, value in files.items() if STATUS_PIN.fullmatch(label)]
+    if not isinstance(pins, list) or len(pins) != len(approved_pins):
+        raise InputError("configured projection status pins differ from the approved set")
+    configured_pins = {source_file_id(path, "projection status pin") for path in pins}
+    if len(configured_pins) != len(pins) or configured_pins != set(approved_pins):
+        raise InputError("configured projection status pins differ from the approved set")
 
 
 def verify_source_files(arguments, approved, age, deployment):
@@ -131,17 +194,18 @@ def verify_source_files(arguments, approved, age, deployment):
         paths[label] = Path(path)
 
     observed = {}
+    configs = {}
+    files = {}
     for label, path in paths.items():
-        if not path.is_file():
-            raise InputError("authority source must be a readable regular file")
-        maximum = MAX_ISSUER_CONFIG_BYTES if label == "issuer-config" else MAX_SOURCE_FILE_BYTES
-        raw = read_bounded(path, max_bytes=maximum)
+        raw, files[label] = read_source_file(path, label)
         digest = hashlib.sha256(raw).hexdigest()
         if digest != approved[label]:
             raise InputError("authority source file differs from the approved digest")
-        if label == "issuer-config":
-            check_issuer_config(raw, age, deployment)
+        if label in SOURCE_CONFIG_LIMITS:
+            configs[label] = parse_source_config(raw, label)
         observed[label] = digest
+    check_issuer_config(configs["issuer-config"], age, deployment)
+    check_source_references(configs, files)
     return observed
 
 

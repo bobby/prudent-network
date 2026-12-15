@@ -44,17 +44,27 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         deployment = self.withdrawal.plan["deployment"]
         for site in ("a", "b"):
             for phase in ("initial", "restored"):
-                files = {}
-                for label in ("issuer-config", "issuer-log-tls-root", "projection-config",
-                              "projection-catalogue", "projection-site-root", "federation-policy",
-                              "issuer-status-tls-root", "status-pin-01"):
-                    path = self.directory / f"private-{site}-{phase}-{label}"
-                    if label == "issuer-config":
-                        path.write_text(f"# Synthetic issuer at {site}/{phase}\n"
-                                        f"admission_audience = '{deployment}'\nstatus_max_age_ms = 30_000\n")
-                    else:
-                        path.write_text(f"synthetic authority source {site}/{phase}/{label}")
-                    files[label] = path
+                status_label, status_field = (
+                    ("issuer-status-snapshot", "status_snapshot") if (site, phase) == ("a", "restored")
+                    else ("issuer-status-tls-root", "status_tls_root_der")
+                )
+                files = {label: self.directory / f"private-{site}-{phase}-{label}"
+                         for label in ("issuer-config", "issuer-log-tls-root", "projection-config",
+                                       "projection-catalogue", "projection-site-root", "federation-policy",
+                                       status_label, "status-pin-01", "status-pin-02")}
+                for label, path in files.items():
+                    path.write_text(f"synthetic authority source {site}/{phase}/{label}")
+                files["issuer-config"].write_text(
+                    f"admission_audience = '{deployment}'\nstatus_max_age_ms = 30_000\n"
+                    f"log_tls_root_der = {json.dumps(str(files['issuer-log-tls-root']))}\n"
+                    f"{status_field} = {json.dumps(str(files[status_label]))}\n"
+                )
+                files["projection-config"].write_text(
+                    f"admission_snapshot_path = {json.dumps(str(files['projection-catalogue']))}\n"
+                    f"site_root_pubkey_path = {json.dumps(str(files['projection-site-root']))}\n"
+                    "[status_history]\n"
+                    f"issuer_key_paths = {json.dumps([str(files['status-pin-02']), str(files['status-pin-01'])])}\n"
+                )
                 self.source_files[site, phase] = files
         self.candidate = {
             "version": 1,
@@ -222,6 +232,49 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertFalse(rejected.stdout)
         self.assertNotIn(str(self.directory), rejected.stderr)
         self.assertNotIn("substituted pin", rejected.stderr)
+
+        snapshot_sources = [argument for label, path in self.source_files["a", "restored"].items()
+                            for argument in ("--source", f"{label}={path}")]
+        result = self.invoke("verify-authority-sources", *approved, "--site", "a", "--phase", "restored",
+                             *configured, *snapshot_sources)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("issuer-status-snapshot", json.loads(result.stdout)["file_sha256"])
+
+    def test_authority_source_command_checks_the_files_referenced_by_both_toml_configs(self):
+        files = self.source_files["b", "restored"]
+        digests = self.candidate["site_authority_sources"]["b"]["restored"]
+        configured = ("--status-max-age-ms", "30000", "--projection-deployment", self.candidate["deployment"])
+        sources = [argument for label, path in files.items() for argument in ("--source", f"{label}={path}")]
+        unrelated = self.source_files["a", "initial"]["status-pin-01"]
+        for config, original, replacement, error in (
+            ("issuer-config", str(files["issuer-log-tls-root"]), str(unrelated), "issuer-log-tls-root"),
+            ("issuer-config", str(files["issuer-status-tls-root"]), str(unrelated), "issuer-status-tls-root"),
+            ("issuer-config", "status_tls_root_der", "status_snapshot", "approved source kind"),
+            ("projection-config", str(files["projection-catalogue"]), str(unrelated), "projection-catalogue"),
+            ("projection-config", str(files["projection-site-root"]), str(unrelated), "projection-site-root"),
+            ("projection-config", str(files["status-pin-01"]), str(unrelated), "approved set"),
+            ("projection-config", str(files["status-pin-01"]), str(files["status-pin-02"]), "approved set"),
+        ):
+            with self.subTest(config=config, error=error):
+                path = files[config]
+                before = path.read_text()
+                raw = before.replace(original, replacement)
+                self.assertNotEqual(raw, before)
+                path.write_text(raw)
+                digests[config] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.write_candidate()
+                approval = self.prepare()["approval_sha256"]
+                rejected = self.invoke(
+                    "verify-authority-sources", "--site-a-approved-sha256", approval,
+                    "--site-b-approved-sha256", approval, "--site", "b", "--phase", "restored",
+                    *configured, *sources,
+                )
+                self.assertEqual(rejected.returncode, 2, rejected.stderr)
+                self.assertIn(error, rejected.stderr)
+                self.assertFalse(rejected.stdout)
+                self.assertNotIn(str(self.directory), rejected.stderr)
+                path.write_text(before)
+                digests[config] = hashlib.sha256(path.read_bytes()).hexdigest()
 
     def test_authority_source_command_checks_issuer_policy_in_the_approved_toml(self):
         path = self.source_files["b", "restored"]["issuer-config"]

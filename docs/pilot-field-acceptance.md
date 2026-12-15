@@ -134,8 +134,9 @@ At each Site, run `verify-authority-sources` against the files the issuer and
 projection will actually use before enabling enrollment. Run it again with
 `--phase restored` on the candidate restoration before allowing either
 command to refresh sources. Keep the approved files and digests in custody
-independent of the backup. Compare the actual service and CLI settings with
-the files supplied to this check, including the federation Site arguments.
+independent of the backup. Supply the exact configuration files used by the
+service and CLI, and compare the actual federation Site arguments with
+`federation-policy`.
 
 For example, run this check for Site A's initial HTTPS configuration:
 
@@ -154,6 +155,12 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-aut
 ```
 
 Repeat `--source LABEL=FILE` for each approved additional status issuer pin.
+The check follows the configurations' references for the log TLS root, issuer
+status input, projection catalogue, Site root file and complete additional
+status pin set. Each reference must identify the supplied approved file.
+If a configuration uses relative paths, run the check from the working
+directory the corresponding process uses to resolve them. Use absolute paths
+if the issuer and projector use different working directories.
 Use Python 3.11 or newer for the authority source check. Pass the actual
 `--status-max-age-ms` and `--deployment` from witnessed Nebula projection.
 Set `status_max_age_ms` and `admission_audience` at the top level of the
