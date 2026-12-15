@@ -1077,13 +1077,13 @@ async fn serve(
     )?;
     let mut issuer_builder = OID4VCIIssuerBuilder::new(
         issuer,
+        audience,
         site_keys,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
         Arc::new(submitter),
     )
     .credential_issuer(https_url(&config.issuer_url)?)?
-    .admission_audience(audience)
     .status_provider(status_provider);
     if let Some(age) = config.status_max_age_ms {
         issuer_builder = issuer_builder.status_max_age(age);

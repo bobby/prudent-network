@@ -22,6 +22,10 @@ const (
 	enrollmentSite = "did:web:test-issuer.example"
 )
 
+func fixtureEnrollmentAuthority() EnrollmentAuthority {
+	return EnrollmentAuthority{Site: enrollmentSite, IssuerBase: "https://test-issuer.example/", Audience: repeatedBytes32(0x21)}
+}
+
 type enrollmentFixture struct {
 	issuer   *EnrollmentIssuer
 	approval EnrollmentApproval
@@ -47,7 +51,7 @@ func enrollmentFixtureFor(t *testing.T, capacity int) enrollmentFixture {
 	status := EnrollmentStatus(func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
 		return VerifyStatusBucket(wire, issuer, ref, site.Ed25519, now, nil)
 	})
-	s, err := NewEnrollmentIssuer(enrollmentSite, site, repeatedBytes32(0xab), capacity,
+	s, err := NewEnrollmentIssuer(fixtureEnrollmentAuthority(), site, repeatedBytes32(0xab), capacity,
 		func() (uint64, error) { return clock.Load(), nil },
 		func(issuer string, ref StatusReference, now uint64) (StatusObservation, error) {
 			return status(issuer, ref, now)
@@ -129,7 +133,11 @@ func (f enrollmentFixture) proof(t *testing.T, nonce string) EnrollmentRequest {
 	if err != nil {
 		t.Fatal(err)
 	}
-	signed, err := cose.Sign(cose.Sign1, payload, enrollmentProofPurpose, nil, f.signer, nil)
+	binding, err := deploymentEnrollmentProofBinding(f.issuer.authority.IssuerBase, f.issuer.authority.Audience, f.device.Thumbprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed, err := cose.Sign(cose.Sign1, payload, enrollmentProofPurpose, binding[:], f.signer, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,9 +179,38 @@ func TestEnrollmentIssuerReproducesRust(t *testing.T) {
 	}
 	assertEnrollmentFixture(t, "token.json", tokenJSON)
 	f.clock.Store(enrollmentNow + 200)
-	wire, err := f.issuer.Redeem(token.AccessToken, f.proof(t, token.Nonce), f.material)
+	valid := f.proof(t, token.Nonce)
+	payload, err := enrollmentProofPayload(token.Nonce, enrollmentSite)
 	if err != nil {
 		t.Fatal(err)
+	}
+	foreign, err := deploymentEnrollmentProofBinding(f.issuer.authority.IssuerBase, repeatedBytes32(0x22), f.device.Thumbprint())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, binding := range [][]byte{nil, foreign[:]} {
+		signed, err := cose.Sign(cose.Sign1, payload, enrollmentProofPurpose, binding, f.signer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := valid
+		bad.Proof, err = signed.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.issuer.Redeem(token.AccessToken, bad, f.material); !errors.Is(err, errEnrollmentProof) {
+			t.Fatalf("accepted proof outside the deployment profile: %v", err)
+		}
+	}
+	wire, err := f.issuer.Redeem(token.AccessToken, valid, f.material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if os.Getenv("PRUDENT_REGENERATE_OID4VCI_ENROLLMENT") == "1" {
+		path := filepath.Join("../../../spec/vectors/oid4vci-enrollment", "logged-member.cbor")
+		if err := os.WriteFile(path, wire, 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	assertEnrollmentFixture(t, "logged-member.cbor", wire)
 }
@@ -420,7 +457,7 @@ func (f *enrollmentFixture) useInterval(t *testing.T, clock func() (roughtime.In
 	t.Helper()
 	prior := f.issuer
 	var err error
-	f.issuer, err = NewEnrollmentIssuerWithInterval(prior.site, prior.keys, prior.logID, prior.capacity,
+	f.issuer, err = NewEnrollmentIssuerWithInterval(prior.authority, prior.keys, prior.logID, prior.capacity,
 		clock, prior.status, prior.submit)
 	if err != nil {
 		t.Fatal(err)

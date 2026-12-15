@@ -4,11 +4,11 @@ use prudent_core::{
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{AdmissionAudience, DidUri},
     identity::PubkeyThumbprint,
-    oid4vci::{proof_payload, sign_proof, sign_proof_with_context, DeploymentProofBinding},
+    oid4vci::{proof_payload, sign_proof_with_context, DeploymentProofBinding},
 };
 
 #[test]
-fn open_ssl_enrollment_proofs_match_the_wallet() {
+fn open_ssl_enrollment_proofs_preserve_the_scoped_profile() {
     let root = prudent_conformance::vector_root().join("oid4vci-proof");
     let signing_key = SigningKey::from_bytes(&[0x51; 32]);
     let issuer = DidUri::new("did:web:site.example").unwrap();
@@ -20,7 +20,13 @@ fn open_ssl_enrollment_proofs_match_the_wallet() {
     ] {
         let locked = std::fs::read(root.join(file)).unwrap();
         assert_eq!(
-            sign_proof(challenge, &issuer, &signing_key).unwrap(),
+            sign_proof_with_context(
+                challenge,
+                &issuer,
+                CosePurpose::Oid4vciProof.into(),
+                &signing_key
+            )
+            .unwrap(),
             locked,
             "{file}"
         );
@@ -42,6 +48,15 @@ fn open_ssl_enrollment_proofs_match_the_wallet() {
         &PubkeyThumbprint([0x47; 32]),
         digest,
     );
+    for file in ["challenge.cbor", "utf8-byte-boundary.cbor"] {
+        let historical = Ed25519Envelope::decode(&read(file)).unwrap();
+        assert!(
+            historical
+                .verify(binding.context(), &signing_key.verifying_key())
+                .is_err(),
+            "{file}"
+        );
+    }
     let scoped = read("deployment-challenge.cbor");
     assert_eq!(
         sign_proof_with_context(nonce, &issuer, binding.context(), &signing_key).unwrap(),
@@ -67,5 +82,11 @@ fn open_ssl_enrollment_proofs_match_the_wallet() {
             .unwrap();
         assert_ne!(envelope.payload, expected);
     }
-    assert!(sign_proof(&(wide + "a"), &issuer, &signing_key).is_err());
+    assert!(sign_proof_with_context(
+        &(wide + "a"),
+        &issuer,
+        CosePurpose::Oid4vciProof.into(),
+        &signing_key
+    )
+    .is_err());
 }

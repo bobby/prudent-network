@@ -111,11 +111,17 @@ type pendingEnrollment struct {
 	digest [64]byte
 }
 
+// EnrollmentAuthority is local policy. Offers and requests never select it.
+type EnrollmentAuthority struct {
+	Site, IssuerBase string
+	Audience         [32]byte
+}
+
 // EnrollmentIssuer is the process-local Go conformance issuer. It uses
 // caller-supplied entropy and time. Its outstanding offers and tokens
 // are discarded on restart. Calls must use a single issuer per Site.
 type EnrollmentIssuer struct {
-	site      string
+	authority EnrollmentAuthority
 	keys      KeySet
 	logID     [32]byte
 	clock     func() (roughtime.Interval, error)
@@ -129,7 +135,7 @@ type EnrollmentIssuer struct {
 }
 
 // NewEnrollmentIssuer uses an exact clock for deterministic conformance runs.
-func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
+func NewEnrollmentIssuer(authority EnrollmentAuthority, keys KeySet, logID [32]byte, capacity int,
 	clock func() (uint64, error), status EnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
 	var intervalClock func() (roughtime.Interval, error)
 	if clock != nil {
@@ -144,21 +150,24 @@ func NewEnrollmentIssuer(site string, keys KeySet, logID [32]byte, capacity int,
 			return status(issuer, ref, now.EarliestMS)
 		}
 	}
-	return NewEnrollmentIssuerWithInterval(site, keys, logID, capacity, intervalClock, intervalStatus, submit)
+	return NewEnrollmentIssuerWithInterval(authority, keys, logID, capacity, intervalClock, intervalStatus, submit)
 }
 
 // NewEnrollmentIssuerWithInterval requires a caller-validated UTC interval.
 // Both bounds must be nondecreasing. The source must return an error when it
 // cannot establish the bounds, and must avoid calling back into the issuer.
-func NewEnrollmentIssuerWithInterval(site string, keys KeySet, logID [32]byte, capacity int,
+func NewEnrollmentIssuerWithInterval(authority EnrollmentAuthority, keys KeySet, logID [32]byte, capacity int,
 	clock func() (roughtime.Interval, error), status IntervalEnrollmentStatus, submit EnrollmentLog) (*EnrollmentIssuer, error) {
 	if capacity < 1 || capacity > maxEnrollmentState {
 		return nil, ErrEnrollmentCapacity
 	}
-	if !validDID(site) || clock == nil || status == nil || submit == nil {
+	if !validDID(authority.Site) || clock == nil || status == nil || submit == nil {
 		return nil, ErrClaim
 	}
-	return &EnrollmentIssuer{site: site, keys: keys, logID: logID, capacity: capacity, clock: clock, submit: submit, status: status,
+	if _, err := deploymentEnrollmentProofBinding(authority.IssuerBase, authority.Audience, [32]byte{}); err != nil {
+		return nil, err
+	}
+	return &EnrollmentIssuer{authority: authority, keys: keys, logID: logID, capacity: capacity, clock: clock, submit: submit, status: status,
 		offers: make(map[[32]byte]enrollmentOffer), tokens: make(map[[32]byte]*enrollmentReservation)}, nil
 }
 
@@ -176,7 +185,7 @@ func (s *EnrollmentIssuer) nowLocked() (roughtime.Interval, error) {
 
 // statusLocked returns the sampled decision interval and signed expiry.
 func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now roughtime.Interval, allocating bool) (roughtime.Interval, uint64, error) {
-	observation, err := s.status(s.site, ref, now)
+	observation, err := s.status(s.authority.Site, ref, now)
 	if err != nil {
 		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, err)
 	}
@@ -190,7 +199,7 @@ func (s *EnrollmentIssuer) statusLocked(ref StatusReference, now roughtime.Inter
 	if now.LatestMS >= observation.claim.ValidUntilMS {
 		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, ErrTime)
 	}
-	revoked, err := observation.Revoked(s.site, ref, now.EarliestMS)
+	revoked, err := observation.Revoked(s.authority.Site, ref, now.EarliestMS)
 	if err != nil {
 		return roughtime.Interval{}, 0, errors.Join(ErrEnrollmentStatus, err)
 	}
@@ -369,7 +378,7 @@ func (s *EnrollmentIssuer) Redeem(token string, req EnrollmentRequest, material 
 	if req.Keys.Thumbprint() != reservation.offer.approval.Thumbprint {
 		return nil, ErrThumbprint
 	}
-	if err := VerifyEnrollmentProof(req.Proof, reservation.nonce, s.site, req.Keys.Ed25519[:]); err != nil {
+	if err := VerifyDeploymentEnrollmentProof(req.Proof, reservation.nonce, s.authority.Site, s.authority.IssuerBase, s.authority.Audience, reservation.offer.approval.Thumbprint, req.Keys.Ed25519[:]); err != nil {
 		return nil, errors.Join(errEnrollmentProof, err)
 	}
 	reservation.mu.Lock()
@@ -415,25 +424,25 @@ func (s *EnrollmentIssuer) prepareEnrollment(approval EnrollmentApproval, keys K
 		!bytes.Equal(material.MLDSA.PublicKey().Bytes(), s.keys.MLDSA[:]) {
 		return nil, ErrIssuer
 	}
-	claim := MemberClaim{ID: material.ID, Issuer: s.site, Thumbprint: approval.Thumbprint, Keys: keys,
+	claim := MemberClaim{ID: material.ID, Issuer: s.authority.Site, Thumbprint: approval.Thumbprint, Keys: keys,
 		Capabilities: approval.Capabilities, Status: approval.Status,
 		ValidFrom: approval.ValidFrom, ValidUntil: approval.ValidUntil}
 	payload, err := claim.Encode()
 	if err != nil {
 		return nil, err
 	}
-	envelope, err := cose.Sign(cose.Hybrid44, payload, "member-vc", nil, material.Ed25519, material.MLDSA)
+	envelope, err := cose.Sign(cose.Hybrid44, payload, "member-vc", s.authority.Audience[:], material.Ed25519, material.MLDSA)
 	if err != nil {
 		return nil, err
 	}
-	if err := envelope.Verify("member-vc", nil, s.keys.Ed25519[:], s.keys.MLDSA[:]); err != nil {
+	if err := envelope.Verify("member-vc", s.authority.Audience[:], s.keys.Ed25519[:], s.keys.MLDSA[:]); err != nil {
 		return nil, err
 	}
 	wire, err := envelope.Encode()
 	if err != nil {
 		return nil, err
 	}
-	context, err := cose.ExternalAAD("member-vc", nil)
+	context, err := cose.ExternalAAD("member-vc", s.authority.Audience[:])
 	if err != nil {
 		return nil, err
 	}

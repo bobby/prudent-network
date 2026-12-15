@@ -406,9 +406,11 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     let issuer_keys = KeySetBytes::from(&issuer_pk);
     let (_, member_sk) = derive_keyset_from_seed([0x55; 32]);
     let did = DidUri::new("did:web:issuer.example").expect("DID");
+    let audience = prudent_core::credentials::AdmissionAudience::new([0x21; 32]).unwrap();
     let device = DeviceEnrollment::new(&did, &member_sk);
     let issuer = OID4VCIIssuerBuilder::new(
         did.clone(),
+        audience,
         issuer_sk,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -440,7 +442,11 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         )
         .expect("token");
     let request = device
-        .credential_request(&token.c_nonce)
+        .credential_request_for_deployment(
+            &token.c_nonce,
+            "https://issuer.example/".parse().unwrap(),
+            &audience,
+        )
         .expect("PoP request");
     let request_json = serde_json::to_vec(&request).expect("wallet request JSON");
     let request = serde_json::from_slice(&request_json).expect("issuer request JSON");
@@ -482,7 +488,8 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         status,
         cache.clone(),
         log_id,
-    );
+    )
+    .with_admission_audience(audience);
     let scope = || Scope::admission("mesh.peer").expect("scope");
     let clock = prudent_core::clock::FixedClock::new(now);
     let (logged, verified) = device

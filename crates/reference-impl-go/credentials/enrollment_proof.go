@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -33,13 +34,6 @@ func enrollmentProofPayload(nonce, issuer string) ([]byte, error) {
 	return append(payload, issuer...), nil
 }
 
-// VerifyEnrollmentProof checks the strict COSE profile and the caller's
-// independently selected issuer, nonce and witnessed device signing key.
-// The issuer separately binds the four-key thumbprint and consumes the offer.
-func VerifyEnrollmentProof(wire []byte, nonce, issuer string, member ed25519.PublicKey) error {
-	return verifyEnrollmentProof(wire, nonce, issuer, nil, member)
-}
-
 // VerifyDeploymentEnrollmentProof checks the proof against a provisioned
 // canonical issuer base URL, the approved audience and the witnessed device.
 func VerifyDeploymentEnrollmentProof(wire []byte, nonce, issuer, issuerBase string, audience, device [32]byte, member ed25519.PublicKey) error {
@@ -52,7 +46,13 @@ func VerifyDeploymentEnrollmentProof(wire []byte, nonce, issuer, issuerBase stri
 
 func deploymentEnrollmentProofBinding(issuerBase string, audience, device [32]byte) ([96]byte, error) {
 	var binding [96]byte
-	if audience == ([32]byte{}) || len(issuerBase) > 1024 || !strings.HasPrefix(issuerBase, "https://") || !strings.HasSuffix(issuerBase, "/") {
+	if audience == ([32]byte{}) || len(issuerBase) >= 1024 {
+		return binding, ErrClaim
+	}
+	base, err := url.Parse(issuerBase)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil ||
+		base.RawQuery != "" || base.ForceQuery || strings.Contains(issuerBase, "#") ||
+		!strings.HasSuffix(base.Path, "/") || base.String() != issuerBase {
 		return binding, ErrClaim
 	}
 	digest := sha256.Sum256([]byte(issuerBase))

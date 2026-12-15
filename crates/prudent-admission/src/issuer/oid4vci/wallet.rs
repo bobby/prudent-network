@@ -20,7 +20,7 @@ use crate::{
 };
 
 use super::{
-    issuer::{build_proof, build_proof_with_context, deployment_proof_binding},
+    issuer::{build_proof_with_context, deployment_proof_binding},
     types::{
         issuer_base, ProofOfPossession, SubjectKeysWire, MAX_OID4VCI_ENVELOPE_STRING_BYTES,
         SUPPORTED_CREDENTIAL_CONFIGURATION_ID,
@@ -169,11 +169,6 @@ impl<'a> DeviceEnrollment<'a> {
     /// Identifier to share with the enrollment witness before requesting an offer.
     pub fn thumbprint(&self) -> Result<PubkeyThumbprint, ThumbprintError> {
         self.public.thumbprint()
-    }
-
-    /// Build a request that presents only the public keys and their proof.
-    pub fn credential_request(&self, c_nonce: &str) -> Result<CredentialRequest, OID4VCIError> {
-        Ok(self.request_with_proof(build_proof(c_nonce, self.issuer, &self.keys.ed25519)?))
     }
 
     /// Build the proof for a trusted issuer URL and an approved deployment.

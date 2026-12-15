@@ -965,8 +965,18 @@ log_verifier_key = "{key}"
     let mut other = *audience.as_bytes();
     other[31] ^= 1;
     let other_audience = AdmissionAudience::new(other).unwrap();
+    let mut empty_binding = proof.clone();
+    empty_binding.proof.cose_sign1 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        prudent_core::oid4vci::sign_proof_with_context(
+            &token.c_nonce,
+            &did,
+            CosePurpose::Oid4vciProof.into(),
+            &device_keys.ed25519,
+        )
+        .unwrap(),
+    );
     for rejected in [
-        enrollment.credential_request(&token.c_nonce).unwrap(),
+        empty_binding,
         enrollment
             .credential_request_for_deployment(&token.c_nonce, issuer_url, &other_audience)
             .unwrap(),

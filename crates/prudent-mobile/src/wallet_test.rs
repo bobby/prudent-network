@@ -108,6 +108,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let issuer = Arc::new(
         OID4VCIIssuerBuilder::new(
             did.clone(),
+            AdmissionAudience::new(DEPLOYMENT).unwrap(),
             issuer_signer.keys,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
@@ -115,7 +116,6 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
         .credential_issuer(issuer_url.clone())
         .expect("issuer HTTPS location")
-        .admission_audience(AdmissionAudience::new(DEPLOYMENT).unwrap())
         .build(),
     );
     let status_url = format!("https://{address}/status/0.cbor");

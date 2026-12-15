@@ -54,6 +54,10 @@ impl RequestMaterial for FixtureMaterial {
     }
 }
 
+fn audience() -> prudent_core::credentials::AdmissionAudience {
+    prudent_core::credentials::AdmissionAudience::new([0x21; 32]).unwrap()
+}
+
 #[tokio::test]
 async fn witnessed_offer_redeems_over_http_once() {
     let did = DidUri::new("did:web:issuer.example").expect("DID");
@@ -64,6 +68,7 @@ async fn witnessed_offer_redeems_over_http_once() {
     let log = Arc::new(MemoryContentLog::new(LogId([0xa3; 32])));
     let issuer = OID4VCIIssuerBuilder::new(
         did.clone(),
+        audience(),
         issuer_keys,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -138,7 +143,11 @@ async fn witnessed_offer_redeems_over_http_once() {
             .body(body)
     };
     let wrong_proof = device
-        .credential_request("wrong challenge")
+        .credential_request_for_deployment(
+            "wrong challenge",
+            "https://issuer.example/".parse().unwrap(),
+            &audience(),
+        )
         .expect("request");
     let rejected = credential_post(serde_json::to_vec(&wrong_proof).expect("JSON"))
         .bearer_auth(&token.access_token)
@@ -151,7 +160,13 @@ async fn witnessed_offer_redeems_over_http_once() {
         r#"{"error":"invalid_proof"}"#
     );
 
-    let request = device.credential_request(&token.c_nonce).expect("request");
+    let request = device
+        .credential_request_for_deployment(
+            &token.c_nonce,
+            "https://issuer.example/".parse().unwrap(),
+            &audience(),
+        )
+        .expect("request");
     let request = serde_json::to_vec(&request).expect("request JSON");
     let no_auth = credential_post(request.clone())
         .send()
@@ -184,7 +199,7 @@ async fn witnessed_offer_redeems_over_http_once() {
     logged
         .envelope
         .verify_bytes(
-            CosePurpose::MemberVc,
+            audience().context(CosePurpose::MemberVc),
             &issuer_public.ed25519,
             &issuer_public.mldsa,
         )
@@ -281,7 +296,8 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
     assert!(matches!(
         WalletHttps::new(
             url::Url::parse(&format!("http://{address}/site")).unwrap(),
-            root.clone()
+            root.clone(),
+            audience(),
         ),
         Err(WalletHttpsError::IssuerUrl)
     ));
@@ -298,6 +314,7 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
     });
     let issuer = OID4VCIIssuerBuilder::new(
         did.clone(),
+        audience(),
         issuer_keys,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -334,7 +351,8 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         status,
         wallet_cache.clone(),
         log_id,
-    );
+    )
+    .with_admission_audience(audience());
     let offer = issuer.generate_offer(
         [0xb4; 32],
         enrollment.thumbprint().expect("witnessed device"),
@@ -371,9 +389,26 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
             }),
         );
     let server = tokio::spawn(async move { axum::serve(listener, router).await });
-    let client = WalletHttps::new(issuer_url.clone(), root.clone()).expect("wallet client");
+    let client =
+        WalletHttps::new(issuer_url.clone(), root.clone(), audience()).expect("wallet client");
     let scope = || Scope::admission("mesh.peer").expect("scope");
     let clock = FixedClock::new(NOW);
+    let foreign_verifier = verifier.with_admission_audience(
+        prudent_core::credentials::AdmissionAudience::new([0x22; 32]).unwrap(),
+    );
+    assert!(matches!(
+        client
+            .redeem(
+                &enrollment,
+                &offer,
+                None,
+                &foreign_verifier,
+                scope(),
+                clock.decision()
+            )
+            .await,
+        Err(WalletHttpsError::Audience),
+    ));
     let mut wrong_site = offer.clone();
     wrong_site.credential_issuer = format!("https://{address}/unexpected");
     assert!(matches!(
@@ -395,7 +430,8 @@ async fn wallet_redeems_only_over_the_approved_https_endpoint() {
         ("large/", None),
     ] {
         let base = url::Url::parse(&format!("https://{address}/{base}")).expect("fixture base");
-        let client = WalletHttps::new(base.clone(), root.clone()).expect("fixture wallet");
+        let client =
+            WalletHttps::new(base.clone(), root.clone(), audience()).expect("fixture wallet");
         let mut routed_offer = offer.clone();
         routed_offer.credential_issuer = base.into();
         let outcome = client
@@ -484,6 +520,7 @@ async fn wallet_redeems_go_https_fixture() {
     let wallet = WalletHttps::new(
         url::Url::parse(&base).expect("issuer URL"),
         reqwest::Certificate::from_der(&cert).expect("Go fixture TLS pin"),
+        audience(),
     )
     .expect("wallet");
 
@@ -533,7 +570,8 @@ async fn wallet_redeems_go_https_fixture() {
         status,
         cache,
         log_id,
-    );
+    )
+    .with_admission_audience(audience());
 
     assert!(matches!(
         wallet

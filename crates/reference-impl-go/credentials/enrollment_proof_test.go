@@ -11,6 +11,10 @@ import (
 	"github.com/bobby/prudent-network/crates/reference-impl-go/cose"
 )
 
+func verifyHistoricalEnrollmentProof(wire []byte, nonce, issuer string, key ed25519.PublicKey) error {
+	return verifyEnrollmentProof(wire, nonce, issuer, nil, key)
+}
+
 func TestIndependentEnrollmentProof(t *testing.T) {
 	const nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
 	const issuer = "did:web:site.example"
@@ -27,7 +31,7 @@ func TestIndependentEnrollmentProof(t *testing.T) {
 	for name, challenge := range map[string]string{"challenge": nonce, "utf8-byte-boundary": strings.Repeat("é", 2048)} {
 		t.Run(name, func(t *testing.T) {
 			wire := fixture(name)
-			if err := VerifyEnrollmentProof(wire, challenge, issuer, public); err != nil {
+			if err := verifyHistoricalEnrollmentProof(wire, challenge, issuer, public); err != nil {
 				t.Fatal(err)
 			}
 			payload, err := enrollmentProofPayload(challenge, issuer)
@@ -45,7 +49,7 @@ func TestIndependentEnrollmentProof(t *testing.T) {
 		})
 	}
 	for _, name := range []string{"wrong-purpose", "wrong-tag", "trailing-field", "noncanonical-array"} {
-		if err := VerifyEnrollmentProof(fixture(name), nonce, issuer, public); err == nil {
+		if err := verifyHistoricalEnrollmentProof(fixture(name), nonce, issuer, public); err == nil {
 			t.Fatalf("accepted %s", name)
 		}
 	}
@@ -93,12 +97,12 @@ func TestIndependentEnrollmentProof(t *testing.T) {
 	for _, check := range []struct{ nonce, issuer string }{
 		{"other-nonce", issuer}, {nonce, "did:web:other.example"}, {strings.Repeat("é", 2048) + "a", issuer},
 	} {
-		if err := VerifyEnrollmentProof(valid, check.nonce, check.issuer, public); err == nil {
+		if err := verifyHistoricalEnrollmentProof(valid, check.nonce, check.issuer, public); err == nil {
 			t.Fatal("accepted a substituted issuer, nonce, or oversize challenge")
 		}
 	}
 	wrongKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey)
-	if err := VerifyEnrollmentProof(valid, nonce, issuer, wrongKey); err == nil {
+	if err := verifyHistoricalEnrollmentProof(valid, nonce, issuer, wrongKey); err == nil {
 		t.Fatal("accepted proof under a different device key")
 	}
 }

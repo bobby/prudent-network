@@ -74,7 +74,7 @@ pub struct OID4VCIIssuerBuilder {
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
     status_max_age_ms: u64,
-    audience: Option<AdmissionAudience>,
+    audience: AdmissionAudience,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
 }
@@ -83,13 +83,14 @@ impl OID4VCIIssuerBuilder {
     /// Start a build with the four required dependencies.
     pub fn new(
         issuer_did: DidUri,
+        audience: AdmissionAudience,
         site_secret: SecretKeyBundle,
         pre_auth_store: Arc<dyn PreAuthCodeStore>,
         access_token_store: Arc<dyn AccessTokenStore>,
         rekor_submitter: Arc<dyn ContentLogSubmitter>,
     ) -> Self {
         let credential_issuer = format!(
-            "https://{}",
+            "https://{}/",
             issuer_did
                 .as_str()
                 .strip_prefix("did:web:")
@@ -104,7 +105,7 @@ impl OID4VCIIssuerBuilder {
             rekor_submitter,
             status_provider: None,
             status_max_age_ms: u64::MAX,
-            audience: None,
+            audience,
             pre_auth_code_ttl_ms: DEFAULT_PRE_AUTH_CODE_TTL_MS,
             access_token_ttl_ms: DEFAULT_ACCESS_TOKEN_TTL_MS,
         }
@@ -127,12 +128,6 @@ impl OID4VCIIssuerBuilder {
     /// bucket's signed issue time.
     pub fn status_max_age(mut self, age_ms: NonZeroU64) -> Self {
         self.status_max_age_ms = self.status_max_age_ms.min(age_ms.get());
-        self
-    }
-
-    /// Sign credentials and their transparency commitments for one deployment.
-    pub fn admission_audience(mut self, audience: AdmissionAudience) -> Self {
-        self.audience = Some(audience);
         self
     }
 
@@ -191,7 +186,7 @@ pub struct OID4VCIIssuer {
     rekor_submitter: Arc<dyn ContentLogSubmitter>,
     status_provider: Option<Arc<dyn StatusBucketProvider>>,
     status_max_age_ms: u64,
-    audience: Option<AdmissionAudience>,
+    audience: AdmissionAudience,
     pre_auth_code_ttl_ms: u64,
     access_token_ttl_ms: u64,
     token_exchange: Arc<Mutex<()>>,
@@ -332,7 +327,7 @@ impl OID4VCIIssuer {
     ) -> Result<AuthorizedDeviceApproval, OID4VCIError> {
         use crate::verifier::{MembershipEvidence, TrustedRoot, Verifier};
 
-        let audience = self.audience.ok_or(OID4VCIError::DeviceAdditionScope)?;
+        let audience = self.audience;
         let provider = self
             .status_provider
             .clone()
@@ -400,7 +395,7 @@ impl OID4VCIIssuer {
         time: DecisionTime,
     ) -> Result<CredentialOffer, OID4VCIError> {
         if addition.action != DeviceApprovalAction::Add
-            || self.audience != Some(addition.audience)
+            || self.audience != addition.audience
             || self.issuer_did != addition.issuer
             || self.site_secret.public_keys().thumbprint() != addition.root
         {
@@ -844,15 +839,10 @@ impl OID4VCIIssuer {
         // (the one inside `subject_keys`). Verify against that.
         let ed_pk = ed25519_dalek::VerifyingKey::from_bytes(&subject_keys.ed25519)
             .map_err(|_| OID4VCIError::SubjectKeysDecode("ed25519 not on curve"))?;
-        let binding = self.audience.as_ref().map(|audience| {
-            deployment_proof_binding(audience, &computed_thumb, &self.credential_issuer)
-        });
-        let context = binding.as_ref().map_or(
-            CoseContext::new(CosePurpose::Oid4vciProof),
-            oid4vci::DeploymentProofBinding::context,
-        );
+        let binding =
+            deployment_proof_binding(&self.audience, &computed_thumb, &self.credential_issuer);
         proof_env
-            .verify(context, &ed_pk)
+            .verify(binding.context(), &ed_pk)
             .map_err(|_| OID4VCIError::ProofSignatureFailed)?;
         // Serialize validated requests for this token. A transient log failure
         // retains the identical signed artifact/opening/anchor for the retry.
@@ -881,10 +871,7 @@ impl OID4VCIIssuer {
                 valid_until: token_entry.pre_auth.vc_valid_until_ms,
                 status_list_ref: token_entry.pre_auth.status_list_ref.clone(),
             };
-            let context = match self.audience.as_ref() {
-                Some(audience) => audience.context(CosePurpose::MemberVc),
-                None => CoseContext::new(CosePurpose::MemberVc),
-            };
+            let context = self.audience.context(CosePurpose::MemberVc);
             let artifact = HybridEnvelope44::sign(
                 vc.encode_payload(),
                 context,
@@ -990,21 +977,6 @@ fn proof_input_too_large(error: oid4vci::ProofNonceTooLarge) -> OID4VCIError {
     }
 }
 
-/// Build a `ProofOfPossession` envelope from raw c_nonce + member
-/// Ed25519 signing key. Convenience for tests + wallets.
-pub fn build_proof(
-    c_nonce: &str,
-    issuer_did: &DidUri,
-    member_ed25519_sk: &ed25519_dalek::SigningKey,
-) -> Result<ProofOfPossession, OID4VCIError> {
-    build_proof_with_context(
-        c_nonce,
-        issuer_did,
-        CosePurpose::Oid4vciProof.into(),
-        member_ed25519_sk,
-    )
-}
-
 pub(crate) fn deployment_proof_binding(
     audience: &AdmissionAudience,
     device: &PubkeyThumbprint,
@@ -1046,6 +1018,7 @@ mod tests {
         let (_typed, secrets) = derive_keyset_from_seed([site_seed; 32]);
         let issuer = OID4VCIIssuerBuilder::new(
             did.clone(),
+            AdmissionAudience::new([0x21; 32]).unwrap(),
             secrets,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
