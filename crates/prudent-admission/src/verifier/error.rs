@@ -353,7 +353,10 @@ pub enum VerifierError {
     #[error("RAC issuer mismatch: expected {expected}, got {actual}")]
     RacIssuerMismatch { expected: String, actual: String },
 
-    /// `now > rac.valid_until` — the 1-hour validity window elapsed.
+    #[error("RAC validation requires an approved deployment audience")]
+    RacDeploymentPolicy,
+
+    /// The decision reaches or exceeds the exclusive RAC expiry.
     #[error("RAC expired: now={now} > valid_until={valid_until}")]
     RacExpired { now: u64, valid_until: u64 },
 

@@ -618,7 +618,10 @@ this package; the compact messages below identify it without repeating it.
 A raw key registration, signature-only chain walk or optional revocation check
 is insufficient. Caller-selected evidence does not establish completeness of
 an issuer's Delta feed; authoritative feed/publication policy remains required
-by §11 and the production-source gates.
+by §11 and the production-source gates. Issuer, client and receiver require
+an independently configured Admission audience. The Site verifies membership
+under that policy. The challenge and RAC each authenticate the full 32-byte
+Admission audience as their COSE external binding.
 
 `credential_digest` is:
 
@@ -664,7 +667,7 @@ bucket (ADR-0101), further bounded by consumed checkpoint freshness (ADR-0103).
 This includes local freshness constraints, not just signed credential expiry.
 `valid_until` is the
 minimum of that ceiling and five minutes after issuance. The client verifies
-the expected Site DID and pinned COSE key/purpose, exact credential/subject key,
+the expected Site DID, pinned COSE key, purpose and audience, exact credential/subject key,
 and bounded time interval before signing. It must not sign an arbitrary
 unverified challenge supplied by a peer.
 
@@ -678,12 +681,12 @@ reaffirm_proof = {
 ```
 
 The raw Ed25519 member proof directly signs
-`b"prudent-rac-proof-v2\0"` followed by a **u32 big-endian length before every
+`b"prudent-rac-proof-v3\0"` followed by a **u32 big-endian length before every
 field**, in this exact order: challenge ID, nonce, Site timestamp, challenge
-expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes). All
+expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes), and the full Admission audience (32 bytes). All
 three times are eight-byte big-endian values. The issuer reconstructs the
 challenge from immutable cached state; redundant nonce/time/VC echoes are
-removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input` ([ADR-0144](decisions/ADR-0144-rac-member-signing-input.md), L25).
+removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input_with_audience` ([ADR-0144](decisions/ADR-0144-rac-member-signing-input.md), L25).
 
 On a valid proof the issuer returns `COSE_Sign1` under purpose `reaffirmation`,
 with this eight-field payload:

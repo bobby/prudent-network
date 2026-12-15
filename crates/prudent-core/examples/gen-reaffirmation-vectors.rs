@@ -1,12 +1,16 @@
 //! Public synthetic ADR-0100 wire/proof witnesses. Never deploy these keys.
 use dcbor::{CBORCase, Map, CBOR};
+use ed25519_dalek::Signer;
 use prudent_core::{
     codec::{
         cbor::decode_with_limit, cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose,
     },
     credentials::{AdmissionAudience, DidUri, MemberCredentialDigest, MemberVC, Rac},
     identity::{derive_keyset_from_seed, KeySetBytes},
-    reaffirmation::{proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
+    reaffirmation::{
+        proof_signing_input_with_audience, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest,
+        RAC_DEPLOYMENT_PROOF_DOMAIN_TAG,
+    },
 };
 use std::{fs, path::Path};
 
@@ -65,21 +69,26 @@ fn main() {
         credential_digest: digest,
         site_did: request.target_site_did.clone(),
     };
+    let audience = AdmissionAudience::new([0x31; 32]).unwrap();
     let signed = Ed25519Envelope::sign(
         challenge.encode_payload(),
         CosePurpose::ReaffirmationChallenge,
         &site.ed25519,
     )
     .unwrap();
-    let proof = ReAffirmProof::from_challenge(
-        &signed,
-        &challenge.site_did,
-        &site.ed25519.verifying_key(),
-        &member,
-        &subject.ed25519,
-        now + 1000,
-    )
-    .unwrap();
+    // Reproduce the archived proof bytes for downgrade rejection fixtures.
+    let scoped_input =
+        proof_signing_input_with_audience(&challenge, &site_keys.ed25519.to_bytes(), &audience);
+    let mut archived_input = b"prudent-rac-proof-v2\0".to_vec();
+    let audience_field_len = 4 + audience.as_bytes().len();
+    archived_input.extend_from_slice(
+        &scoped_input
+            [RAC_DEPLOYMENT_PROOF_DOMAIN_TAG.len()..scoped_input.len() - audience_field_len],
+    );
+    let proof = ReAffirmProof {
+        challenge_id: challenge.challenge_id,
+        member_sig: subject.ed25519.sign(&archived_input).to_bytes(),
+    };
     let rac = Rac {
         rac_id: [0x33; 16],
         vc_id_ref: claim.vc_id,
@@ -103,7 +112,6 @@ fn main() {
     ] {
         fs::write(root.join(format!("positive/{name}.cbor")), wire).unwrap();
     }
-    let audience = AdmissionAudience::new([0x31; 32]).unwrap();
     let scoped_member = HybridEnvelope44::sign(
         claim.encode_payload(),
         audience.context(CosePurpose::MemberVc),
@@ -238,6 +246,6 @@ fn main() {
     let metadata=format!("site_ed25519\t{}\nsite_mldsa44\t{}\nmember_ed25519\t{}\nsynthetic_member_ed_seed\t{}\ncredential_digest\t{}\nproof_input\t{}\n",
         hex(&site_keys.ed25519.to_bytes()),hex(&KeySetBytes::from(&site_keys).mldsa),
         hex(&subject.ed25519.verifying_key().to_bytes()),hex(&subject.ed25519.to_bytes()),
-        hex(&digest.0),hex(&proof_signing_input(&challenge, &site_keys.ed25519.to_bytes())));
+        hex(&digest.0),hex(&archived_input));
     fs::write(root.join("synthetic-witness.tsv"), metadata).unwrap();
 }

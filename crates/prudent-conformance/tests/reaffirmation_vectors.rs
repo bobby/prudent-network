@@ -1,9 +1,9 @@
 //! ADR-0100 locked wire, content-binding and raw member proof witnesses.
-use ed25519_dalek::{SigningKey, VerifyingKey};
+use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use prudent_core::{
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
     credentials::{AdmissionAudience, MemberCredentialDigest, Rac},
-    reaffirmation::{proof_signing_input, ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
+    reaffirmation::{ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
 };
 use std::{collections::HashMap, fs, path::PathBuf};
 fn root() -> PathBuf {
@@ -94,24 +94,24 @@ fn signed_flow_content_and_reciprocal_proof_bytes_match() {
     let challenge = ReAffirmChallenge::decode_from_envelope(&envelope).unwrap();
     assert_eq!(challenge.credential_digest, digest);
     assert_eq!(challenge.vc_id, request.vc_id);
-    assert_eq!(
-        proof_signing_input(&challenge, site.as_bytes()).as_slice(),
-        k["proof_input"]
-    );
     let proof = ReAffirmProof::decode(&read("positive/proof.cbor")).unwrap();
     assert_eq!(proof.encode(), read("positive/proof.cbor"));
     let synthetic =
         SigningKey::from_bytes(k["synthetic_member_ed_seed"].as_slice().try_into().unwrap());
-    let built = ReAffirmProof::from_challenge(
+    synthetic
+        .verifying_key()
+        .verify_strict(&k["proof_input"], &Signature::from_bytes(&proof.member_sig))
+        .unwrap();
+    assert!(ReAffirmProof::from_challenge_for_audience(
         &envelope,
         &request.target_site_did,
         &site,
         &member,
         &synthetic,
         challenge.site_timestamp + 1000,
+        &AdmissionAudience::new([0x31; 32]).unwrap(),
     )
-    .unwrap();
-    assert_eq!(built.encode(), proof.encode());
+    .is_err());
     let rac_env = Ed25519Envelope::decode(&read("positive/rac.cbor")).unwrap();
     rac_env.verify(CosePurpose::Reaffirmation, &site).unwrap();
     let rac = Rac::decode_from_envelope(&rac_env).unwrap();

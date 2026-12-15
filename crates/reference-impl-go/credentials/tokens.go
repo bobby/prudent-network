@@ -85,12 +85,6 @@ func (claim *ReaffirmationClaim) Encode() ([]byte, error) {
 	return appendBytes(appendText(wire, "credential_digest"), claim.CredentialDigest[:]), nil
 }
 
-// VerifyReaffirmation authenticates the token's signed claim. Using it as
-// liveness evidence also requires a prior authenticated membership decision.
-func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
-	return verifyReaffirmation(wire, issuer, edPublic, now, nil)
-}
-
 // VerifyReaffirmationForAudience authenticates a RAC for the selected deployment.
 func VerifyReaffirmationForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*ReaffirmationClaim, error) {
 	if audience == ([32]byte{}) {

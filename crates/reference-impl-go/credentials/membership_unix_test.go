@@ -359,23 +359,28 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				return signed
 			}
 			signed := signChallenge(challenge)
-			proof, err := signReaffirmationProof(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, verifier.audience)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, result, now); err != nil {
-				t.Fatal(err)
-			}
-			changed := challenge
-			changed.Nonce[0] ^= 1
-			if err := VerifyReaffirmationProof(proof, signChallenge(changed), anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrReaffirmationProof) {
-				t.Fatalf("proof transferred to a different signed challenge: %v", err)
-			}
-			forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
-			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrMembershipPolicy) {
-				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+			if !c.scoped {
+				if err := VerifyReaffirmationProof(nil, signed, anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("unscoped response proved membership: %v", err)
+				}
 			}
 			if c.scoped {
+				proof, err := SignReaffirmationProofForAudience(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, audience)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, result, now); err != nil {
+					t.Fatal(err)
+				}
+				changed := challenge
+				changed.Nonce[0] ^= 1
+				if err := VerifyReaffirmationProof(proof, signChallenge(changed), anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrReaffirmationProof) {
+					t.Fatalf("proof transferred to a different signed challenge: %v", err)
+				}
+				forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
+				if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+				}
 				reaffirmationIssuer, err := NewReaffirmationIssuerForAudience(anchor, aKeys.Ed25519, 8,
 					func() (uint64, error) { return now, nil }, audience)
 				if err != nil {
@@ -466,6 +471,12 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			rac := ReaffirmationClaim{MemberID: result.Member.ID, CredentialDigest: challenge.Digest,
 				Issuer: anchor, IssuedAt: now, ValidUntil: now + 20_000}
 			token := signMembershipRAC(t, rac, aEd, binding)
+			if !c.scoped {
+				if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("unscoped approval established liveness: %v", err)
+				}
+				return
+			}
 			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); err != nil || live.ValidUntilMS != now+10_000 {
 				t.Fatalf("cached liveness inherited the wrong authority deadline: %v", err)
 			}

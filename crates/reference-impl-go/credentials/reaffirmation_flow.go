@@ -190,24 +190,13 @@ func decodeReaffirmingMember(wire []byte) (*MemberClaim, error) {
 	return DecodeMemberClaim(envelope.Payload)
 }
 
-func authenticateReaffirmationChallenge(wire []byte, expectedSite string, siteKey [32]byte) (ReaffirmationChallenge, error) {
-	return authenticateReaffirmationChallengeForAudience(wire, expectedSite, siteKey, nil)
-}
-
-func reaffirmationAudienceBinding(audience *[32]byte) []byte {
-	if audience == nil {
-		return nil
-	}
-	return audience[:]
-}
-
-func authenticateReaffirmationChallengeForAudience(wire []byte, expectedSite string, siteKey [32]byte,
-	audience *[32]byte) (ReaffirmationChallenge, error) {
+func authenticateReaffirmationChallenge(wire []byte, expectedSite string, siteKey [32]byte,
+	binding []byte) (ReaffirmationChallenge, error) {
 	envelope, err := cose.Decode(wire, cose.Sign1, maxReaffirmationMessage)
 	if err != nil {
 		return ReaffirmationChallenge{}, err
 	}
-	if err := envelope.Verify("reaffirmation-challenge", reaffirmationAudienceBinding(audience), siteKey[:], nil); err != nil {
+	if err := envelope.Verify("reaffirmation-challenge", binding, siteKey[:], nil); err != nil {
 		return ReaffirmationChallenge{}, err
 	}
 	challenge, err := DecodeReaffirmationChallenge(envelope.Payload)
@@ -220,40 +209,25 @@ func authenticateReaffirmationChallengeForAudience(wire []byte, expectedSite str
 	return challenge, nil
 }
 
-// ReaffirmationProofSigningInput is the ADR-0144 Ed25519 signing input.
-// Authenticate the challenge before passing it to a signer.
-func ReaffirmationProofSigningInput(challenge ReaffirmationChallenge, siteKey [32]byte) ([]byte, error) {
-	return reaffirmationProofSigningInput(challenge, siteKey, nil)
-}
-
-func reaffirmationProofSigningInput(challenge ReaffirmationChallenge, siteKey [32]byte, audience *[32]byte) ([]byte, error) {
+// ReaffirmationProofSigningInput is the Ed25519 signing input for one
+// independently provisioned deployment. Authenticate the challenge first.
+func ReaffirmationProofSigningInput(challenge ReaffirmationChallenge, siteKey [32]byte, audience [32]byte) ([]byte, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
 	if err := challenge.validate(); err != nil {
 		return nil, err
 	}
-	wire := []byte("prudent-rac-proof-v2\x00")
-	if audience != nil {
-		wire = []byte("prudent-rac-proof-v3\x00")
-	}
+	wire := []byte("prudent-rac-proof-v3\x00")
 	for _, data := range [][]byte{
 		challenge.ID[:], challenge.Nonce[:], binary.BigEndian.AppendUint64(nil, challenge.SiteTimestamp),
 		binary.BigEndian.AppendUint64(nil, challenge.ValidUntil), binary.BigEndian.AppendUint64(nil, challenge.AuthorityValidUntil),
-		challenge.MemberID[:], challenge.Digest[:], []byte(challenge.Site), siteKey[:],
+		challenge.MemberID[:], challenge.Digest[:], []byte(challenge.Site), siteKey[:], audience[:],
 	} {
 		wire = binary.BigEndian.AppendUint32(wire, uint32(len(data)))
 		wire = append(wire, data...)
 	}
-	if audience != nil {
-		wire = binary.BigEndian.AppendUint32(wire, uint32(len(audience)))
-		wire = append(wire, audience[:]...)
-	}
 	return wire, nil
-}
-
-// SignReaffirmationProof verifies the Site signature, expected Site, exact
-// member envelope and validity bounds before using the member signing key.
-func SignReaffirmationProof(challengeWire, memberWire []byte, expectedSite string, siteKey [32]byte,
-	memberKey ed25519.PrivateKey, nowMS uint64) ([]byte, error) {
-	return signReaffirmationProof(challengeWire, memberWire, expectedSite, siteKey, memberKey, nowMS, nil)
 }
 
 // SignReaffirmationProofForAudience requires the independently provisioned
@@ -263,12 +237,7 @@ func SignReaffirmationProofForAudience(challengeWire, memberWire []byte, expecte
 	if audience == ([32]byte{}) {
 		return nil, ErrMembershipPolicy
 	}
-	return signReaffirmationProof(challengeWire, memberWire, expectedSite, siteKey, memberKey, nowMS, &audience)
-}
-
-func signReaffirmationProof(challengeWire, memberWire []byte, expectedSite string, siteKey [32]byte,
-	memberKey ed25519.PrivateKey, nowMS uint64, audience *[32]byte) ([]byte, error) {
-	challenge, err := authenticateReaffirmationChallengeForAudience(challengeWire, expectedSite, siteKey, audience)
+	challenge, err := authenticateReaffirmationChallenge(challengeWire, expectedSite, siteKey, audience[:])
 	if err != nil {
 		return nil, err
 	}
@@ -289,7 +258,7 @@ func signReaffirmationProof(challengeWire, memberWire []byte, expectedSite strin
 		challenge.AuthorityValidUntil > member.ValidUntil {
 		return nil, ErrTime
 	}
-	input, err := reaffirmationProofSigningInput(challenge, siteKey, audience)
+	input, err := ReaffirmationProofSigningInput(challenge, siteKey, audience)
 	if err != nil {
 		return nil, err
 	}
@@ -309,11 +278,11 @@ type memberProofBinding struct {
 // before releasing a RAC.
 func VerifyReaffirmationProof(proofWire, challengeWire []byte, expectedSite string, siteKey [32]byte,
 	member VerifiedMembership, nowMS uint64) error {
-	if member.verifier == nil {
+	if member.verifier == nil || member.verifier.audience == nil {
 		return ErrMembershipPolicy
 	}
 	audience := member.verifier.audience
-	challenge, err := authenticateReaffirmationChallengeForAudience(challengeWire, expectedSite, siteKey, audience)
+	challenge, err := authenticateReaffirmationChallenge(challengeWire, expectedSite, siteKey, audience[:])
 	if err != nil {
 		return err
 	}
@@ -321,11 +290,11 @@ func VerifyReaffirmationProof(proofWire, challengeWire []byte, expectedSite stri
 	if err != nil {
 		return err
 	}
-	return verifyReaffirmationProof(proof, challenge, siteKey, member.reaffirmation, nowMS, audience)
+	return verifyReaffirmationProof(proof, challenge, siteKey, member.reaffirmation, nowMS, *audience)
 }
 
 func verifyReaffirmationProof(proof ReaffirmationProof, challenge ReaffirmationChallenge, siteKey [32]byte,
-	member memberProofBinding, nowMS uint64, audience *[32]byte) error {
+	member memberProofBinding, nowMS uint64, audience [32]byte) error {
 	if nowMS < member.from || nowMS >= member.until || nowMS < challenge.SiteTimestamp || nowMS >= challenge.ValidUntil {
 		return ErrTime
 	}
@@ -335,7 +304,7 @@ func verifyReaffirmationProof(proof ReaffirmationProof, challenge ReaffirmationC
 	if subtle.ConstantTimeCompare(proof.ChallengeID[:], challenge.ID[:]) != 1 {
 		return ErrReaffirmationProof
 	}
-	input, err := reaffirmationProofSigningInput(challenge, siteKey, audience)
+	input, err := ReaffirmationProofSigningInput(challenge, siteKey, audience)
 	if err != nil {
 		return err
 	}

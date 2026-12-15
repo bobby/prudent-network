@@ -62,7 +62,77 @@ fn flow(world: &World) {
 }
 #[test]
 fn within_site_full_signed_round_trip() {
-    flow(&World::new(0));
+    flow(&World::scoped(0));
+}
+
+#[test]
+fn unscoped_policy_cannot_issue_or_authenticate_reaffirmation() {
+    use prudent_core::clock::FixedClock;
+
+    let world = World::new(0);
+    let site = &world.sites[0];
+    assert!(matches!(
+        RacServer::new(
+            world.verifier.clone(),
+            site.secret.ed25519.clone(),
+            Arc::new(InMemoryChallengeStore::new())
+        ),
+        Err(RacError::DeploymentPolicy)
+    ));
+
+    let scoped = World::scoped(0);
+    let server = scoped.server(Arc::new(InMemoryChallengeStore::new()));
+    let challenge = scoped.challenge(&server, NOW);
+    let proof = scoped.proof(&challenge, NOW);
+    let time = || FixedClock::new(NOW + 1).decision();
+    let issued = server
+        .handle_proof(&proof.encode(), &scoped.evidence, time(), [0; 16])
+        .unwrap();
+    let member = world
+        .verifier
+        .authenticate_member(&world.evidence, time())
+        .unwrap();
+    assert!(matches!(
+        world
+            .verifier
+            .verify_rac(&issued.envelope, &member, &site.did, time()),
+        Err(VerifierError::RacDeploymentPolicy)
+    ));
+
+    let legacy_challenge = Ed25519Envelope::sign(
+        World::decode_challenge(&challenge).encode_payload(),
+        CosePurpose::ReaffirmationChallenge,
+        &site.secret.ed25519,
+    )
+    .unwrap();
+    assert!(matches!(
+        ReAffirmProof::from_challenge_for_audience(
+            &legacy_challenge,
+            &site.did,
+            &server.site_verifying_key(),
+            &scoped.evidence.envelope.envelope,
+            &scoped.member.secret.ed25519,
+            NOW,
+            &rac_audience(),
+        ),
+        Err(ReAffirmError::ChallengeSignature(_))
+    ));
+    let legacy_rac = Ed25519Envelope::sign(
+        issued.rac.encode_payload(),
+        CosePurpose::Reaffirmation,
+        &site.secret.ed25519,
+    )
+    .unwrap();
+    let member = scoped
+        .verifier
+        .authenticate_member(&scoped.evidence, time())
+        .unwrap();
+    assert!(matches!(
+        scoped
+            .verifier
+            .verify_rac(&legacy_rac, &member, &site.did, time()),
+        Err(VerifierError::CoseSign1(_))
+    ));
 }
 
 #[test]
@@ -74,7 +144,7 @@ fn reaffirmation_authenticates_the_configured_deployment_at_every_step() {
     let mut other = *a.as_bytes();
     other[31] ^= 1;
     let b = AdmissionAudience::new(other).unwrap();
-    let mut world = World::new(1);
+    let mut world = World::scoped(1);
     world.publish_for_audience(NOW, Some(&a));
     world.verifier = world.verifier.with_admission_audience(a);
     let store = Arc::new(InMemoryChallengeStore::new());
@@ -110,7 +180,7 @@ fn reaffirmation_authenticates_the_configured_deployment_at_every_step() {
         other_server.handle_proof(&proof.encode(), &world.evidence, time(), [0; 16]),
         Err(RacError::ChallengeScopeMismatch)
     ));
-    let other_input = proof_signing_input_with_audience(&fields, site_key.as_bytes(), Some(&b));
+    let other_input = proof_signing_input_with_audience(&fields, site_key.as_bytes(), &b);
     let foreign_proof = ReAffirmProof {
         challenge_id: fields.challenge_id,
         member_sig: world.member.secret.ed25519.sign(&other_input).to_bytes(),
@@ -146,16 +216,16 @@ fn reaffirmation_authenticates_the_configured_deployment_at_every_step() {
 }
 #[test]
 fn foreign_home_requires_and_accepts_full_one_hop_path() {
-    flow(&World::new(1));
+    flow(&World::scoped(1));
 }
 #[test]
 fn foreign_home_accepts_complete_transitive_group_authority() {
-    flow(&World::new(2));
+    flow(&World::scoped(2));
 }
 
 #[test]
 fn liveness_for_empty_capabilities_does_not_grant_an_application_scope() {
-    let mut world = World::new(0);
+    let mut world = World::scoped(0);
     world.vc.capabilities = ScopeSet::new();
     world.publish(NOW);
     flow(&world);
@@ -171,7 +241,7 @@ fn liveness_for_empty_capabilities_does_not_grant_an_application_scope() {
 #[test]
 fn revocation_between_messages_preserves_challenge_and_denies_rac() {
     for hops in 0..=2 {
-        let world = World::new(hops);
+        let world = World::scoped(hops);
         let store = Arc::new(InMemoryChallengeStore::new());
         let server = world.server(store.clone());
         let challenge = world.challenge(&server, NOW);
@@ -192,7 +262,7 @@ fn revocation_between_messages_preserves_challenge_and_denies_rac() {
 #[test]
 fn every_federation_link_is_rechecked_at_proof_time() {
     for hop in 0..2 {
-        let world = World::new(2);
+        let world = World::scoped(2);
         let store = Arc::new(InMemoryChallengeStore::new());
         let server = world.server(store.clone());
         let proof = world.proof(&world.challenge(&server, NOW), NOW);
@@ -205,7 +275,7 @@ fn every_federation_link_is_rechecked_at_proof_time() {
 }
 #[test]
 fn group_revocation_and_source_failure_are_not_optional_at_proof_time() {
-    let world = World::new(2);
+    let world = World::scoped(2);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
@@ -237,7 +307,7 @@ fn group_revocation_and_source_failure_are_not_optional_at_proof_time() {
 }
 #[test]
 fn omitting_group_or_corrupting_receipt_cannot_reaffirm_foreign_member() {
-    let world = World::new(2);
+    let world = World::scoped(2);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
@@ -277,7 +347,7 @@ fn omitting_group_or_corrupting_receipt_cannot_reaffirm_foreign_member() {
 #[test]
 fn each_signed_authority_expiry_caps_challenge_and_issued_rac() {
     for kind in 0..4 {
-        let mut world = World::new(2);
+        let mut world = World::scoped(2);
         let deadline = NOW + 120_000;
         match kind {
             0 => world.vc.valid_until = deadline,
@@ -319,7 +389,7 @@ fn each_signed_authority_expiry_caps_challenge_and_issued_rac() {
 }
 #[test]
 fn proof_time_new_authority_cannot_extend_original_challenge_ceiling() {
-    let mut world = World::new(1);
+    let mut world = World::scoped(1);
     world.tcs[0].valid_until = NOW + 120_000;
     world.publish(NOW);
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
@@ -339,7 +409,7 @@ fn proof_time_new_authority_cannot_extend_original_challenge_ceiling() {
 }
 #[test]
 fn same_uuid_different_signed_content_cannot_reuse_challenge_or_rac() {
-    let mut world = World::new(0);
+    let mut world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let envelope = world.challenge(&server, NOW);
@@ -403,7 +473,7 @@ fn same_uuid_different_signed_content_cannot_reuse_challenge_or_rac() {
 }
 #[test]
 fn wrong_request_digest_key_thumbprint_timestamp_and_site_reject_without_insertion() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     for case in 0..5 {
@@ -434,7 +504,7 @@ fn wrong_request_digest_key_thumbprint_timestamp_and_site_reject_without_inserti
 }
 #[test]
 fn issuer_requires_its_own_matching_single_anchor() {
-    let world = World::new(1);
+    let world = World::scoped(1);
     assert!(matches!(
         RacServer::new(
             world.verifier.clone(),
@@ -448,7 +518,8 @@ fn issuer_requires_its_own_matching_single_anchor() {
         world.source.clone(),
         world.cache.clone(),
         LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     assert!(matches!(
         RacServer::new(
             mixed,
@@ -460,7 +531,7 @@ fn issuer_requires_its_own_matching_single_anchor() {
 }
 #[test]
 fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
-    let mut world = World::new(1);
+    let mut world = World::scoped(1);
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     let issued = server
@@ -483,7 +554,8 @@ fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
         world.source.clone(),
         world.cache.clone(),
         LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     assert!(matches!(
         other.verify_rac(
             &issued.envelope,
@@ -545,7 +617,7 @@ fn receiver_policy_context_time_and_authority_ceiling_are_enforced() {
 }
 #[test]
 fn member_builder_verifies_pinned_purpose_site_key_content_and_window() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let envelope = world.challenge(&server, NOW);
     for case in 0..6 {
@@ -566,45 +638,51 @@ fn member_builder_verifies_pinned_purpose_site_key_content_and_window() {
         } else {
             CosePurpose::ReaffirmationChallenge
         };
-        let bad =
-            Ed25519Envelope::sign(ch.encode_payload(), purpose, &world.sites[0].secret.ed25519)
-                .unwrap();
+        let bad = Ed25519Envelope::sign(
+            ch.encode_payload(),
+            support::rac_audience().context(purpose),
+            &world.sites[0].secret.ed25519,
+        )
+        .unwrap();
         assert!(
-            ReAffirmProof::from_challenge(
+            ReAffirmProof::from_challenge_for_audience(
                 &bad,
                 &world.sites[0].did,
                 &world.sites[0].secret.ed25519.verifying_key(),
                 &world.evidence.envelope.envelope,
                 &world.member.secret.ed25519,
-                NOW
+                NOW,
+                &support::rac_audience(),
             )
             .is_err(),
             "case {case}"
         );
     }
     let wrong = ed25519_dalek::SigningKey::from_bytes(&[0x99; 32]);
-    assert!(ReAffirmProof::from_challenge(
+    assert!(ReAffirmProof::from_challenge_for_audience(
         &envelope,
         &world.sites[0].did,
         &wrong.verifying_key(),
         &world.evidence.envelope.envelope,
         &world.member.secret.ed25519,
-        NOW
+        NOW,
+        &support::rac_audience(),
     )
     .is_err());
-    assert!(ReAffirmProof::from_challenge(
+    assert!(ReAffirmProof::from_challenge_for_audience(
         &envelope,
         &world.sites[0].did,
         &world.sites[0].secret.ed25519.verifying_key(),
         &world.evidence.envelope.envelope,
         &wrong,
-        NOW
+        NOW,
+        &support::rac_audience(),
     )
     .is_err());
 }
 #[test]
 fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let envelope = world.challenge(&server, NOW);
@@ -619,7 +697,7 @@ fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
         }
         let changed = Ed25519Envelope::sign(
             ch.encode_payload(),
-            CosePurpose::ReaffirmationChallenge,
+            support::rac_audience().context(CosePurpose::ReaffirmationChallenge),
             &world.sites[0].secret.ed25519,
         )
         .unwrap();
@@ -650,7 +728,7 @@ fn raw_member_proof_authenticates_challenge_id_nonce_and_both_deadlines() {
 }
 #[test]
 fn membership_evidence_resource_limits_precede_decode_and_signature_work() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let mut evidence = world.evidence.clone();
     evidence.active_deltas = vec![world.evidence.envelope.clone(); 33];
     assert!(matches!(
@@ -684,7 +762,7 @@ fn membership_evidence_resource_limits_precede_decode_and_signature_work() {
 
 #[test]
 fn recovered_status_source_retries_the_same_valid_challenge() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
@@ -710,7 +788,7 @@ fn recovered_status_source_retries_the_same_valid_challenge() {
 }
 #[test]
 fn proof_time_shorter_authority_caps_the_new_rac() {
-    let mut world = World::new(1);
+    let mut world = World::scoped(1);
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     world.tcs[0].valid_until = NOW + 120_000;
@@ -728,7 +806,7 @@ fn proof_time_shorter_authority_caps_the_new_rac() {
 #[test]
 fn expired_or_not_yet_valid_base_cannot_create_a_challenge() {
     for future in [false, true] {
-        let mut world = World::new(0);
+        let mut world = World::scoped(0);
         if future {
             world.vc.valid_from = NOW + 1;
         } else {
@@ -755,7 +833,7 @@ fn expired_or_not_yet_valid_base_cannot_create_a_challenge() {
 
 #[test]
 fn source_failure_or_revocation_at_request_cannot_insert_a_challenge() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     world.source.fail.store(true, Ordering::SeqCst);
@@ -790,7 +868,7 @@ fn source_failure_or_revocation_at_request_cannot_insert_a_challenge() {
 }
 #[test]
 fn missing_foreign_path_and_unused_direct_path_are_rejected() {
-    let world = World::new(1);
+    let world = World::scoped(1);
     let mut evidence = world.evidence.clone();
     evidence.chain.clear();
     assert!(matches!(
@@ -800,7 +878,7 @@ fn missing_foreign_path_and_unused_direct_path_are_rejected() {
         ),
         Err(VerifierError::ChainBreak(_))
     ));
-    let world = World::new(0);
+    let world = World::scoped(0);
     let mut evidence = world.evidence.clone();
     evidence
         .chain
@@ -817,7 +895,7 @@ fn missing_foreign_path_and_unused_direct_path_are_rejected() {
 }
 #[test]
 fn checkpoint_recovery_requires_a_new_challenge_after_original_authority_expiry() {
-    let mut world = World::new(0);
+    let mut world = World::scoped(0);
     world.seed_checkpoint_observation(
         NOW / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
     );
@@ -858,7 +936,7 @@ fn checkpoint_recovery_requires_a_new_challenge_after_original_authority_expiry(
 }
 #[test]
 fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let server = world.server(Arc::new(InMemoryChallengeStore::new()));
     let proof = world.proof(&world.challenge(&server, NOW), NOW);
     let issued = server
@@ -895,7 +973,7 @@ fn receiver_rejects_wrong_binding_issuer_signature_and_invalid_lifetimes() {
         }
         let env = Ed25519Envelope::sign(
             rac.encode_payload(),
-            CosePurpose::Reaffirmation,
+            support::rac_audience().context(CosePurpose::Reaffirmation),
             &world.sites[0].secret.ed25519,
         )
         .unwrap();
@@ -935,8 +1013,8 @@ fn in_flight_proof_cannot_transfer_to_another_site_signing_key() {
     // Independent fixture log roots are explicit test anchors, as in World.
     // Both policies fully authenticate the same foreign member; the Site key
     // is the only intended difference in the proof's signing context.
-    let old = World::new(1);
-    let next = World::with_root_seed(1, NOW, 0x99);
+    let old = World::scoped(1);
+    let next = World::with_scoped_root(1, NOW, 0x99);
     assert_eq!(old.sites[0].did, next.sites[0].did);
     assert_ne!(old.sites[0].keys.ed25519, next.sites[0].keys.ed25519);
     assert_eq!(

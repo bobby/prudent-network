@@ -33,7 +33,7 @@ pub struct CachedChallenge {
     pub site_did: DidUri,
     pub site_key: [u8; 32],
     #[zeroize(skip)]
-    pub audience: Option<AdmissionAudience>,
+    pub audience: AdmissionAudience,
     /// Server's wall-clock at issuance (epoch ms).
     pub site_timestamp_ms: u64,
     /// `site_timestamp + DEFAULT_CHALLENGE_VALIDITY_MS`.
@@ -330,7 +330,7 @@ mod tests {
             nonce: [n + 1; 16],
             site_did: DidUri::new("did:web:site.example").unwrap(),
             site_key: [3; 32],
-            audience: None,
+            audience: AdmissionAudience::new([0x31; 32]).unwrap(),
             site_timestamp_ms: 10,
             valid_until_ms: 20,
             vc_id: [0; 16],

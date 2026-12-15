@@ -454,7 +454,7 @@ isolation.
 | `l2-pairwise-response` | Retain configured group context under ADR-0138. Check the matching initiation and participants before accepting keys. |
 | `tls-key-delegation` | Retain explicit checks of the configured GID, expected certificate role/key, full four-key binding, derived address and validity. A valid delegation still requires live proof of possession and applicable admission. |
 
-Reaffirmation in a provisioned deployment uses the full Admission audience
+Reaffirmation requires a configured deployment and uses the full Admission audience
 in the challenge and RAC COSE external bindings. The member signs the
 authenticated challenge fields and pinned Site key, followed by the
 length-prefixed audience, under the literal `prudent-rac-proof-v3\0` tag.

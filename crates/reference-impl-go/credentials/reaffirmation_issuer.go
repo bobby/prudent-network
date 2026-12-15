@@ -37,7 +37,7 @@ type ReaffirmationNonce struct {
 type ReaffirmationIssuer struct {
 	site                string
 	key                 [32]byte
-	audience            *[32]byte
+	audience            [32]byte
 	capacity            int
 	clock               func() (uint64, error)
 	mu                  sync.Mutex
@@ -51,32 +51,18 @@ type reaffirmationRecord struct {
 	redeemed  bool
 }
 
-// NewReaffirmationIssuer creates a process-local issuer. clock supplies
-// trusted wall time in milliseconds and must not call methods on the issuer.
-func NewReaffirmationIssuer(site string, key [32]byte, capacity int,
-	clock func() (uint64, error)) (*ReaffirmationIssuer, error) {
+// NewReaffirmationIssuerForAudience creates a process-local issuer for the
+// selected deployment. clock supplies trusted wall time in milliseconds and
+// must not call methods on the issuer.
+func NewReaffirmationIssuerForAudience(site string, key [32]byte, capacity int,
+	clock func() (uint64, error), audience [32]byte) (*ReaffirmationIssuer, error) {
 	if capacity < 1 || capacity > maxReaffirmationChallenges {
 		return nil, ErrReaffirmationCapacity
 	}
-	if !validDID(site) || clock == nil || key == ([32]byte{}) {
+	if !validDID(site) || clock == nil || key == ([32]byte{}) || audience == ([32]byte{}) {
 		return nil, ErrMembershipPolicy
 	}
-	return &ReaffirmationIssuer{site: site, key: key, capacity: capacity, clock: clock}, nil
-}
-
-// NewReaffirmationIssuerForAudience selects the deployment before issuing any
-// challenges. Outstanding challenges belong to this issuer instance.
-func NewReaffirmationIssuerForAudience(site string, key [32]byte, capacity int,
-	clock func() (uint64, error), audience [32]byte) (*ReaffirmationIssuer, error) {
-	if audience == ([32]byte{}) {
-		return nil, ErrMembershipPolicy
-	}
-	issuer, err := NewReaffirmationIssuer(site, key, capacity, clock)
-	if err != nil {
-		return nil, err
-	}
-	issuer.audience = &audience
-	return issuer, nil
+	return &ReaffirmationIssuer{site: site, key: key, audience: audience, capacity: capacity, clock: clock}, nil
 }
 
 // ReaffirmationMembershipVerifier verifies fresh membership evidence at
@@ -92,7 +78,7 @@ func (s *ReaffirmationIssuer) verifyFreshMember(verify ReaffirmationMembershipVe
 	if err != nil {
 		return memberProofBinding{}, err
 	}
-	if member.verifier == nil || !bytes.Equal(member.verifier.audienceBinding(), reaffirmationAudienceBinding(s.audience)) {
+	if member.verifier == nil || !bytes.Equal(member.verifier.audienceBinding(), s.audience[:]) {
 		return memberProofBinding{}, ErrMembershipPolicy
 	}
 	binding := member.reaffirmation
@@ -231,7 +217,7 @@ func (s *ReaffirmationIssuer) RedeemProof(wire []byte, racID [16]byte,
 }
 
 func (s *ReaffirmationIssuer) sign(payload []byte, purpose string, signingKey ed25519.PrivateKey) ([]byte, error) {
-	binding := reaffirmationAudienceBinding(s.audience)
+	binding := s.audience[:]
 	env, err := cose.Sign(cose.Sign1, payload, purpose, binding, signingKey, nil)
 	if err != nil {
 		return nil, err

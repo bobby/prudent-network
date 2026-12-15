@@ -649,10 +649,6 @@ impl Verifier {
         self.audience.as_ref()
     }
 
-    pub(crate) fn admission_context(&self, purpose: CosePurpose) -> CoseContext<'_> {
-        admission_context(purpose, self.admission_audience())
-    }
-
     /// Apply a stricter age limit measured from each status bucket's signed
     /// issue time. Previously authenticated membership belongs to the
     /// original policy and cannot be reused under this limit.
@@ -1282,6 +1278,9 @@ impl Verifier {
         expected_issuer_did: &DidUri,
         time: DecisionTime,
     ) -> Result<VerifiedRac, VerifierError> {
+        let audience = self
+            .admission_audience()
+            .ok_or(VerifierError::RacDeploymentPolicy)?;
         let now = time.interval()?;
         member.validity.check_interval()?;
         if rac_envelope.payload.len() > prudent_core::reaffirmation::MAX_REAFFIRM_MESSAGE_BYTES {
@@ -1334,7 +1333,7 @@ impl Verifier {
             .ok_or(VerifierError::IssuerPubkeysUnauthenticated)?;
         let pk = ed25519_dalek::VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| VerifierError::IssuerPubkeysUnauthenticated)?;
-        env.verify(self.admission_context(CosePurpose::Reaffirmation), &pk)
+        env.verify(audience.context(CosePurpose::Reaffirmation), &pk)
             .map_err(VerifierError::CoseSign1)?;
         let valid_until = self.check_known_authority(
             &member.known_status,

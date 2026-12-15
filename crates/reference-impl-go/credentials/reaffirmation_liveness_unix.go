@@ -31,7 +31,7 @@ func (v *MembershipVerifier) VerifyReaffirmationLiveness(wire []byte, member Ver
 		member.statusStoreID != floor.StoreID {
 		return ReaffirmationLiveness{}, ErrMembershipContext
 	}
-	if history == nil || len(member.status) == 0 {
+	if v.audience == nil || history == nil || len(member.status) == 0 {
 		return ReaffirmationLiveness{}, ErrMembershipPolicy
 	}
 	if err := member.CheckTime(nowMS); err != nil {

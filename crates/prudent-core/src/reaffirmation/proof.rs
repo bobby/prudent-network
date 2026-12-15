@@ -27,27 +27,6 @@ impl core::fmt::Debug for ReAffirmProof {
     }
 }
 impl ReAffirmProof {
-    /// Verify the pinned Site/purpose and the expected credential before
-    /// signing. This proves Ed25519 possession, not hybrid TLS possession (#65).
-    pub fn from_challenge(
-        envelope: &Ed25519Envelope,
-        expected_site: &DidUri,
-        site_key: &VerifyingKey,
-        member_envelope: &HybridEnvelope44,
-        member_key: &SigningKey,
-        now_ms: u64,
-    ) -> Result<Self, ReAffirmError> {
-        Self::from_expected_challenge(
-            envelope,
-            expected_site,
-            site_key,
-            member_envelope,
-            member_key,
-            now_ms,
-            None,
-        )
-    }
-
     /// Verify a challenge against the local deployment and pinned Site before using the member key.
     pub fn from_challenge_for_audience(
         envelope: &Ed25519Envelope,
@@ -58,29 +37,8 @@ impl ReAffirmProof {
         now_ms: u64,
         audience: &AdmissionAudience,
     ) -> Result<Self, ReAffirmError> {
-        Self::from_expected_challenge(
-            envelope,
-            expected_site,
-            site_key,
-            member_envelope,
-            member_key,
-            now_ms,
-            Some(audience),
-        )
-    }
-
-    fn from_expected_challenge(
-        envelope: &Ed25519Envelope,
-        expected_site: &DidUri,
-        site_key: &VerifyingKey,
-        member_envelope: &HybridEnvelope44,
-        member_key: &SigningKey,
-        now_ms: u64,
-        audience: Option<&AdmissionAudience>,
-    ) -> Result<Self, ReAffirmError> {
         let challenge = ReAffirmChallenge::decode_from_envelope(envelope)?;
-        let purpose = CosePurpose::ReaffirmationChallenge;
-        let context = audience.map_or(purpose.into(), |value| value.context(purpose));
+        let context = audience.context(CosePurpose::ReaffirmationChallenge);
         envelope.verify(context, site_key)?;
         let member = MemberVC::decode_from_envelope(member_envelope)?;
         if &challenge.site_did != expected_site {

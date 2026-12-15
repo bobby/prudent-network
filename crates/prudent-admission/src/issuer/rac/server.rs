@@ -9,7 +9,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use prudent_core::{
     clock::DecisionTime,
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, Rac},
+    credentials::{AdmissionAudience, DidUri, Rac},
     crypto::primitives::verify_ed25519,
     reaffirmation::{
         proof_signing_input_with_audience, ReAffirmProof, ReAffirmRequest,
@@ -33,6 +33,7 @@ pub struct IssuedRac {
 #[derive(Clone)]
 pub struct RacServer {
     site_did: DidUri,
+    audience: AdmissionAudience,
     site_signing_key: Arc<SigningKey>,
     challenge_store: Arc<dyn ChallengeStore>,
     verifier: Verifier,
@@ -46,6 +47,9 @@ impl RacServer {
         site_signing_key: SigningKey,
         challenge_store: Arc<dyn ChallengeStore>,
     ) -> Result<Self, RacError> {
+        let audience = *verifier
+            .admission_audience()
+            .ok_or(RacError::DeploymentPolicy)?;
         let [root] = verifier.trusted_roots() else {
             return Err(RacError::IssuerPolicy);
         };
@@ -54,6 +58,7 @@ impl RacServer {
         }
         Ok(Self {
             site_did: root.site.clone(),
+            audience,
             site_signing_key: Arc::new(site_signing_key),
             challenge_store,
             verifier,
@@ -120,7 +125,7 @@ impl RacServer {
             nonce: nonce.nonce,
             site_did: self.site_did.clone(),
             site_key: self.site_verifying_key().to_bytes(),
-            audience: self.verifier.admission_audience().copied(),
+            audience: self.audience,
             site_timestamp_ms: now_ms,
             valid_until_ms,
             vc_id: request.vc_id,
@@ -129,8 +134,7 @@ impl RacServer {
         };
         let envelope = Ed25519Envelope::sign(
             cached.challenge().encode_payload(),
-            self.verifier
-                .admission_context(CosePurpose::ReaffirmationChallenge),
+            self.audience.context(CosePurpose::ReaffirmationChallenge),
             &self.site_signing_key,
         )?;
         self.challenge_store.insert(cached)?;
@@ -163,7 +167,7 @@ impl RacServer {
         let cached = &snapshot.cached;
         if cached.site_did != self.site_did
             || cached.site_key != self.site_verifying_key().to_bytes()
-            || cached.audience.as_ref() != self.verifier.admission_audience()
+            || cached.audience != self.audience
         {
             return Err(RacError::ChallengeScopeMismatch);
         }
@@ -196,7 +200,7 @@ impl RacServer {
         let input = zeroize::Zeroizing::new(proof_signing_input_with_audience(
             &cached.challenge(),
             &cached.site_key,
-            self.verifier.admission_audience(),
+            &self.audience,
         ));
         verify_ed25519(&key, input.as_ref(), &proof.member_sig)
             .map_err(|_| RacError::MemberSignatureFailed)?;
@@ -220,7 +224,7 @@ impl RacServer {
         };
         let envelope = Ed25519Envelope::sign(
             rac.encode_payload(),
-            self.verifier.admission_context(CosePurpose::Reaffirmation),
+            self.audience.context(CosePurpose::Reaffirmation),
             &self.site_signing_key,
         )?;
         let publication_deadline = valid_until.min(cached.valid_until_ms);

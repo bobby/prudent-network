@@ -42,7 +42,7 @@ impl Fixture {
         Self::at(store, NOW)
     }
     fn at(store: Arc<dyn ChallengeStore>, now: u64) -> Self {
-        Self::with_world(store, World::at(0, now), now)
+        Self::with_world(store, World::scoped_at(0, now), now)
     }
     fn with_world(store: Arc<dyn ChallengeStore>, world: World, now: u64) -> Self {
         let server = world.server(store);
@@ -76,7 +76,7 @@ impl Fixture {
         issued
             .envelope
             .verify(
-                CosePurpose::Reaffirmation,
+                support::rac_audience().context(CosePurpose::Reaffirmation),
                 &self.server.site_verifying_key(),
             )
             .unwrap();
@@ -100,7 +100,7 @@ fn cached() -> CachedChallenge {
             .0
             .ed25519
             .to_bytes(),
-        audience: None,
+        audience: support::rac_audience(),
         site_timestamp_ms: NOW,
         valid_until_ms: NOW + DEFAULT_CHALLENGE_VALIDITY_MS,
         vc_id: VC_ID,
@@ -143,15 +143,23 @@ fn invalid_proof_fields_preserve_a_legitimate_challenge() {
 #[test]
 fn retired_digest_proof_is_rejected_without_consuming_the_challenge() {
     use prudent_core::crypto::primitives::sign_ed25519;
-    use prudent_core::reaffirmation::{proof_signing_input, RAC_PROOF_DOMAIN_TAG};
+    use prudent_core::reaffirmation::{
+        proof_signing_input_with_audience, RAC_DEPLOYMENT_PROOF_DOMAIN_TAG,
+    };
     use sha2::{Digest, Sha256};
 
     let store = Arc::new(InMemoryChallengeStore::new());
     let f = Fixture::new(store.clone());
     let challenge = f.challenge(NOW);
     let valid = f.proof(&challenge);
-    let current_input = proof_signing_input(&challenge, f.server.site_verifying_key().as_bytes());
-    let fields = current_input.strip_prefix(RAC_PROOF_DOMAIN_TAG).unwrap();
+    let current_input = proof_signing_input_with_audience(
+        &challenge,
+        f.server.site_verifying_key().as_bytes(),
+        &support::rac_audience(),
+    );
+    let fields = current_input
+        .strip_prefix(RAC_DEPLOYMENT_PROOF_DOMAIN_TAG)
+        .unwrap();
     let mut old_input = b"prudent-rac-proof-v1\0".to_vec();
     old_input.extend_from_slice(fields);
     let digest = Sha256::digest(old_input);
@@ -334,7 +342,7 @@ fn capacity_rejection_preserves_active_and_redeemed_records_then_recovers() {
 fn challenge_and_rac_deadline_overflow_preserve_state() {
     let now = u64::MAX - DEFAULT_CHALLENGE_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
-    let mut world = World::at(0, now);
+    let mut world = World::scoped_at(0, now);
     // Seed a representable checkpoint deadline independently of the RAC arithmetic.
     world.seed_checkpoint_observation(
         now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
@@ -355,7 +363,7 @@ fn challenge_and_rac_deadline_overflow_preserve_state() {
     assert!(store.is_empty().unwrap());
     let now = u64::MAX - DEFAULT_RAC_VALIDITY_MS + 1;
     let store = Arc::new(InMemoryChallengeStore::new());
-    let mut world = World::at(0, now);
+    let mut world = World::scoped_at(0, now);
     // Seed a representable checkpoint deadline independently of the RAC arithmetic.
     world.seed_checkpoint_observation(
         now / 1000 - prudent_admission::transparency::cache::NOMINAL_TTL_SECS + 1,
@@ -677,7 +685,10 @@ fn concurrent_production_proofs_release_exactly_one_signed_rac() {
             Ok(issued) => {
                 issued
                     .envelope
-                    .verify(CosePurpose::Reaffirmation, &f.server.site_verifying_key())
+                    .verify(
+                        support::rac_audience().context(CosePurpose::Reaffirmation),
+                        &f.server.site_verifying_key(),
+                    )
                     .unwrap();
             }
             Err(error) => assert!(matches!(error, RacError::ChallengeChanged)),

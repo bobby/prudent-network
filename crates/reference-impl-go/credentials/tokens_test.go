@@ -67,7 +67,7 @@ func TestSignedTokenCorpus(t *testing.T) {
 		racFile := fmt.Sprintf("rac-%03d.cbor", i+1)
 		t.Run(racFile, func(t *testing.T) {
 			wire := readCredentialFixture(t, "positive", racFile)
-			rac, err := VerifyReaffirmation(wire, tokenIssuer, keys.Ed25519[:], now)
+			rac, err := verifyUnscopedReaffirmation(wire, tokenIssuer, keys.Ed25519[:], now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -82,7 +82,7 @@ func TestSignedTokenCorpus(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireTokenBytes(t, wire, payload, "reaffirmation", ed)
-			if _, err := VerifyReaffirmation(wire, tokenIssuer, keys.Ed25519[:], rac.ValidUntil); !errors.Is(err, ErrTime) {
+			if _, err := verifyUnscopedReaffirmation(wire, tokenIssuer, keys.Ed25519[:], rac.ValidUntil); !errors.Is(err, ErrTime) {
 				t.Fatalf("RAC at expiry: %v", err)
 			}
 		})
@@ -163,7 +163,7 @@ func TestReaffirmationBindsAuthenticatedMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rac, err = VerifyReaffirmation(racWire, rac.Issuer, pins["site_ed25519"], rac.IssuedAt)
+	rac, err = verifyUnscopedReaffirmation(racWire, rac.Issuer, pins["site_ed25519"], rac.IssuedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -216,4 +216,8 @@ func TestOfferRejectsUndeclaredField(t *testing.T) {
 	if _, err := verifyHistoricalOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], federationFixtureTime); !errors.Is(err, ErrClaim) {
 		t.Fatalf("signed undeclared field: %v", err)
 	}
+}
+
+func verifyUnscopedReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
+	return verifyReaffirmation(wire, issuer, edPublic, now, nil)
 }

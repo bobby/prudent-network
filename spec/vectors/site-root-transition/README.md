@@ -25,7 +25,9 @@ The `active-root/` corpus adds one witnessed cutover through the admission
 verifier. Rust produces the old and new Member VCs and federation links,
 the partner credential, both sets of signed status and the scheduled
 transition. The credentials and transition share a signed checkpoint.
-Go uses its own verification and protected stores on the same artifacts.
+The logged membership artifacts and reaffirmation flow use the synthetic
+32-byte Admission audience filled with bytes of value 0x31. Go uses its own
+verification and protected stores on the same artifacts.
 
 Both verifiers allow only the active root to authorize direct or delegated
 peer access. Withholding the transition leaves the predecessor active.

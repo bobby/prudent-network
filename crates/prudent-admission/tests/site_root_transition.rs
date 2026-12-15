@@ -519,7 +519,7 @@ mod admission_cutover {
         capability::{Scope, ScopeSet},
         clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval},
         codec::cose_sign1::Ed25519Envelope,
-        credentials::{MemberVC, StatusListRef, XSiteTC},
+        credentials::{AdmissionAudience, MemberVC, StatusListRef, XSiteTC},
         identity::KeySetTyped,
         reaffirmation::{ReAffirmProof, ReAffirmRequest},
         status_list::StatusListBucket,
@@ -529,6 +529,10 @@ mod admission_cutover {
     const ORIGIN: &str = "site.example/admission-cutover";
     const LOCAL_STATUS: &str = "https://site.example/status/0";
     const PARTNER_STATUS: &str = "https://partner.example/status/0";
+
+    fn audience() -> AdmissionAudience {
+        AdmissionAudience::new([0x31; 32]).unwrap()
+    }
 
     fn peer() -> ScopeSet {
         ScopeSet::from_strings(["mesh.peer"]).unwrap()
@@ -541,9 +545,11 @@ mod admission_cutover {
         secret: &SecretKeyBundle,
         log: LogId,
     ) -> LoggedEnvelope44 {
+        let audience = audience();
+        let context = audience.context(purpose);
         let envelope =
-            HybridEnvelope44::sign(payload, purpose, &secret.ed25519, &secret.mldsa).unwrap();
-        content::logged(envelope, purpose, &KeySetBytes::from(keys), log)
+            HybridEnvelope44::sign(payload, context, &secret.ed25519, &secret.mldsa).unwrap();
+        content::logged(envelope, context, &KeySetBytes::from(keys), log)
     }
 
     fn corpus_file(name: &str, bytes: &[u8]) {
@@ -636,13 +642,14 @@ mod admission_cutover {
                 time.decision(),
             )
             .unwrap();
-        let proof = ReAffirmProof::from_challenge(
+        let proof = ReAffirmProof::from_challenge_for_audience(
             &challenge,
             server.site_did(),
             &issuer_key.verifying_key(),
             &evidence.envelope.envelope,
             member_key,
             CUTOVER,
+            &audience(),
         )
         .unwrap()
         .encode();
@@ -815,7 +822,8 @@ mod admission_cutover {
             original_status.clone(),
             cache.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_admission_audience(audience());
         let direct = |envelope| {
             VerifierInput::new(
                 envelope,
@@ -952,7 +960,8 @@ mod admission_cutover {
         );
         let replacement =
             Verifier::from_site_root_lineage(reopened, after, replacement_status.clone(), cache)
-                .unwrap();
+                .unwrap()
+                .with_admission_audience(audience());
         assert_eq!(
             replacement
                 .verify(direct(new_member.clone()))
