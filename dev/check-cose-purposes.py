@@ -11,12 +11,16 @@ PAYLOAD = b"public COSE purpose witness\0\xff"
 SITE = b"did:web:site.example"
 BINDINGS = {
     "empty": b"",
-    "site-did": SITE,
     "network-gid": bytes(range(5)),
     "public-directory-site": b"prudent-public-bootstrap-v1\0" + SITE,
     "group-id": bytes(range(16)),
     "deployment": bytes(range(32)),
     "deployment-member": bytes(range(64)),
+    "enrollment-audience-device-issuer": bytes(range(96)),
+    "did-site-root": bytes(range(64)),
+    "status-catalogue": bytes(range(64)),
+    "meshcore-site-group-device-rotation": bytes(range(112)),
+    "disaster-deployment": bytes(range(133)),
     "root-scope": bytes(range(32)),
 }
 SCOPES = {"admission", "nebula", "native mesh", "l2", "other consumers"}

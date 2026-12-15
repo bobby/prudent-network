@@ -284,10 +284,12 @@ fn trusted_decode_budget_and_global_payload_cap() {
     );
 }
 
-const PURPOSES: [CosePurpose; 29] = {
+const PURPOSES: [CosePurpose; 31] = {
     use CosePurpose::*;
     [
         Oid4vciProof,
+        DeviceAddition,
+        DeviceRotation,
         ReaffirmationChallenge,
         MemberVc,
         XSiteTrust,

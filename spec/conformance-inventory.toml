@@ -166,6 +166,7 @@ name = "Online enrollment and offline offer redemption"
 scope = "admission"
 schemas = [
   "cddl/credentials/offline-offer.cddl",
+  "cddl/credentials/oid4vci-proof-binding.cddl",
   "local/offline-offer-redemption.sql",
 ]
 corpora = [
@@ -174,6 +175,7 @@ corpora = [
 ]
 evidence = [
   "crates/prudent-conformance/tests/oid4vci_proof_vectors.rs",
+  "crates/prudent-admission/tests/enrollment_service.rs",
   "crates/prudent-admission/tests/oid4vci_e2e.rs",
   "crates/prudent-admission/tests/offline_offer_e2e.rs",
   "crates/reference-impl-go/credentials/enrollment_http_test.go",
@@ -181,6 +183,25 @@ evidence = [
   "crates/reference-impl-go/credentials/enrollment_issuer_test.go",
   "crates/reference-impl-go/credentials/tokens_test.go",
   "crates/reference-impl-go/credentials/offline_offer_store_unix_test.go",
+]
+open = []
+
+[[contract]]
+name = "Witnessed device addition, rotation and local enrollment reservations"
+scope = "admission"
+schemas = [
+  "cddl/credentials/device-addition.cddl",
+  "cddl/local/enrollment-reservation.cddl",
+]
+corpora = [
+  "device-addition",
+]
+evidence = [
+  "crates/prudent-core/src/credentials/device_approval.rs",
+  "crates/reference-impl-go/credentials/device_addition_test.go",
+  # The reservation file is private Site state exercised through the stock service.
+  "crates/prudent-admission/src/bin/prudent_enrollmentd/reservations.rs",
+  "crates/prudent-admission/tests/enrollment_service.rs",
 ]
 open = []
 
@@ -356,9 +377,13 @@ scope = "other consumers"
 schemas = [
   "cddl/credentials/meshcore-psk.cddl",
 ]
-corpora = []
+corpora = [
+  "meshcore-psk",
+]
 evidence = [
   "docs/consumer-enforcement.md",
+  "crates/prudent-core/src/credentials/meshcore_psk.rs",
+  "crates/reference-impl-go/credentials/meshcore_psk_test.go",
   "crates/prudent-admission/tests/meshcore_e2e.rs",
   "crates/prudent-admission/tests/tor_e2e.rs",
   "crates/prudent-admission/tests/yggdrasil_e2e.rs",
