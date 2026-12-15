@@ -41,6 +41,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                                     ("smp", "smp"), ("xftp", "xftp")):
                 targets[f"{site}-{role}"] = (component,)
         self.source_files = {}
+        deployment = self.withdrawal.plan["deployment"]
         for site in ("a", "b"):
             for phase in ("initial", "restored"):
                 files = {}
@@ -49,7 +50,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                               "issuer-status-tls-root", "status-pin-01"):
                     path = self.directory / f"private-{site}-{phase}-{label}"
                     if label == "issuer-config":
-                        path.write_text(f"# Synthetic issuer at {site}/{phase}\nstatus_max_age_ms = 30_000\n")
+                        path.write_text(f"# Synthetic issuer at {site}/{phase}\n"
+                                        f"admission_audience = '{deployment}'\nstatus_max_age_ms = 30_000\n")
                     else:
                         path.write_text(f"synthetic authority source {site}/{phase}/{label}")
                     files[label] = path
@@ -174,7 +176,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         approval = self.prepare()["approval_sha256"]
         approved = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval)
         age = self.candidate["operating_limits"]["retained_authority_max_age_ms"]
-        configured = ("--status-max-age-ms", str(age))
+        deployment = self.candidate["deployment"]
+        configured = ("--status-max-age-ms", str(age), "--projection-deployment", deployment.upper())
         files = self.source_files["b", "restored"]
         sources = [argument for label, path in files.items() for argument in ("--source", f"{label}={path}")]
         result = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *configured, *sources)
@@ -186,6 +189,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "phase": "restored",
             "status_max_age_ms": age,
             "issuer_status_max_age_ms": age,
+            "deployment": {"issuer": deployment, "projection": deployment},
             "file_sha256": self.candidate["site_authority_sources"]["b"]["restored"],
         })
         wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *configured, *sources)
@@ -197,11 +201,20 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertFalse(rejected.stdout)
         wrong_age = self.invoke(
             "verify-authority-sources", *approved, "--site", "b", "--phase", "restored",
-            "--status-max-age-ms", str(age + 1), *sources,
+            "--status-max-age-ms", str(age + 1), "--projection-deployment", deployment, *sources,
         )
         self.assertEqual(wrong_age.returncode, 2, wrong_age.stderr)
         self.assertIn("differs from the approved retained authority bound", wrong_age.stderr)
         self.assertFalse(wrong_age.stdout)
+        foreign = "65" * 32
+        wrong_deployment = self.invoke(
+            "verify-authority-sources", *approved, "--site", "b", "--phase", "restored",
+            "--status-max-age-ms", str(age), "--projection-deployment", foreign, *sources,
+        )
+        self.assertEqual(wrong_deployment.returncode, 2, wrong_deployment.stderr)
+        self.assertIn("projection deployment differs", wrong_deployment.stderr)
+        self.assertFalse(wrong_deployment.stdout)
+        self.assertNotIn(foreign, wrong_deployment.stderr)
         files["projection-site-root"].write_text("substituted pin")
         rejected = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "restored", *configured, *sources)
         self.assertEqual(rejected.returncode, 2, rejected.stderr)
@@ -210,7 +223,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertNotIn(str(self.directory), rejected.stderr)
         self.assertNotIn("substituted pin", rejected.stderr)
 
-    def test_authority_source_command_requires_the_issuer_age_in_the_approved_toml(self):
+    def test_authority_source_command_checks_issuer_policy_in_the_approved_toml(self):
         path = self.source_files["b", "restored"]["issuer-config"]
         files = self.candidate["site_authority_sources"]["b"]["restored"]
         arguments = [
@@ -223,6 +236,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             (b'status_max_age_ms = 30000.0 # private-marker', "issuer status age differs"),
             (b'status_max_age_ms = "30000" # private-marker', "issuer status age differs"),
             (b'[authenticated_time]\nstatus_max_age_ms = 30_000 # private-marker', "issuer status age differs"),
+            (b'status_max_age_ms = 30_000 # private-marker', "issuer admission audience differs"),
+            (b'status_max_age_ms = 30_000\nadmission_audience = "' + b'65' * 32 + b'" # private-marker',
+             "issuer admission audience differs"),
+            (b'status_max_age_ms = 30_000\n[authenticated_time]\nadmission_audience = "private-marker"',
+             "issuer admission audience differs"),
             (b'status_max_age_ms = 30_000\nstatus_max_age_ms = 30_000 # private-marker',
              "invalid issuer configuration TOML"),
             (b'\xff', "invalid issuer configuration TOML"),
@@ -236,13 +254,14 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 rejected = self.invoke(
                     "verify-authority-sources", "--site-a-approved-sha256", approval,
                     "--site-b-approved-sha256", approval, "--site", "b", "--phase", "restored",
-                    "--status-max-age-ms", "30000", *arguments,
+                    "--status-max-age-ms", "30000", "--projection-deployment", self.candidate["deployment"], *arguments,
                 )
                 self.assertEqual(rejected.returncode, 2, rejected.stderr)
                 self.assertIn(message, rejected.stderr)
                 self.assertFalse(rejected.stdout)
                 self.assertNotIn(str(self.directory), rejected.stderr)
                 self.assertNotIn("private-marker", rejected.stderr)
+                self.assertNotIn("65" * 32, rejected.stderr)
 
     def test_prepare_rejects_missing_pins_and_conflicting_issuer_status_sources(self):
         files = self.candidate["site_authority_sources"]["a"]["initial"]
@@ -455,10 +474,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             for phase, files in phases.items():
                 row = self.outage["authority_sources"][site][phase]
                 self.assertEqual(
-                    row, dict.fromkeys(("file_sha256", "status_age", "issuer_status_age", "evidence"))
+                    row, dict.fromkeys(("file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"))
                 )
                 row.update(
                     file_sha256=files.copy(), evidence="ev-9806",
+                    deployment=dict.fromkeys(("issuer", "projection"), self.candidate["deployment"]),
                     status_age={
                         "status_max_age_ms": 30_000,
                         "issued_at_ms": 11_000, "valid_until_ms": 71_000, "not_after_ms": 41_000,
@@ -768,6 +788,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         summary = json.loads(result.stdout)
         self.assertEqual(summary["outage"]["authority_sources"], {
             "expected": 4, "pass": 2, "missing": 1, "digest-mismatch": 1,
+            "missing-deployment": 0, "deployment-mismatch": 0,
             "missing-age-trial": 0, "age-policy-mismatch": 0,
             "age-boundary-unproven": 0, "unexpected-age-outcome": 0,
             "issuer-missing-age-trial": 0, "issuer-age-policy-mismatch": 0,
@@ -776,6 +797,25 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         })
         self.assertFalse(summary["review_checks_pass"])
         self.assertNotIn(changed["projection-site-root"], result.stdout + result.stderr)
+
+    def test_review_requires_matching_issuer_and_projection_deployments_at_each_phase(self):
+        options, _, _ = self.prepare_review()
+        sources = self.outage["authority_sources"]
+        foreign = "65" * 32
+        sources["a"]["initial"]["deployment"]["issuer"] = foreign
+        sources["b"]["restored"]["deployment"]["projection"] = foreign
+        sources["a"]["restored"]["deployment"] = None
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)
+        report = summary["outage"]["authority_sources"]
+        self.assertEqual(report["deployment-mismatch"], 2)
+        self.assertEqual(report["missing-deployment"], 1)
+        self.assertEqual(report["pass"], 1)
+        self.assertFalse(summary["review_checks_pass"])
+        for value in (foreign, self.candidate["deployment"], "ev-9806"):
+            self.assertNotIn(value, result.stdout + result.stderr)
 
     def test_review_requires_the_approved_status_age_and_both_observed_boundary_cases(self):
         options, _, _ = self.prepare_review()

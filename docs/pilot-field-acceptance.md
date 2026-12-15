@@ -146,6 +146,7 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-aut
   --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
   --site a --phase initial --status-max-age-ms "$observed_projection_status_age_ms" \
+  --projection-deployment "$observed_projection_deployment" \
   --source "issuer-config=$issuer_config" \
   --source "issuer-log-tls-root=$issuer_log_root" --source "issuer-status-tls-root=$issuer_status_root" \
   --source "projection-config=$projection_config" --source "projection-catalogue=$projection_catalogue" \
@@ -154,12 +155,16 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-aut
 
 Repeat `--source LABEL=FILE` for each approved additional status issuer pin.
 Use Python 3.11 or newer for the authority source check. Pass the actual
-`--status-max-age-ms` from witnessed Nebula projection. Set the top-level
-`status_max_age_ms` in the [Site enrollment service configuration](site-enrollment-service.md)
-to the same approved retained authority bound. The command verifies that
-setting in the exact TOML bytes it hashes. Save the private report and copy
-its `file_sha256` into the matching Site and phase under `authority_sources`
-in the outage worksheet.
+`--status-max-age-ms` and `--deployment` from witnessed Nebula projection.
+Set `status_max_age_ms` and `admission_audience` at the top level of the
+[Site enrollment service configuration](site-enrollment-service.md) to the
+approved retained authority bound and deployment ID. The command checks
+both settings in the exact TOML bytes it hashes and compares the supplied
+projection settings with the approval. Save the private report and copy
+its `file_sha256` and `deployment` into the matching Site and phase under
+`authority_sources` in the outage worksheet. The joint review requires both
+components to match the approved deployment in both phases at each Site.
+It reports counts without publishing the recorded identifiers.
 
 With the same approved inputs, exercise the age bound at each Site before
 enrollment and after restore. Use a controlled directly issued member and a

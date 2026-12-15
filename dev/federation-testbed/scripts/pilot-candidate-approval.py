@@ -140,7 +140,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(
         args.outage_results, approval, limits, candidate["site_time_sources"], receivers,
-        candidate["authority_exercise"], candidate["site_authority_sources"],
+        candidate["authority_exercise"], candidate["site_authority_sources"], candidate["deployment"],
     )
     privacy = pilot_privacy.summarize(args.privacy_results, approval, candidate["site_privacy"])
     simplex = pilot_simplex.summarize(
@@ -210,6 +210,8 @@ def main(argv=None):
     sources.add_argument("--source", metavar="LABEL=FILE", action="append", required=True)
     sources.add_argument("--status-max-age-ms", metavar="MS", type=int, required=True,
                          help="actual status age configured for witnessed projection")
+    sources.add_argument("--projection-deployment", required=True,
+                         help="actual deployment ID supplied to witnessed projection")
     commands.add_parser("outage-worksheet", parents=[files, approvals],
                         help="list required outage observations for the approved run")
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
@@ -236,8 +238,11 @@ def main(argv=None):
             elif args.command == "verify-authority-sources":
                 if args.status_max_age_ms != limits["retained_authority_max_age_ms"]:
                     raise InputError("configured status age differs from the approved retained authority bound")
+                deployment = candidate["deployment"]
+                if args.projection_deployment.lower() != deployment:
+                    raise InputError("projection deployment differs from the approved deployment")
                 approved = candidate["site_authority_sources"][args.site][args.phase]
-                observed = pilot_outage.verify_source_files(args.source, approved, args.status_max_age_ms)
+                observed = pilot_outage.verify_source_files(args.source, approved, args.status_max_age_ms, deployment)
                 status, report = 0, {
                     "version": 1,
                     "approval_sha256": binding["approval_sha256"],
@@ -245,6 +250,7 @@ def main(argv=None):
                     "phase": args.phase,
                     "status_max_age_ms": args.status_max_age_ms,
                     "issuer_status_max_age_ms": args.status_max_age_ms,
+                    "deployment": {"issuer": deployment, "projection": deployment},
                     "file_sha256": observed,
                 }
             elif args.command == "outage-worksheet":

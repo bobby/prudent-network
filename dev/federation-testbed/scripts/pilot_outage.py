@@ -70,7 +70,7 @@ def worksheet(approval_sha256):
         },
         "authority_sources": {
             site: {
-                phase: dict.fromkeys(("file_sha256", "status_age", "issuer_status_age", "evidence"))
+                phase: dict.fromkeys(("file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"))
                 for phase in SOURCE_PHASES
             }
             for site in SITES
@@ -103,20 +103,24 @@ def validate_source_policy(policy):
             validate_source_files(files)
 
 
-def check_issuer_config(raw, age):
+def check_issuer_config(raw, age, deployment):
     try:
         from tomllib import TOMLDecodeError, loads
     except ImportError as error:
         raise InputError("issuer configuration verification requires Python 3.11 or newer") from error
     try:
-        configured_age = loads(raw.decode("utf-8")).get("status_max_age_ms")
+        configured = loads(raw.decode("utf-8"))
     except (TOMLDecodeError, UnicodeDecodeError, RecursionError) as error:
         raise InputError("invalid issuer configuration TOML") from error
+    configured_age = configured.get("status_max_age_ms")
     if type(configured_age) is not int or configured_age != age:
         raise InputError("issuer status age differs from the approved retained authority bound")
+    audience = configured.get("admission_audience")
+    if not isinstance(audience, str) or audience.lower() != deployment:
+        raise InputError("issuer admission audience differs from the approved deployment")
 
 
-def verify_source_files(arguments, approved, age):
+def verify_source_files(arguments, approved, age, deployment):
     if len(arguments) != len(approved):
         raise InputError("provide each approved authority source file once")
     paths = {}
@@ -136,7 +140,7 @@ def verify_source_files(arguments, approved, age):
         if digest != approved[label]:
             raise InputError("authority source file differs from the approved digest")
         if label == "issuer-config":
-            check_issuer_config(raw, age)
+            check_issuer_config(raw, age, deployment)
         observed[label] = digest
     return observed
 
@@ -190,15 +194,15 @@ def check_status_age(trial, limits, *, issuer=False):
     return "pass"
 
 
-def check_authority_sources(sites, approved, limits):
+def check_authority_sources(sites, approved, limits, deployment):
     object_fields(sites, set(SITES), "authority source Site observations")
     age_failures = ("missing-age-trial", "age-policy-mismatch", "age-boundary-unproven", "unexpected-age-outcome")
-    totals = dict.fromkeys(("pass", "missing", "digest-mismatch", *age_failures,
+    totals = dict.fromkeys(("pass", "missing", "digest-mismatch", "missing-deployment", "deployment-mismatch", *age_failures,
                             *(f"issuer-{failure}" for failure in age_failures)), 0)
     for site, phases in sites.items():
         object_fields(phases, set(SOURCE_PHASES), "authority source observation phases")
         for phase, row in phases.items():
-            object_fields(row, {"file_sha256", "status_age", "issuer_status_age", "evidence"},
+            object_fields(row, {"file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"},
                           "authority source observation")
             if all(value is None for value in row.values()):
                 totals["missing"] += 1
@@ -206,10 +210,19 @@ def check_authority_sources(sites, approved, limits):
             if not text_pattern(row["evidence"], EVIDENCE):
                 raise InputError("invalid authority source evidence reference")
             validate_source_files(row["file_sha256"])
+            observed = row["deployment"]
+            if observed is not None:
+                object_fields(observed, {"issuer", "projection"}, "observed authority deployments")
+                if not all(text_pattern(value, SHA256) and value != "0" * 64 for value in observed.values()):
+                    raise InputError("invalid observed authority deployment")
             projection = check_status_age(row["status_age"], limits)
             issuer = check_status_age(row["issuer_status_age"], limits, issuer=True)
             if row["file_sha256"] != approved[site][phase]:
                 totals["digest-mismatch"] += 1
+            elif observed is None:
+                totals["missing-deployment"] += 1
+            elif any(value != deployment for value in observed.values()):
+                totals["deployment-mismatch"] += 1
             elif projection != "pass":
                 totals[projection] += 1
             elif issuer != "pass":
@@ -339,7 +352,7 @@ def check_publisher_time(sites, time_policies):
     return {"expected": len(SITES), **totals, "publisher_time_checks_pass": totals["pass"] == len(SITES)}
 
 
-def summarize(path, approval_sha256, limits, time_policies, receivers, authority_policy, source_policy):
+def summarize(path, approval_sha256, limits, time_policies, receivers, authority_policy, source_policy, deployment):
     _, results = read_json(path, max_bytes=MAX_RESULTS_BYTES)
     object_fields(results, {"version", "approval_sha256", "window_ms", "window_evidence",
                             "sites", "time", "publisher_time", "authority_restore", "authority_exercise", "authority_sources"},
@@ -364,7 +377,7 @@ def summarize(path, approval_sha256, limits, time_policies, receivers, authority
     time = pilot_time.summarize(results["time"], time_policies, limits["max_clock_uncertainty_ms"], receivers)
     restore = check_authority_restore(results["authority_restore"])
     publish = check_publisher_time(results["publisher_time"], time_policies)
-    sources = check_authority_sources(results["authority_sources"], source_policy, limits)
+    sources = check_authority_sources(results["authority_sources"], source_policy, limits, deployment)
     exercise = check_authority_exercise(results["authority_exercise"], authority_policy)
     return {
         "window_ms": window,
