@@ -631,6 +631,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         verify_native_restore(
             root,
             &config,
+            &deployment,
             &history_fingerprint("status-history-fingerprint"),
             &history_fingerprint("checkpoint-history-fingerprint"),
         );
@@ -1148,7 +1149,13 @@ fn write_partial_catalogue(path: &Path, clean: &[u8]) {
     fs::write(path, partial.encode()).unwrap();
 }
 
-fn verify_native_restore(root: &Path, projection_config: &Path, status: &str, checkpoint: &str) {
+fn verify_native_restore(
+    root: &Path,
+    projection_config: &Path,
+    audience: &str,
+    status: &str,
+    checkpoint: &str,
+) {
     use prudent_core::address::NetworkGid;
     use prudent_mesh::bootstrap::types::BootstrapList;
 
@@ -1180,7 +1187,7 @@ fn verify_native_restore(root: &Path, projection_config: &Path, status: &str, ch
                 root.join("member-credential.cbor").display()
             ),
         );
-    let config = format!(
+    let common = format!(
         "listen='[::1]:0'\ndata_plane='disabled'\nkeys_dir='{}'\nstats_socket='{}'\n{common}",
         root.join("member-keys").display(),
         stats.display()
@@ -1213,8 +1220,16 @@ fn verify_native_restore(root: &Path, projection_config: &Path, status: &str, ch
         (bound, child.wait_with_output().unwrap())
     };
 
+    let config = format!("native_admission_audience='{audience}'\n{common}");
+    let zero_audience = format!("native_admission_audience='{}'\n{common}", "00".repeat(32));
     let older = config.replace("status.sqlite", "older-status.sqlite");
     for (candidate, fingerprint, rejection) in [
+        (&common, checkpoint, "native admission requires"),
+        (
+            &zero_audience,
+            checkpoint,
+            "native admission audience must be nonzero",
+        ),
         (&older, checkpoint, "status history differs"),
         (&config, &"00".repeat(32), "checkpoint history differs"),
     ] {

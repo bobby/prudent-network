@@ -16,7 +16,7 @@ use prudent_admission::{
 use prudent_core::{
     capability::ScopeSet,
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{DidUri, MemberVC, StatusListRef},
+    credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef},
     identity::{derive_keyset_from_seed, write_keyset, KeySetBytes, SecretKeyBundle},
     status_list::StatusListBucket,
     transparency::CheckpointRef,
@@ -103,6 +103,8 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
     let verifier_key =
         signed_note::new_encoded_ed25519_verifier_key(&name, &log_keys.ed25519.verifying_key());
     let pin = PinnedContentLog::new(ORIGIN.into(), verifier_key.clone()).expect("fixture log pin");
+    let audience = AdmissionAudience::new([0x53; 32]).expect("fixture audience");
+    let member_context = audience.context(CosePurpose::MemberVc);
     if let Some(now) = withdrawal {
         assert!(now > start && now < start + LIFETIME_MS);
         publish(
@@ -147,12 +149,12 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         };
         let envelope = HybridEnvelope44::sign(
             claim.encode_payload(),
-            CosePurpose::MemberVc,
+            member_context,
             &issuer_keys.ed25519,
             &issuer_keys.mldsa,
         )
         .expect("sign fixture member");
-        let logged = content_log::logged(envelope, CosePurpose::MemberVc, &issuer_bytes, pin.id());
+        let logged = content_log::logged(envelope, member_context, &issuer_bytes, pin.id());
         members.push((slot, logged));
     }
     let checkpoint = content_log::checkpoint(
@@ -183,7 +185,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         for (_, logged) in &members {
             tile.extend(
                 logged
-                    .expected_leaf(CosePurpose::MemberVc, &issuer_bytes, &pin.id().0)
+                    .expected_leaf(member_context, &issuer_bytes, &pin.id().0)
                     .expect("derive canonical model leaf"),
             );
         }
@@ -192,7 +194,11 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
     publish(directory, &issuer, &issuer_keys, &pin, start, None, https);
     println!(
         "{}",
-        serde_json::json!({"origin": ORIGIN, "verifier_key": verifier_key})
+        serde_json::json!({
+            "origin": ORIGIN,
+            "verifier_key": verifier_key,
+            "audience": hex::encode(audience.as_bytes()),
+        })
     );
 }
 

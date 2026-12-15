@@ -20,6 +20,7 @@ It refuses overwrite and has no force/reset flag. Configure the printed ID:
 
 ```toml
 admission_snapshot_path = "/etc/prudent/admission-snapshot.cbor"
+native_admission_audience = "<64 lowercase hexadecimal digits from the deployment policy>"
 
 [status_history]
 path = "/var/lib/prudent/status-history.sqlite"
@@ -29,6 +30,8 @@ id = "<the printed 64 lowercase hexadecimal characters>"
 The ID is a public namespace identifier, not a password. Configure Site trust
 pins separately through the existing daemon trust-anchor configuration; records
 on disk never supply new trust keys. Do not reuse the example placeholder.
+The native audience must match the issuer's scope for the membership and
+federation evidence. Set it independently of the history ID and routing GID.
 The optional `prudent-admission/durable-status` feature supplies SDK persistence;
 `prudent-mesh/daemon` enables it when admission trust is enabled. TOFU-only builds
 do not acquire admission or SQLite merely by enabling the daemon.

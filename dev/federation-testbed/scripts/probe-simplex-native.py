@@ -66,6 +66,7 @@ member_vc_paths = [{json.dumps(str(slot / "member.cbor"))}]
 stats_socket = {json.dumps(str(slot / "stats.sock"))}
 credential_recipients = {json.dumps([identities[peer]["thumbprint"] for peer in others])}
 admission_snapshot_path = {json.dumps(str(directory / "snapshot.cbor"))}
+native_admission_audience = {json.dumps(pin["audience"])}
 [status_history]
 path = {json.dumps(str(status))}
 id = "{history_id}"
@@ -98,6 +99,42 @@ def start_daemon(stack, node, daemon, slot, suffix, source, scheduled_refresh):
 
 def tcp_probe(node, host, port):
     return run(*namespace(node, sys.executable, "-c", CONNECT, host, str(port)))
+
+
+def check_admission_audience(stack, nodes, endpoints, daemon, slots, daemons,
+                             source, scheduled_refresh, gateways):
+    slot = slots[2]
+    config = slot / "mesh.toml"
+    original = config.read_text()
+    audience_line = r'^native_admission_audience = "[0-9a-f]{64}"$'
+    foreign = re.sub(audience_line, "native_admission_audience = " + json.dumps("54" * 32),
+                     original, flags=re.MULTILINE)
+    simplex.require(foreign != original, "lab did not change the configured admission audience")
+    stop(daemons[2])
+    config.write_text(re.sub(audience_line, "", original, flags=re.MULTILINE))
+    missing = subprocess.run(namespace(nodes[2], daemon, "run", "--config", config),
+                             capture_output=True, text=True, timeout=8)
+    simplex.require(missing.returncode != 0 and "native admission requires" in missing.stderr,
+                    "stock native daemon did not require an audience")
+    config.write_text(foreign)
+    foreign_daemon = start_daemon(stack, nodes[2], daemon, slot, "foreign-audience",
+                                  source, scheduled_refresh)
+    eventually(lambda: int(run(daemon, "stats", "--socket", slot / "stats.sock",
+                               "get production_vc_negotiation_peer_vc_invalid_total")) > 0,
+               "native peer did not reject the foreign-audience credential", seconds=25)
+    simplex.require(tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
+                    "foreign audience reached the relay")
+    simplex.require(tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
+                    "in-scope control lost access during the audience check")
+    stop(foreign_daemon)
+    config.write_text(original)
+    daemons[2] = start_daemon(stack, nodes[2], daemon, slot, "restored-audience",
+                              source, scheduled_refresh)
+    if gateways:
+        add_gateway_routes(nodes)
+    # Both peers may need the next bootstrap sweep, which runs every 60 ± 10 seconds.
+    eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "connected",
+               "native admission did not recover with the approved audience", seconds=85)
 
 
 def check_withdrawal(nodes, clients, phase):
@@ -325,6 +362,9 @@ table inet prudent_lab {{
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
         checkpoint = check_checkpoint_growth(source, daemon, nodes, slots, start_ms) if checkpoint_check else None
         scheduled = check_scheduled_growth(source, slots) if scheduled_refresh else None
+        check_admission_audience(stack, nodes, endpoints, daemon, slots, daemons,
+                                 source, scheduled_refresh, gateways)
+        simplex.exchange(bob, alice, "Alice", "synthetic-native-audience-restored")
 
         if source is not None:
             already_failed = source.count_responses(503)
@@ -370,6 +410,7 @@ table inet prudent_lab {{
         "bootstrap": "operator_provisioned",
         "application_endpoints": "behind_gateways" if gateways else "direct_mesh_members",
         "member_checks": "signed_credentials_and_status_with_signed_model_checkpoint",
+        "admission_audience": "foreign_denied_and_approved_restored",
         "internet_route": "absent_ipv4_and_ipv6",
         "direct_chat_code": "matched_and_verified",
         "pre_withdrawal_xftp_bytes_verified": size,

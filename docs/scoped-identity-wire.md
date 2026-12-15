@@ -197,6 +197,14 @@ deployment share that audience. Separate deployments have distinct audiences
 even when both trust the same issuer keys. Native Mesh's routing GID and an
 application's correspondent identity each have their own role.
 
+For a native daemon configured with an admission snapshot, set
+`native_admission_audience` to the approved audience as 64 lowercase
+hexadecimal digits. Native peers check their received membership and
+federation evidence against this value. Configure it independently of the
+routing GID and stage freshly signed credentials and receipts before
+starting the daemon. Changing the audience requires a restart. Nebula
+projection uses its explicit deployment argument.
+
 ```cddl
 admission-audience = bstr .size 32
 ```

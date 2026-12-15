@@ -998,7 +998,10 @@ cargo build -p prudent-mesh --features daemon,admission-trust \
 ```
 
 The script tests contact-code verification, text in both directions and a
-128 KiB file. It then publishes a signed status change and tests fresh TCP
+128 KiB file. It also checks that a missing audience prevents startup, that
+the same signed credentials are denied by a daemon expecting a different
+audience, and that the approved configuration restores access. It then
+publishes a signed status change and tests fresh TCP
 denial and the same two eight-second SimpleX delivery checks used with Nebula.
 The retained member must still exchange text after withdrawal and restart.
 The comparison uses directly attached mesh nodes. Keep the client-behind-gateway,

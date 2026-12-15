@@ -457,6 +457,16 @@ pub async fn run_daemon(
     cfg: DaemonConfig,
     expected_history: Option<trust_anchors::ExpectedHistoryFingerprints>,
 ) -> Result<(), DaemonError> {
+    #[cfg(feature = "admission-trust")]
+    let audience = cfg
+        .admission_snapshot_path
+        .as_ref()
+        .map(|_| {
+            cfg.native_admission_audience
+                .and_then(|bytes| prudent_core::credentials::AdmissionAudience::new(bytes).ok())
+                .ok_or(config::ConfigError::MissingNativeAdmissionAudience)
+        })
+        .transpose()?;
     let worker_threads = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -582,6 +592,20 @@ pub async fn run_daemon(
     let metrics = Arc::new(MeshMetrics::new());
 
     let trust_mode = startup_trust.mode;
+    #[cfg(feature = "admission-trust")]
+    let trust_mode = match (trust_mode, audience) {
+        (
+            crate::trust::TrustMode::AdmissionGated {
+                verifier,
+                required_scope,
+            },
+            Some(audience),
+        ) => crate::trust::TrustMode::AdmissionGated {
+            verifier: Arc::new(verifier.with_admission_audience(audience)),
+            required_scope,
+        },
+        (mode, _) => mode,
+    };
     let trust_label = trust_anchors::trust_mode_label(&trust_mode);
 
     let endpoint = PeerEndpoint::bind(
@@ -1022,6 +1046,7 @@ fn handle_sighup_reload(
         || probe_cfg.checkpoint_history != in_memory_cfg.checkpoint_history
         || probe_cfg.status_source != in_memory_cfg.status_source
         || probe_cfg.admission_snapshot_path != in_memory_cfg.admission_snapshot_path
+        || probe_cfg.native_admission_audience != in_memory_cfg.native_admission_audience
     {
         tracing::warn!("reload: admission source configuration changed. Restart to apply");
     }
