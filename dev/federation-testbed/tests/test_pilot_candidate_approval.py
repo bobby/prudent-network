@@ -555,6 +555,15 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                     "observation_age_upper_ms": age, "clock_uncertainty_ms": width,
                     "new_observation": renewed,
                     "probes": {key: value for key, value in probes.items() if key not in traffic},
+                    "receiver_time": {
+                        receiver["id"]: {
+                            "observation_age_upper_ms": age,
+                            "clock_uncertainty_ms": width,
+                            "new_observation": renewed,
+                            "evidence": "ev-9812",
+                        }
+                        for receiver in withdrawal.plan["receivers"] if receiver["id"].startswith(site + "-")
+                    },
                     "receiver_probes": {
                         receiver["id"]: {path: traffic.copy() for path in receiver["paths"]}
                         for receiver in withdrawal.plan["receivers"] if receiver["id"].startswith(site + "-")
@@ -1103,6 +1112,42 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("Site time receiver roster", result.stderr)
         self.assertNotIn(receiver, result.stderr)
+
+    def test_site_time_evidence_cannot_supply_a_receiver_time_boundary(self):
+        options, _, _ = self.prepare_review()
+        time = deepcopy(self.outage["time"])
+        cap = self.candidate["site_time_sources"]["a"]["max_holdover_ms"]
+        for case, changes in (
+            ("holdover", None),
+            ("holdover-expired", {"observation_age_upper_ms": cap}),
+            ("uncertainty-exceeded", {"clock_uncertainty_ms": 100}),
+            ("fresh-time-recovery", {"new_observation": False}),
+        ):
+            with self.subTest(case=case):
+                self.outage["time"] = deepcopy(time)
+                rows = self.outage["time"]["a"][case]["receiver_time"]
+                receiver = next(iter(rows))
+                rows[receiver] = None if changes is None else rows[receiver] | changes
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)["outage"]["time"]
+                self.assertEqual(report["receiver-time-boundary-unproven"], 1)
+                self.assertEqual(report["time-boundary-unproven"], 0)
+                self.assertFalse(report["time_checks_pass"])
+                for value in (receiver, "ev-9812"):
+                    self.assertNotIn(value, result.stdout + result.stderr)
+
+        self.outage["time"] = deepcopy(time)
+        rows = self.outage["time"]["a"]["holdover"]["receiver_time"]
+        receiver = next(iter(rows))
+        del rows[receiver]
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("receiver time observation roster", result.stderr)
+        self.assertNotIn(receiver, result.stderr)
+        self.assertFalse(result.stdout)
 
     def test_review_rejects_malformed_time_cases(self):
         options, _, _ = self.prepare_review()

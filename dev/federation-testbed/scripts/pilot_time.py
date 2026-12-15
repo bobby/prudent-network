@@ -15,6 +15,7 @@ CASES = {
     "fresh-time-recovery": ({}, {"new_access": True, "withdrawn_access": False}),
 }
 BOUNDED = ("holdover", "holdover-expired", "uncertainty-exceeded", "fresh-time-recovery")
+MEASUREMENTS = {"observation_age_upper_ms", "clock_uncertainty_ms", "new_observation"}
 
 
 def validate_site_policies(policies):
@@ -36,12 +37,14 @@ def worksheet():
 def bounds_match(case, row, holdover, uncertainty):
     age = row["observation_age_upper_ms"]
     width = row["clock_uncertainty_ms"]
+    if type(row["new_observation"]) is not bool:
+        raise InputError("invalid time observation renewal result")
     if case not in BOUNDED:
         if age is not None or width is not None:
-            raise InputError("unusable Site time observation must leave both measurements null")
+            raise InputError("unusable time observation must leave both measurements null")
         return not row["new_observation"]
     if not duration(age) or not duration(width):
-        raise InputError("invalid Site time observation age or uncertainty")
+        raise InputError("invalid time observation age or uncertainty")
     if row["new_observation"] != (case == "fresh-time-recovery"):
         return False
     return ((age > holdover) == (case == "holdover-expired")
@@ -67,6 +70,21 @@ def check_receiver_probes(probes, receivers, expected):
     return matches
 
 
+def check_receiver_time(rows, receivers, case, holdover, uncertainty):
+    object_fields(rows, set(receivers), "receiver time observation roster")
+    matches = True
+    for row in rows.values():
+        if row is None:
+            matches = False
+            continue
+        object_fields(row, MEASUREMENTS | {"evidence"}, "receiver time observation")
+        if not text_pattern(row["evidence"], EVIDENCE):
+            raise InputError("invalid receiver time evidence reference")
+        if not bounds_match(case, row, holdover, uncertainty):
+            matches = False
+    return matches
+
+
 def check_case(case, row, policy, uncertainty, receivers):
     authority, traffic = CASES[case]
     if not isinstance(row, dict):
@@ -78,26 +96,30 @@ def check_case(case, row, policy, uncertainty, receivers):
         if not text_pattern(row["evidence"], EVIDENCE):
             raise InputError("invalid Site time observation evidence reference")
         return row["outcome"]
-    object_fields(row, {"outcome", "evidence", "observed_policy_sha256", "observation_age_upper_ms",
-                        "clock_uncertainty_ms", "new_observation", "probes", "receiver_probes"},
+    object_fields(row, MEASUREMENTS | {"outcome", "evidence", "observed_policy_sha256",
+                                      "probes", "receiver_time", "receiver_probes"},
                   "Site time observation")
     if (row["outcome"] != "observed" or not text_pattern(row["evidence"], EVIDENCE)
-            or not text_pattern(row["observed_policy_sha256"], SHA256)
-            or type(row["new_observation"]) is not bool):
+            or not text_pattern(row["observed_policy_sha256"], SHA256)):
         raise InputError("invalid Site time observation")
     authority_matches = check_probes(row["probes"], authority)
     traffic_matches = check_receiver_probes(row["receiver_probes"], receivers, traffic)
+    holdover = policy["max_holdover_ms"]
+    time_matches = check_receiver_time(row["receiver_time"], receivers, case, holdover, uncertainty)
     if row["observed_policy_sha256"] != policy["policy_sha256"]:
         return "policy-drift"
-    if not bounds_match(case, row, policy["max_holdover_ms"], uncertainty):
+    if not bounds_match(case, row, holdover, uncertainty):
         return "time-boundary-unproven"
+    if not time_matches:
+        return "receiver-time-boundary-unproven"
     return "pass" if authority_matches and traffic_matches else "unexpected-access"
 
 
 def summarize(rows, policies, uncertainty, receiver_roster):
     object_fields(rows, set(SITES), "Site time observations")
     counts = {status: 0 for status in (
-        "pass", "missing", "failed", "policy-drift", "time-boundary-unproven", "unexpected-access",
+        "pass", "missing", "failed", "policy-drift", "time-boundary-unproven",
+        "receiver-time-boundary-unproven", "unexpected-access",
     )}
     for site in SITES:
         cases = rows[site]

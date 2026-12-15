@@ -52,8 +52,9 @@ PUBLISHER_CHECKS = {
 }
 PUBLISHER_DIGESTS = ("observed_policy_sha256", "history_before_sha256", "history_after_sha256")
 NETWORK_CHECKS = ("uplinks_disconnected", "cellular_disconnected", "local_service_reachable")
-# Includes six time cases for up to 64 receivers with four paths each.
-MAX_RESULTS_BYTES = 256 * 1024
+# Includes six measurements per receiver and up to four traffic paths per
+# case for each of 64 receivers.
+MAX_RESULTS_BYTES = 512 * 1024
 
 
 def worksheet(approval_sha256):

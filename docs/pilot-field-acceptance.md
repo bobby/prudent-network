@@ -359,25 +359,30 @@ clock changes only to approved test hosts.
 
 For an observed case, record `"outcome":"observed"`, its opaque `evidence`
 reference, and `observed_policy_sha256` for the actual Site time policy used
-in that case. Record the measured upper age as `observation_age_upper_ms`,
-the maximum interval width as `clock_uncertainty_ms`. Put the Site outcomes in
-`probes`. Put the traffic outcomes in `receiver_probes`, keyed first by receiver
-label and then by path, for example
+in that case. Record the issuer's measured upper age as
+`observation_age_upper_ms` and its interval width as `clock_uncertainty_ms`.
+Put the Site outcomes in `probes`. Add `receiver_time` with one entry per
+approved receiver. Each entry contains that receiver's measured
+`observation_age_upper_ms`, `clock_uncertainty_ms`, `new_observation`, and
+its restricted `evidence` reference. Use null for an entry with no receiver
+observation. Put the traffic outcomes in `receiver_probes`, keyed first by
+receiver label and then by path, for example
 `{"a-r01":{"ipv6-tcp":{"new_access":false}}}` for a restart case. Include
 every receiver and every path listed for that Site in the approved withdrawal
 plan. Keep the receiver labels and measurements in the restricted worksheet.
-At the expiry and uncertainty
-boundaries, record the rejected bounds from the underlying measurement.
+At the expiry and uncertainty boundaries, record the rejected bounds from
+the underlying measurement at the issuer and at each receiver.
 For `clock-discontinuity` and `restart-without-time`, supply null for both
-measurements. Set `new_observation` to true only when a newly authenticated
-observation was obtained, as required for `fresh-time-recovery`.
+measurements at the issuer and in each receiver entry. Set
+`new_observation` to true only where a newly authenticated observation was
+obtained, as required at the issuer and each receiver for `fresh-time-recovery`.
 
 For a failed case without complete measurements, use `"outcome":"failed"`
 with its evidence reference. Leave an unobserved case at
 `"outcome":"missing"`. The joint review requires all cases at both Sites
 and reports aggregate counts for policy drift, missing or failed cases,
-unproven time boundaries, and unexpected access. A passing report requires
-the underlying field observations and policy provenance to be reviewed.
+unproven issuer or receiver time boundaries, and unexpected access. Review
+the underlying observations and policy provenance before accepting the report.
 
 For Prudent builds that expose the private operator time endpoint, retain
 the original observation before disconnecting its sources. Sample the same
