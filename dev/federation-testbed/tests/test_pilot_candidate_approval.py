@@ -13,6 +13,7 @@ import test_pilot_delivery as delivery_fixture
 import test_pilot_withdrawal as withdrawal_fixture
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/pilot-candidate-approval.py"
+EMPTY_FEDERATION_POLICY = b"prudent-federation-publication-sites-v1\n"
 
 
 class PilotCandidateApprovalTests(unittest.TestCase):
@@ -54,6 +55,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                                        status_label, "status-pin-01", "status-pin-02")}
                 for label, path in files.items():
                     path.write_text(f"synthetic authority source {site}/{phase}/{label}")
+                files["federation-policy"].write_bytes(EMPTY_FEDERATION_POLICY)
                 files["issuer-config"].write_text(
                     f"admission_audience = '{deployment}'\nstatus_max_age_ms = 30_000\n"
                     f"log_tls_root_der = {json.dumps(str(files['issuer-log-tls-root']))}\n"
@@ -200,6 +202,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "status_max_age_ms": age,
             "issuer_status_max_age_ms": age,
             "deployment": {"issuer": deployment, "projection": deployment},
+            "projection_federation_sha256": hashlib.sha256(EMPTY_FEDERATION_POLICY).hexdigest(),
             "file_sha256": self.candidate["site_authority_sources"]["b"]["restored"],
         })
         wrong_phase = self.invoke("verify-authority-sources", *approved, "--site", "b", "--phase", "initial", *configured, *sources)
@@ -239,6 +242,54 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                              *configured, *snapshot_sources)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("issuer-status-snapshot", json.loads(result.stdout)["file_sha256"])
+
+    def test_authority_source_command_checks_the_actual_federation_site_arguments(self):
+        sites = ("did:web:private-b.example", "did:web:Private-a.example.")
+
+        def flags(values):
+            return [arg for did in values for arg in ("--federation-publication-site", did)]
+
+        command = [sys.executable, "-B", str(SCRIPT), "federation-policy"]
+        generated = subprocess.run(command + flags(sites), capture_output=True, timeout=10)
+        self.assertEqual(generated.returncode, 0, generated.stderr)
+        self.assertEqual(generated.stdout, EMPTY_FEDERATION_POLICY + (
+            "did:web:Private-a.example.\ndid:web:private-b.example\n"
+        ).encode("ascii"))
+        empty = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(empty.returncode, 0, empty.stderr)
+        self.assertEqual(empty.stdout, EMPTY_FEDERATION_POLICY)
+
+        files = self.source_files["b", "restored"]
+        files["federation-policy"].write_bytes(generated.stdout)
+        digest = hashlib.sha256(generated.stdout).hexdigest()
+        self.candidate["site_authority_sources"]["b"]["restored"]["federation-policy"] = digest
+        self.write_candidate()
+        approval = self.prepare()["approval_sha256"]
+        options = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval,
+                   "--site", "b", "--phase", "restored", "--status-max-age-ms", "30000",
+                   "--projection-deployment", self.candidate["deployment"])
+        sources = [arg for label, path in files.items() for arg in ("--source", f"{label}={path}")]
+        result = self.invoke("verify-authority-sources", *options, *sources, *flags(reversed(sites)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["projection_federation_sha256"], digest)
+        for did in sites:
+            self.assertNotIn(did, result.stdout + result.stderr)
+
+        for observed, error in (
+            ((), "differ from the approved policy"),
+            (sites[:1], "differ from the approved policy"),
+            (sites + ("did:web:private-extra.example",), "differ from the approved policy"),
+            ((sites[0], sites[1].lower()), "differ from the approved policy"),
+            (sites + sites[:1], "duplicate federation publication Site"),
+            (("did:web:private-b.example:private-path",), "host-only federation Site DIDs"),
+            (tuple(f"did:web:private-{i}.example" for i in range(65)), "bounded list"),
+        ):
+            with self.subTest(observed=observed):
+                refused = self.invoke("verify-authority-sources", *options, *sources, *flags(observed))
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                self.assertIn(error, refused.stderr)
+                self.assertFalse(refused.stdout)
+                self.assertNotIn("private-", refused.stderr)
 
     def test_authority_source_command_checks_the_files_referenced_by_both_toml_configs(self):
         files = self.source_files["b", "restored"]
@@ -527,11 +578,13 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             for phase, files in phases.items():
                 row = self.outage["authority_sources"][site][phase]
                 self.assertEqual(
-                    row, dict.fromkeys(("file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"))
+                    row, dict.fromkeys(("file_sha256", "deployment", "projection_federation_sha256",
+                                        "status_age", "issuer_status_age", "evidence"))
                 )
                 row.update(
                     file_sha256=files.copy(), evidence="ev-9806",
                     deployment=dict.fromkeys(("issuer", "projection"), self.candidate["deployment"]),
+                    projection_federation_sha256=files["federation-policy"],
                     status_age={
                         "status_max_age_ms": 30_000,
                         "issued_at_ms": 11_000, "valid_until_ms": 71_000, "not_after_ms": 41_000,
@@ -842,6 +895,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["authority_sources"], {
             "expected": 4, "pass": 2, "missing": 1, "digest-mismatch": 1,
             "missing-deployment": 0, "deployment-mismatch": 0,
+            "missing-federation-policy": 0, "federation-policy-mismatch": 0,
             "missing-age-trial": 0, "age-policy-mismatch": 0,
             "age-boundary-unproven": 0, "unexpected-age-outcome": 0,
             "issuer-missing-age-trial": 0, "issuer-age-policy-mismatch": 0,
@@ -869,6 +923,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertFalse(summary["review_checks_pass"])
         for value in (foreign, self.candidate["deployment"], "ev-9806"):
             self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_review_requires_the_observed_federation_policy_at_both_phases(self):
+        options, _, _ = self.prepare_review()
+        sources = self.outage["authority_sources"]
+        wrong = "65" * 32
+        sources["a"]["initial"]["projection_federation_sha256"] = None
+        sources["b"]["restored"]["projection_federation_sha256"] = wrong
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)["outage"]["authority_sources"]
+        self.assertEqual(report["missing-federation-policy"], 1)
+        self.assertEqual(report["federation-policy-mismatch"], 1)
+        self.assertEqual(report["pass"], 2)
+        self.assertFalse(report["authority_source_checks_pass"])
+        self.assertNotIn(wrong, result.stdout + result.stderr)
+        self.assertNotIn("ev-9806", result.stdout + result.stderr)
 
     def test_review_requires_the_approved_status_age_and_both_observed_boundary_cases(self):
         options, _, _ = self.prepare_review()

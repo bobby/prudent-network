@@ -62,11 +62,23 @@ For each Site and phase, approve these authority source files:
 | `issuer-status-tls-root` or `issuer-status-snapshot` | The actual HTTPS status root or approved file-backed status input, matching the issuer configuration. Supply exactly one. |
 | `projection-config` and `projection-catalogue` | The actual witnessed projection configuration and its signed admission catalogue. The configuration includes the log mirror and verifier key. |
 | `projection-site-root` | The Site root public key file loaded by projection. |
-| `federation-policy` | The private record of the actual federation publication Site arguments and the approved source policy. When no federation arguments are approved, record that decision. |
+| `federation-policy` | The private canonical list of approved federation publication Sites, generated with the command below. |
 | `status-pin-01` through `status-pin-64` | The additional public status issuer pin files configured for projection, one label for each configured file. |
 
 Record only the digests in `site_authority_sources`. The private file labels
 identify their role without revealing hostnames, local paths, or key material.
+Generate the federation policy before compiling the approval, passing each
+approved host-only Site DID exactly as projection will use it.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py federation-policy \
+  --federation-publication-site "$approved_federation_site" > "$federation_policy"
+```
+
+Repeat the option for each approved Site. For a deployment with no federation
+publication Sites, invoke `federation-policy` with no Site arguments. The file
+still records the empty policy. Retain any supporting rationale in the
+restricted candidate notes.
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
 and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
@@ -135,8 +147,9 @@ projection will actually use before enabling enrollment. Run it again with
 `--phase restored` on the candidate restoration before allowing either
 command to refresh sources. Keep the approved files and digests in custody
 independent of the backup. Supply the exact configuration files used by the
-service and CLI, and compare the actual federation Site arguments with
-`federation-policy`.
+service and CLI. Pass each actual projection `--federation-publication-site`
+argument to the verifier using the same option. An omitted list denotes
+projection without federation publication Sites.
 
 For example, run this check for Site A's initial HTTPS configuration:
 
@@ -168,10 +181,11 @@ Set `status_max_age_ms` and `admission_audience` at the top level of the
 approved retained authority bound and deployment ID. The command checks
 both settings in the exact TOML bytes it hashes and compares the supplied
 projection settings with the approval. Save the private report and copy
-its `file_sha256` and `deployment` into the matching Site and phase under
-`authority_sources` in the outage worksheet. The joint review requires both
-components to match the approved deployment in both phases at each Site.
-It reports counts without publishing the recorded identifiers.
+its `file_sha256`, `deployment`, and `projection_federation_sha256` into
+the matching Site and phase under `authority_sources` in the outage
+worksheet. At each Site and phase the joint review checks the approved
+deployment and the exact set of federation publication arguments.
+It reports counts without publishing the recorded identifiers or DIDs.
 
 With the same approved inputs, exercise the age bound at each Site before
 enrollment and after restore. Use a controlled directly issued member and a

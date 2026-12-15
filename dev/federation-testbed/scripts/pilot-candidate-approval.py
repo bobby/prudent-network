@@ -192,6 +192,11 @@ def review_evidence(args, binding, limits, candidate, receivers):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    federation_options = argparse.ArgumentParser(add_help=False)
+    federation_options.add_argument("--federation-publication-site", metavar="DID", action="append", default=[],
+                                    help="Site configured for witnessed projection, repeat for each Site")
+    commands.add_parser("federation-policy", parents=[federation_options],
+                        help="write the private canonical list of federation publication Sites")
     files = argparse.ArgumentParser(add_help=False)
     files.add_argument("--run-id", required=True)
     files.add_argument("--candidate-record", type=Path, required=True)
@@ -203,7 +208,7 @@ def main(argv=None):
     approvals.add_argument("--site-a-approved-sha256", required=True)
     approvals.add_argument("--site-b-approved-sha256", required=True)
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
-    sources = commands.add_parser("verify-authority-sources", parents=[files, approvals],
+    sources = commands.add_parser("verify-authority-sources", parents=[files, approvals, federation_options],
                                   help="compare actual authority files with one Site's approved inputs")
     sources.add_argument("--site", choices=pilot_outage.SITES, required=True)
     sources.add_argument("--phase", choices=pilot_outage.SOURCE_PHASES, required=True)
@@ -228,6 +233,9 @@ def main(argv=None):
         review.add_argument(f"--{name}", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        if args.command == "federation-policy":
+            sys.stdout.buffer.write(pilot_outage.federation_policy(args.federation_publication_site))
+            return 0
         binding, limits, candidate, receivers = candidate_binding(args)
         if args.command == "prepare":
             status, report = 0, binding
@@ -242,7 +250,11 @@ def main(argv=None):
                 if args.projection_deployment.lower() != deployment:
                     raise InputError("projection deployment differs from the approved deployment")
                 approved = candidate["site_authority_sources"][args.site][args.phase]
-                observed = pilot_outage.verify_source_files(args.source, approved, args.status_max_age_ms, deployment)
+                federation_policy = pilot_outage.federation_policy(args.federation_publication_site)
+                federation_digest = hashlib.sha256(federation_policy).hexdigest()
+                observed = pilot_outage.verify_source_files(
+                    args.source, approved, args.status_max_age_ms, deployment, federation_digest,
+                )
                 status, report = 0, {
                     "version": 1,
                     "approval_sha256": binding["approval_sha256"],
@@ -251,6 +263,7 @@ def main(argv=None):
                     "status_max_age_ms": args.status_max_age_ms,
                     "issuer_status_max_age_ms": args.status_max_age_ms,
                     "deployment": {"issuer": deployment, "projection": deployment},
+                    "projection_federation_sha256": federation_digest,
                     "file_sha256": observed,
                 }
             elif args.command == "outage-worksheet":

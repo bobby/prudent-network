@@ -19,6 +19,11 @@ SOURCE_FILES = {
 }
 ISSUER_STATUS_FILES = {"issuer-status-tls-root", "issuer-status-snapshot"}
 STATUS_PIN = re.compile(r"status-pin-(?:0[1-9]|[1-5][0-9]|6[0-4])")
+FEDERATION_HEADER = "prudent-federation-publication-sites-v1\n"
+MAX_FEDERATION_SITES = 64
+MAX_DID_BYTES = 256
+HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+FEDERATION_SITE = re.compile(rf"did:web:{HOST_LABEL}(?:\.{HOST_LABEL})*\.?")
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 # Match the stock binaries' limits for their TOML configuration.
 SOURCE_CONFIG_LIMITS = {"issuer-config": 16 * 1024, "projection-config": 64 * 1024}
@@ -72,7 +77,8 @@ def worksheet(approval_sha256):
         },
         "authority_sources": {
             site: {
-                phase: dict.fromkeys(("file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"))
+                phase: dict.fromkeys(("file_sha256", "deployment", "projection_federation_sha256",
+                                      "status_age", "issuer_status_age", "evidence"))
                 for phase in SOURCE_PHASES
             }
             for site in SITES
@@ -103,6 +109,15 @@ def validate_source_policy(policy):
         object_fields(phases, set(SOURCE_PHASES), "authority source phases")
         for files in phases.values():
             validate_source_files(files)
+
+
+def federation_policy(sites):
+    if len(sites) > MAX_FEDERATION_SITES or any(
+            len(did) > MAX_DID_BYTES or not FEDERATION_SITE.fullmatch(did) for did in sites):
+        raise InputError("expected a bounded list of host-only federation Site DIDs")
+    if len(set(sites)) != len(sites):
+        raise InputError("duplicate federation publication Site")
+    return (FEDERATION_HEADER + "".join(did + "\n" for did in sorted(sites))).encode("ascii")
 
 
 def parse_source_config(raw, label):
@@ -183,7 +198,9 @@ def check_source_references(configs, files):
         raise InputError("configured projection status pins differ from the approved set")
 
 
-def verify_source_files(arguments, approved, age, deployment):
+def verify_source_files(arguments, approved, age, deployment, projection_federation_sha256):
+    if projection_federation_sha256 != approved["federation-policy"]:
+        raise InputError("projection federation publication Sites differ from the approved policy")
     if len(arguments) != len(approved):
         raise InputError("provide each approved authority source file once")
     paths = {}
@@ -262,11 +279,13 @@ def check_authority_sources(sites, approved, limits, deployment):
     object_fields(sites, set(SITES), "authority source Site observations")
     age_failures = ("missing-age-trial", "age-policy-mismatch", "age-boundary-unproven", "unexpected-age-outcome")
     totals = dict.fromkeys(("pass", "missing", "digest-mismatch", "missing-deployment", "deployment-mismatch", *age_failures,
+                            "missing-federation-policy", "federation-policy-mismatch",
                             *(f"issuer-{failure}" for failure in age_failures)), 0)
     for site, phases in sites.items():
         object_fields(phases, set(SOURCE_PHASES), "authority source observation phases")
         for phase, row in phases.items():
-            object_fields(row, {"file_sha256", "deployment", "status_age", "issuer_status_age", "evidence"},
+            object_fields(row, {"file_sha256", "deployment", "projection_federation_sha256",
+                                "status_age", "issuer_status_age", "evidence"},
                           "authority source observation")
             if all(value is None for value in row.values()):
                 totals["missing"] += 1
@@ -274,6 +293,10 @@ def check_authority_sources(sites, approved, limits, deployment):
             if not text_pattern(row["evidence"], EVIDENCE):
                 raise InputError("invalid authority source evidence reference")
             validate_source_files(row["file_sha256"])
+            federation_digest = row["projection_federation_sha256"]
+            if federation_digest is not None and (
+                    not text_pattern(federation_digest, SHA256) or federation_digest == "0" * 64):
+                raise InputError("invalid observed projection federation digest")
             observed = row["deployment"]
             if observed is not None:
                 object_fields(observed, {"issuer", "projection"}, "observed authority deployments")
@@ -287,6 +310,10 @@ def check_authority_sources(sites, approved, limits, deployment):
                 totals["missing-deployment"] += 1
             elif any(value != deployment for value in observed.values()):
                 totals["deployment-mismatch"] += 1
+            elif federation_digest is None:
+                totals["missing-federation-policy"] += 1
+            elif federation_digest != approved[site][phase]["federation-policy"]:
+                totals["federation-policy-mismatch"] += 1
             elif projection != "pass":
                 totals[projection] += 1
             elif issuer != "pass":
