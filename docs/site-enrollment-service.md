@@ -208,11 +208,18 @@ credential and the separate Nebula host authorization for the normal operator
 issuance flow. Convert the exported member bundle to the stock operator
 presentation before projecting it.
 
+Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)
+independently for every projection, including after recovery. This example
+assumes an explicitly approved empty set. For active Deltas add one
+`--delta FILE` per logged bundle in issuer order to the projection command.
+
 ```sh
 prudent-meshd build-credential-presentation --member "$phone_credential" \
   --out "$new_private_presentation"
 prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
   --presentation "$new_private_presentation" --witnessed-device "$full_device_thumbprint" \
+  --expected-delta-fingerprint "$approved_delta_fingerprint" \
+  --delta-issued-at-ms "$delta_start" --delta-valid-until-ms "$delta_end" \
   --deployment "$deployment_id" --withdrawal-record "$private_withdrawal_record" \
   --host-key-authorization "$phone_host_authorization" --out "$new_private_manifest"
 ```

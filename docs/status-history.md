@@ -359,7 +359,9 @@ Record a new fingerprint and backup after the issuer accepts another
 publication or reserves another slot. Keep each backup with the independent
 fingerprint for that recovery point.
 
-For the first witnessed Nebula projection after a restore, supply both
+Reconfirm the [issuing Site’s current Delta set](delta-revocation.md#witnessed-nebula-enrollment)
+through the independent operator channel after recovery. For the first
+witnessed Nebula projection after a restore, also supply both
 `--expected-status-fingerprint` and `--expected-checkpoint-fingerprint` to
 `prudent-meshd project-nebula-enrollment`. Use the matching pair kept by the
 operator outside the restored databases. Projection compares both histories

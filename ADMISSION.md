@@ -1255,6 +1255,10 @@ Composition remains `(base ∪ added) ∖ removed` in Delta validity order, foll
 by the chain-tail authority ceiling and finally the Federation Group ceiling.
 This does not discover omitted restrictive Deltas: an authoritative complete
 Delta feed and operation-specific policy remain #14/#63/#72 requirements.
+For witnessed Nebula projection, [ADR-0168](decisions/ADR-0168-nebula-delta-set.md)
+specifies independently provisioned complete sets, including explicitly
+empty sets. The issuer remains responsible for approval currency and
+withdrawal on later restrictive changes.
 
 ## 12. Wire formats and conformance
 

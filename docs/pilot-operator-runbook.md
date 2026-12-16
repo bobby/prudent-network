@@ -124,9 +124,16 @@ deployment. The issuer verifies both member signatures and can use the
 authorization again for renewal with current membership.
 [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
 
+Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)
+independently for every projection, including after recovery. This example
+assumes an explicitly approved empty set. For active Deltas add one
+`--delta FILE` per logged bundle in issuer order to the projection command.
+
 ```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --expected-delta-fingerprint "$approved_delta_fingerprint" \
+  --delta-issued-at-ms "$delta_start" --delta-valid-until-ms "$delta_end" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
   --host-key-authorization "$host_key_authorization" --out "$new_private_manifest"
 ```

@@ -84,16 +84,33 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	sources := NewMembershipSources(checkpoints, func(site string, ref StatusReference, at uint64) (StatusObservation, error) {
 		return history.CurrentObservation(floor, site, ref, at)
 	})
-	verified, err := verifier.Verify(presentation, nil, sources, now)
+	end, err := strconv.ParseUint(string(read("delta-valid-until-ms")), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	set := NebulaDeltaSet{IssuedAtMS: now, ValidUntilMS: end}
+	if bundle, err := os.ReadFile(filepath.Join(root, "permitted.cbor")); err == nil {
+		set.Bundles = [][]byte{bundle}
+	} else if !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	digest, err := set.Fingerprint(deployment, member)
+	if err != nil || hex.EncodeToString(digest[:]) != string(read("delta-set.sha256")) {
+		t.Fatalf("Rust and Go issuer Delta fingerprints disagree: %v", err)
+	}
+	verified, err := verifier.Verify(presentation, set.Bundles, sources, now)
 	if err != nil || verified.Member.Status != ref || verified.ValidUntilMS != bucket.ValidUntilMS {
 		t.Fatalf("projected deadline or status reference differs: %d, %v", verified.ValidUntilMS, err)
+	}
+	if len(set.Bundles) > 0 && (!slices.Contains(verified.Member.Capabilities, "audit.read") || slices.Contains(verified.Scopes, "audit.read")) {
+		t.Fatal("issuer restriction did not remove the original audit scope")
 	}
 	maxAge, err := strconv.ParseUint(string(read("status-max-age-ms")), 10, 64)
 	if err != nil || maxAge == 0 || maxAge > maxStatusValidityMS {
 		t.Fatal("invalid configured status age in the fixture")
 	}
-	certificateDeadline := now + min(verified.ValidUntilMS-now, maxAge)
-	witness := DirectNebulaWitness{Issuer: issuer, RequiredScope: "mesh.peer", WitnessedDevice: memberKeys.Thumbprint(), Deployment: deployment}
+	certificateDeadline := min(now+min(verified.ValidUntilMS-now, maxAge), end)
+	witness := DirectNebulaWitness{DeltaSet: set, ExpectedDeltaFingerprint: digest, Issuer: issuer, RequiredScope: "mesh.peer", WitnessedDevice: memberKeys.Thumbprint(), Deployment: deployment}
 	name := nebulaInventorySubject(witness.Deployment, witness.WitnessedDevice)
 	var fingerprints [2][32]byte
 	for i, fixture := range []struct{ certificate, authorization, network string }{
@@ -118,8 +135,25 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	if _, err := verifier.VerifyDirectNebulaEnrollment(member, read("host-authorization.cbor"), witness, sources, revocationTime); !errors.Is(err, ErrMembershipRevoked) {
 		t.Fatalf("revoked member enrollment returned %v", err)
 	}
+	refs := make([]NebulaWithdrawalReference, 0, len(verified.status))
+	for _, r := range verified.status {
+		refs = append(refs, NebulaWithdrawalReference{Issuer: r.issuer, Status: r.ref})
+	}
+	if len(refs) != 1+len(set.Bundles) {
+		t.Fatal("missing status dependency")
+	}
+	if len(set.Bundles) > 0 {
+		if _, err := verifier.Verify(presentation, nil, sources, revocationTime); err != nil {
+			t.Fatalf("base membership should remain current: %v", err)
+		}
+		omitted := witness
+		omitted.DeltaSet.Bundles = nil
+		if _, err := verifier.VerifyDirectNebulaEnrollment(member, read("host-authorization.cbor"), omitted, sources, revocationTime); !errors.Is(err, ErrDirectNebulaWitness) {
+			t.Fatal("accepted incomplete issuer Delta set")
+		}
+	}
 	outcome, err := history.ReconcileNebulaWithdrawals(floor, deployment,
-		[]RecordedNebulaTarget{{Subject: verified.Member.Thumbprint, References: []NebulaWithdrawalReference{{Issuer: issuer, Status: verified.Member.Status}}}},
+		[]RecordedNebulaTarget{{Subject: verified.Member.Thumbprint, References: refs}},
 		roughtime.Interval{EarliestMS: revocationTime, LatestMS: revocationTime})
 	wantMarker := NebulaRemovalMarker{Name: name, Deployment: hex.EncodeToString(deployment[:]), RevokedAtMS: revocationTime}
 	if err != nil || outcome.UnavailableReferences != 0 || !slices.Equal(outcome.Markers, []NebulaRemovalMarker{wantMarker}) {

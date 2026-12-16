@@ -180,9 +180,22 @@ enum Cmd {
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
+    /// Fingerprint the issuing Site's complete Delta set before independent transfer.
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    NebulaDeltaFingerprint {
+        #[arg(long, value_name = "LOGGED_MEMBER")]
+        member: PathBuf,
+        #[arg(long, value_name = "HEX32")]
+        deployment: String,
+        #[command(flatten)]
+        deltas: DeltaFiles,
+        /// Explicit issuer confirmation that this credential has no active Deltas.
+        #[arg(long, conflicts_with = "delta", required_unless_present = "delta")]
+        empty: bool,
+    },
     /// Project a witnessed device's verified admission into a Nebula issuance manifest.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-    ProjectNebulaEnrollment(NebulaProjection),
+    ProjectNebulaEnrollment(Box<NebulaProjection>),
     /// Check the recorded device for an authenticated withdrawal and spool its marker.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
     ReconcileNebulaWithdrawal {
@@ -329,7 +342,35 @@ fn main() -> ExitCode {
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 #[derive(clap::Args, Debug)]
+struct DeltaFiles {
+    #[arg(long)]
+    delta_issued_at_ms: u64,
+    #[arg(long)]
+    delta_valid_until_ms: u64,
+    /// Logged Capability Delta. Repeat in issuing Site order.
+    #[arg(long, value_name = "FILE")]
+    delta: Vec<PathBuf>,
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+impl DeltaFiles {
+    fn into_set(self) -> prudent_mesh::daemon::trust_anchors::NebulaDeltaSet {
+        prudent_mesh::daemon::trust_anchors::NebulaDeltaSet {
+            issued_at_ms: self.delta_issued_at_ms,
+            valid_until_ms: self.delta_valid_until_ms,
+            paths: self.delta,
+        }
+    }
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
 struct NebulaProjection {
+    #[command(flatten)]
+    deltas: DeltaFiles,
+    /// Independently authenticated current issuer fingerprint, including for an empty set.
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+    expected_delta_fingerprint: [u8; 32],
     #[arg(long, value_name = "FILE")]
     config: PathBuf,
     #[arg(long, value_name = "FILE")]
@@ -603,7 +644,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             out,
         } => nebula_host_key::authorize(&deployment, &member_keys_dir, &nebula_public_key, &out),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(request),
+        Cmd::NebulaDeltaFingerprint {
+            member,
+            deployment,
+            deltas,
+            ..
+        } => {
+            let fingerprint = deltas
+                .into_set()
+                .fingerprint(nebula_deployment(&deployment)?, &member)?;
+            println!("{}", hex::encode(fingerprint));
+            Ok(())
+        }
+        #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(*request),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
         Cmd::ReconcileNebulaWithdrawal {
             config,
@@ -703,6 +757,8 @@ fn parse_enrollment_status_age(value: &str) -> Result<std::num::NonZeroU64, &'st
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
     let NebulaProjection {
+        deltas,
+        expected_delta_fingerprint,
         config,
         presentation,
         witnessed_device,
@@ -764,6 +820,8 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         presentation,
         WitnessedNebulaHost {
             device: PubkeyThumbprint(device),
+            deltas: deltas.into_set(),
+            expected_delta_fingerprint,
             deployment,
             authorization,
         },

@@ -48,6 +48,11 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	artifacts, log, receipt, _, _ := signedLoggedTestCorpusBinding(t, nebulaWitnessTime,
 		[]loggedTestArtifact{{loggedFixtureBytes(original), "member-vc", issuer}}, witness.Deployment[:])
 	member := loggedFixtureBytes(artifacts[0])
+	witness.DeltaSet = NebulaDeltaSet{IssuedAtMS: nebulaWitnessTime, ValidUntilMS: nebulaWitnessTime + 2000}
+	witness.ExpectedDeltaFingerprint, err = witness.DeltaSet.Fingerprint(witness.Deployment, member)
+	if err != nil {
+		t.Fatal(err)
+	}
 	verifier, err := NewMembershipVerifier(map[string]KeySet{nebulaWitnessIssuer: issuer}, log)
 	if err != nil {
 		t.Fatal(err)
@@ -106,6 +111,16 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 		})
 	}
 
+	for _, at := range []uint64{nebulaWitnessTime - 1, witness.DeltaSet.ValidUntilMS} {
+		if _, err := decide(witness, clear, at); !errors.Is(err, ErrDirectNebulaWitness) {
+			t.Fatalf("accepted time outside the issuer interval: %v", err)
+		}
+	}
+	missing := witness
+	missing.ExpectedDeltaFingerprint = [32]byte{}
+	if _, err := decide(missing, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) {
+		t.Fatalf("missing empty set approval: %v", err)
+	}
 	wrongWitness := witness
 	wrongWitness.WitnessedDevice[31] ^= 1
 	if got, err := decide(wrongWitness, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) || got != ([32]byte{}) {

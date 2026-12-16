@@ -27,7 +27,7 @@ use prudent_core::{
     capability::ScopeSet,
     clock::{Clock, SystemClock},
     codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
-    credentials::{AdmissionAudience, DidUri, MemberVC, StatusListRef},
+    credentials::{AdmissionAudience, CapabilityDelta, DidUri, MemberVC, StatusListRef},
     identity::{derive_keyset_from_seed, KeySetBytes},
     status_list::StatusListBucket,
 };
@@ -37,16 +37,27 @@ use sha2::{Digest, Sha256};
 
 #[test]
 fn cli_projects_only_the_witnessed_current_member_and_preserves_status_deadline() {
-    exercise_enrollment(false);
+    exercise_enrollment(false, false);
+}
+
+#[test]
+fn projection_consumes_the_issuer_delta_set_and_reconciles_delta_only_withdrawal() {
+    exercise_enrollment(false, true);
 }
 
 #[test]
 #[ignore = "requires pinned Nebula binaries, consumer Python and Linux network namespaces"]
 fn signed_prudent_enrollment_and_withdrawal_control_live_nebula_access() {
-    exercise_enrollment(true);
+    exercise_enrollment(true, false);
 }
 
-fn exercise_enrollment(with_upstream_signer: bool) {
+#[test]
+#[ignore = "requires pinned Nebula binaries, consumer Python and Linux network namespaces"]
+fn delta_only_revocation_withdraws_both_live_nebula_certificates() {
+    exercise_enrollment(true, true);
+}
+
+fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -81,7 +92,15 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     // on a loaded host, so certificate expiry cannot explain traffic denial.
     let status_deadline = now + if online { 600_000 } else { 180_000 };
     let online_status_max_age = 480_000;
-    let projection_deadline = if online {
+    let delta_deadline = now
+        + match (online, with_deltas) {
+            (_, false) => 720_000,
+            (true, true) => 420_000,
+            (false, true) => 120_000,
+        };
+    let projection_deadline = if with_deltas {
+        delta_deadline
+    } else if online {
         now + online_status_max_age
     } else {
         status_deadline
@@ -96,7 +115,11 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         issuer: issuer.clone(),
         subject_pubkey_thumbprint: member_keys.thumbprint(),
         subject_keys: (&member_keys).into(),
-        capabilities: ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+        capabilities: if with_deltas {
+            ScopeSet::from_strings(["mesh.peer", "audit.read"]).unwrap()
+        } else {
+            ScopeSet::from_strings(["mesh.peer"]).unwrap()
+        },
         valid_from: now,
         valid_until: now + 3_600_000,
         status_list_ref: StatusListRef::new(&url, 0, 0).unwrap(),
@@ -110,7 +133,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let signer = signed_note::Ed25519NoteSigner::new(name, issuer_secrets.ed25519.clone());
     let audience = AdmissionAudience::new(deployment_id).unwrap();
     let context = audience.context(CosePurpose::MemberVc);
-    let logged = content::logged(
+    let mut logged = content::logged(
         HybridEnvelope44::sign(
             claim.encode_payload(),
             context,
@@ -122,6 +145,57 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         &(&issuer_keys).into(),
         pin.id(),
     );
+    let mut delta_leaves = None;
+    let allowed_delta = root.join("permitted.cbor");
+    let removal_delta = root.join("removed.cbor");
+    if with_deltas {
+        let make = |index, removed| {
+            let delta = CapabilityDelta {
+                delta_id: [index as u8; 16],
+                vc_id_ref: claim.vc_id,
+                issuer: issuer.clone(),
+                valid_from: now,
+                valid_until: claim.valid_until,
+                added_capabilities: ScopeSet::new(),
+                removed_capabilities: ScopeSet::from_strings([removed]).unwrap(),
+                status_list_ref: StatusListRef::new(&url, 0, index).unwrap(),
+            };
+            let context = audience.context(CosePurpose::CapabilityDelta);
+            content::logged(
+                HybridEnvelope44::sign(
+                    delta.encode_payload(),
+                    context,
+                    &issuer_secrets.ed25519,
+                    &issuer_secrets.mldsa,
+                )
+                .unwrap(),
+                context,
+                &(&issuer_keys).into(),
+                pin.id(),
+            )
+        };
+        let mut allowed = make(1, "audit.read");
+        let mut removal = make(2, "mesh.peer");
+        if online {
+            // Leave the original member receipt at size one. Both Deltas use
+            // the four-leaf head authenticated through the live tile mirror.
+            let mut fourth = make(3, "audit.read");
+            delta_leaves = Some(
+                [&allowed, &removal, &fourth]
+                    .map(|item| item.receipt.inclusion.checkpoint.root_hash),
+            );
+            content::checkpoint(&mut [
+                &mut logged.clone(),
+                &mut allowed,
+                &mut removal,
+                &mut fourth,
+            ]);
+        } else {
+            content::checkpoint(&mut [&mut logged, &mut allowed, &mut removal]);
+        }
+        fs::write(&allowed_delta, allowed.encode().unwrap()).unwrap();
+        fs::write(&removal_delta, removal.encode().unwrap()).unwrap();
+    }
     let checkpoint = &logged.receipt.inclusion.checkpoint;
     let (tree_size, root_hash) = if let Some(source) = &https {
         assert_eq!(checkpoint.tree_size, 1);
@@ -133,7 +207,8 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             hasher.update(right);
             <[u8; 32]>::from(hasher.finalize())
         };
-        let tile = [checkpoint.root_hash, leaf(2), leaf(3), leaf(4)];
+        let [b, c, d] = delta_leaves.unwrap_or_else(|| [leaf(2), leaf(3), leaf(4)]);
+        let tile = [checkpoint.root_hash, b, c, d];
         fs::write(
             source.directory.join("checkpoint-tile.bin"),
             tile.as_flattened(),
@@ -329,12 +404,53 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .success());
     assert!(!rejected_auth.exists());
 
-    let projection_command = |candidate_config: &Path,
-                              device,
-                              deployment_id: &str,
-                              retained: &Path,
-                              proof: &Path,
-                              manifest_path: &Path| {
+    let delta_args = |command: &mut Command, paths: &[&Path], start: u64, end: u64| {
+        command
+            .arg("--delta-issued-at-ms")
+            .arg(start.to_string())
+            .arg("--delta-valid-until-ms")
+            .arg(end.to_string());
+        for path in paths {
+            command.arg("--delta").arg(path);
+        }
+    };
+    let fingerprint = |paths: &[&Path], start, end, member: &Path, audience: &str| {
+        let mut command = mesh_command();
+        command
+            .arg("nebula-delta-fingerprint")
+            .arg("--member")
+            .arg(member)
+            .args(["--deployment", audience]);
+        delta_args(&mut command, paths, start, end);
+        if paths.is_empty() {
+            command.arg("--empty");
+        }
+        command.output().unwrap()
+    };
+    let approved: Vec<&Path> = if with_deltas {
+        vec![&allowed_delta]
+    } else {
+        vec![]
+    };
+    let pin_for = |paths: &[&Path], start, end, member: &Path, audience: &str| {
+        String::from_utf8(checked(fingerprint(paths, start, end, member, audience)))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let expected_pin = pin_for(&approved, now, delta_deadline, &phone_export, &deployment);
+    fs::write(root.join("delta-set.sha256"), &expected_pin).unwrap();
+    fs::write(
+        root.join("delta-valid-until-ms"),
+        delta_deadline.to_string(),
+    )
+    .unwrap();
+    let base_command = |candidate_config: &Path,
+                        device,
+                        deployment_id: &str,
+                        retained: &Path,
+                        proof: &Path,
+                        manifest_path: &Path| {
         let mut command = mesh_command();
         command
             .args(["project-nebula-enrollment", "--config"])
@@ -357,6 +473,98 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         }
         command
     };
+    let projection_command = |candidate_config: &Path,
+                              device,
+                              deployment_id: &str,
+                              retained: &Path,
+                              proof: &Path,
+                              manifest_path: &Path| {
+        let mut command = base_command(
+            candidate_config,
+            device,
+            deployment_id,
+            retained,
+            proof,
+            manifest_path,
+        );
+        delta_args(&mut command, &approved, now, delta_deadline);
+        let expected = if deployment_id == deployment {
+            expected_pin.clone()
+        } else {
+            pin_for(&approved, now, delta_deadline, &phone_export, deployment_id)
+        };
+        command.args(["--expected-delta-fingerprint", &expected]);
+        command
+    };
+    let trial = |paths: &[&Path], start, end, expected: Option<&str>| {
+        let mut command = base_command(
+            &config,
+            member_keys.thumbprint().0,
+            &deployment,
+            &record,
+            &host_authorization,
+            &output,
+        );
+        delta_args(&mut command, paths, start, end);
+        if let Some(expected) = expected {
+            command.args(["--expected-delta-fingerprint", expected]);
+        }
+        let result = command.output().unwrap();
+        assert!(!result.status.success() && !record.exists() && !output.exists());
+        String::from_utf8(result.stderr).unwrap()
+    };
+    assert!(trial(&approved, now, delta_deadline, None).contains("--expected-delta-fingerprint"));
+    assert!(
+        trial(&approved, now, delta_deadline + 1, Some(&expected_pin))
+            .contains("fingerprint mismatch")
+    );
+    for (start, end) in [(now - 1, now), (now + 120_000, now + 240_000)] {
+        let digest = pin_for(&approved, start, end, &phone_export, &deployment);
+        let failure = trial(&approved, start, end, Some(&digest));
+        assert!(failure.contains(if end == now {
+            "authority time:"
+        } else {
+            "not yet current"
+        }));
+    }
+    assert!(
+        !fingerprint(&approved, now, now + 86_400_001, &phone_export, &deployment)
+            .status
+            .success()
+    );
+    if with_deltas {
+        let both = [allowed_delta.as_path(), removal_delta.as_path()];
+        let digest = pin_for(&both, now, delta_deadline, &phone_export, &deployment);
+        assert!(
+            trial(&approved, now, delta_deadline, Some(&digest)).contains("fingerprint mismatch")
+        );
+        assert!(
+            trial(&[both[1], both[0]], now, delta_deadline, Some(&digest))
+                .contains("fingerprint mismatch")
+        );
+        if !online {
+            assert!(trial(&both, now, delta_deadline, Some(&digest))
+                .contains("membership was not authorized"));
+        }
+        assert!(!fingerprint(
+            &[both[0]; 2],
+            now,
+            delta_deadline,
+            &phone_export,
+            &deployment
+        )
+        .status
+        .success());
+        assert!(!fingerprint(
+            &[both[0]; 33],
+            now,
+            delta_deadline,
+            &phone_export,
+            &deployment
+        )
+        .status
+        .success());
+    }
     let project =
         |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
             projection_command(
@@ -426,11 +634,12 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     wrong_member.envelope.signature.ed25519[0] ^= 1;
     wrong_signature.vc_cbor = wrong_member.encode().unwrap();
     fs::write(&presentation, wrong_signature.encode().unwrap()).unwrap();
-    let unauthenticated = invoke(member_keys.thumbprint().0);
-    assert!(!unauthenticated.status.success() && !output.exists() && !record.exists());
-    assert!(
-        String::from_utf8_lossy(&unauthenticated.stderr).contains("membership was not authorized")
-    );
+    let changed = root.join("changed-member.cbor");
+    fs::write(&changed, &wrong_signature.vc_cbor).unwrap();
+    let wrong_pin = pin_for(&approved, now, delta_deadline, &changed, &deployment);
+    assert_ne!(wrong_pin, expected_pin);
+    assert!(trial(&approved, now, delta_deadline, Some(&wrong_pin))
+        .contains("membership was not authorized"));
     assert_eq!(
         https.as_ref().map(HttpsAuthority::request_log),
         requests_before,
@@ -498,7 +707,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         let timed: serde_json::Value =
             serde_json::from_slice(&fs::read(timed_out).unwrap()).unwrap();
         let expiry = timed["not_after_ms"].as_u64().unwrap();
-        assert!((status_deadline - 999..=status_deadline).contains(&expiry));
+        assert!((projection_deadline - 999..=projection_deadline).contains(&expiry));
     }
 
     if !online {
@@ -788,6 +997,14 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(!reconcile(&"22".repeat(32)).status.success() && !marker.exists());
     let mut old_record: serde_json::Value =
         serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+    if with_deltas {
+        assert_eq!(old_record["references"].as_array().unwrap().len(), 2);
+        assert!(old_record["references"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["index"] == 1));
+    }
     assert_eq!(old_record["version"], 3);
     old_record["version"] = 2.into();
     old_record.as_object_mut().unwrap().remove("credential_id");
@@ -891,7 +1108,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         } else {
             None
         };
-        write_status(2, now + 1, 0x80);
+        write_status(2, now + 1, if with_deltas { 0x40 } else { 0x80 });
         let previous_digest = history_fingerprint("status-history-fingerprint");
         let previous_requests = https.as_ref().map(HttpsAuthority::request_log);
         let no_time = reconcile_with_time(&unavailable_time_socket);
