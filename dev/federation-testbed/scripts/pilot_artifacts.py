@@ -15,10 +15,10 @@ ROLLOUT_PHASES = ("candidate-installed", "fallback-installed", "candidate-restor
 ROLLOUT_PATH_CHECKS = ("retired_denied", "control_delivered")
 MOBILE_CHECKS = (
     "same_device_host_key_verified", "different_host_key_rejected", "different_deployment_rejected",
-    "certificate_imported", "renewal_delivered", "retired_certificate_otherwise_valid",
+    "certificate_imported", "renewal_certificate_matched_after_restart", "retired_certificate_otherwise_valid",
     "original_membership_current", "aged_status_refused_after_restart", "fresh_status_restored",
     "revoked_membership_refused",
-    "replacement_delivered_after_restart", "replacement_membership_current",
+    "replacement_membership_current",
     "replacement_correspondent_reverified",
 )
 
@@ -149,10 +149,11 @@ def verify_files(candidate, target, components, phase, runbook):
 
 def mobile_traffic(trial, receivers):
     paths = receivers["a"] | receivers["b"]
+    checks = ("renewal_delivered", "retired_fresh_denied", "retained_delivered",
+              "replacement_delivered_after_restart")
     return {
         label: {
-            path: ("retired_fresh_denied", "retained_delivered", "retired_existing_denied")
-            if path.endswith("-tcp") else ("retired_fresh_denied", "retained_delivered")
+            path: checks + ("retired_existing_denied",) if path.endswith("-tcp") else checks
             for path in paths[label]
         } for label in trial["receivers"]
     }

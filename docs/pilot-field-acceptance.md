@@ -1000,6 +1000,24 @@ its tested certificates are still otherwise valid. Use fresh keys on the
 replacement, observe traffic after restart, and reverify its SimpleX
 correspondent from the participating endpoint.
 
+Before issuing the renewal, open the certificate replacement screen on
+the enrolled phone. Compare the complete public key shown there with the
+witnessed key. In the [Android renewal rehearsal](https://github.com/bobby/prudent-network/issues/263#android-renewal-through-mobile-nebula),
+Mobile Nebula v0.12.0 generated a fresh key and rejected a certificate
+issued for the previous key. If the key changes, have the original phone
+authorize the new public key and project a new manifest under the same
+witnessed membership. Keep every issued fingerprint in the private
+inventory, including certificates the app could not import. Never transfer
+a private key to complete renewal.
+
+Save the certificate and Site, restart Mobile Nebula, and compare the full
+installed public key and certificate fingerprint with the exact issuance
+record. Mark `renewal_certificate_matched_after_restart` true only for a
+matching, distinct renewal. Record a failed import separately. If an
+unused certificate cannot be exercised, record that limitation and repeat
+the field trial with an approved, testable roster. An inventory entry
+alone cannot prove phone traffic.
+
 Use the witness builds from [#372](https://github.com/bobby/prudent-network/pull/372)
 or a successor with explicit revocation reporting and the approved status
 age in the signed profile. Regenerate older artifact worksheets. Keep the phone used to
@@ -1037,8 +1055,12 @@ does not establish current membership. Keep identifiers and the comparison
 codes out of the worksheet.
 
 The worksheet lists every approved path on each receiver in the mobile
-trial. Record fresh denial for the retired device and successful delivery
-for the retained control. On TCP paths also record denial on a connection
+trial. Regenerate the artifact worksheet if it only has platform-wide
+delivery fields. Before withdrawal, check `renewal_delivered` on each path
+using the verified renewal. After withdrawal and a restart of the separate
+replacement phone, check `replacement_delivered_after_restart` on every
+path with the replacement's own credential. Record fresh denial for the
+retired device and successful delivery for the retained control. On TCP paths also record denial on a connection
 established before withdrawal. After each profile switch send a distinct
 test message and check its receipt at the intended service and the reply
 on the phone. In the [Android rehearsal](https://github.com/bobby/prudent-network/issues/263#stock-android-vpn-withdrawal-rehearsal),

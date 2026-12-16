@@ -1524,6 +1524,53 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("mobile enrollment checks", result.stderr)
 
+    def test_mobile_worksheet_covers_renewal_and_replacement_on_both_ip_families(self):
+        paths = ["ipv4-tcp", "ipv4-udp", "ipv6-tcp", "ipv6-udp"]
+        for file in (self.files["withdrawal-plan"], *self.phones.glob("*/plan.json")):
+            plan = json.loads(file.read_bytes())
+            for receiver in plan["receivers"]:
+                receiver["paths"] = paths
+            file.write_text(json.dumps(plan))
+        approval = self.prepare()["approval_sha256"]
+        result = self.invoke("artifact-worksheet", "--site-a-approved-sha256", approval,
+                             "--site-b-approved-sha256", approval)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for phone in json.loads(result.stdout)["mobile_enrollment"].values():
+            for receiver in phone["trial"]["receivers"]:
+                traffic = phone["traffic"][receiver]
+                self.assertEqual(set(traffic), set(paths))
+                for path, checks in traffic.items():
+                    self.assertIsNone(checks["renewal_delivered"])
+                    self.assertIsNone(checks["replacement_delivered_after_restart"])
+                    self.assertEqual("retired_existing_denied" in checks, path.endswith("-tcp"))
+
+    def test_mobile_renewal_and_replacement_require_delivery_on_each_approved_path(self):
+        options, _, _ = self.prepare_review()
+        for platform, phone in self.artifacts["mobile_enrollment"].items():
+            observed = phone["observed"]
+            self.assertTrue(observed["renewal_certificate_matched_after_restart"])
+            checks = next(iter(phone["traffic"]["b-r01"].values()))
+            for row, key in ((observed, "renewal_certificate_matched_after_restart"),
+                             (checks, "renewal_delivered"), (checks, "replacement_delivered_after_restart")):
+                with self.subTest(platform=platform, check=key):
+                    row[key] = False
+                    self.write_artifacts()
+                    result = self.invoke("review", *options)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["review_checks_pass"])
+                    self.assertEqual(report["artifacts"]["mobile_enrollment"]["unexpected-outcome"], 1)
+                    self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                    row[key] = True
+
+            del checks["renewal_delivered"]
+            self.write_artifacts()
+            result = self.invoke("review", *options)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn("mobile withdrawal traffic", result.stderr)
+            self.assertEqual(result.stdout, "")
+            checks["renewal_delivered"] = True
+
     def test_mobile_enrollment_requires_stock_handoff_and_retired_traffic_denial(self):
         options, _, _ = self.prepare_review()
         phone = self.artifacts["mobile_enrollment"]["ios"]
