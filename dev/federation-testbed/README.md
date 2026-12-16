@@ -781,15 +781,31 @@ samples. This checks on-disk exposure in the selected configuration. It
 leaves in-memory behavior, network metadata and field retention to the
 independent review and field trial.
 
-To exercise XFTP retention, add
-`--xftp-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1`
+To exercise both relay retention checks, add
+`--relay-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1`
 on Ubuntu x86-64 with the distribution's `libfaketime` package installed.
-Supply only a trusted local library. The isolated lab loads it into the
-XFTP process during two restarts. The clients, SMP and host clock continue
-on normal time. The Consumer evidence workflow includes this check.
+Supply only a trusted local library. The isolated lab advances one relay's
+wall clock at a time and verifies the timestamp on each startup sweep.
+Clients and the host stay on normal time. The Consumer evidence workflow
+runs both checks. Use `--xftp-expiry-check` with the same path for XFTP alone.
 
-The drill keeps the pinned server's 48-hour setting and records the time of
-each startup expiration check. With the XFTP clock advanced 24 hours it
+For SMP, Alice sends a message while Bob is offline. After the sender
+reports completion, Alice stops too. The pinned in-memory SMP server
+saves pending messages on SIGINT. In a separate SIGTERM trial the queued
+message was lost even though fresh delivery worked after restart.
+
+The `smp_expiry` check exercises the 21-day startup policy with separate
+batches of pending records for the same contact. At 20 simulated days the
+relay must restore the records. At 22 days it must expire them all. After
+each sweep the drill restores normal time, restarts both clients, checks
+their contact code and delivers a fresh message. Bob must receive the
+early queued text. The late text must remain absent through eight seconds
+of observation after fresh delivery. After each simulated sweep the
+`smp-server-messages.log.bak` file still matches the saved input byte for
+byte, even when the active queue is empty. Treat backups as retained data.
+
+The XFTP drill keeps the pinned server's 48-hour setting.
+With the XFTP clock advanced 24 hours it
 checks the queued chunks and downloads a 128 KiB attachment. At 50 hours
 the payload directory must be empty. After restarting on normal time, the
 second pending offer must return an explicit XFTP refusal without writing

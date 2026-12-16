@@ -147,4 +147,4 @@ jobs:
           aa-exec -p prudent-consumer-lab -- "$RUNNER_TEMP/consumer-evidence-python/bin/python" -B \
             dev/federation-testbed/scripts/probe-simplex-local.py \
             --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check --egress-check \
-            --xftp-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+            --relay-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1

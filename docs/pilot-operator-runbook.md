@@ -41,7 +41,11 @@ record and compares observations before either Site signs off.
 - Set up the upstream SMP and XFTP relays under their dedicated service
   accounts. Save their identities, configurations and state using the
   approved backup procedure. Configure the site-local names and ports, and
-  test reachability with public DNS unavailable.
+  test reachability with public DNS unavailable. Before relying on a planned
+  restart, queue synthetic text for an offline client and verify delivery
+  afterwards. The [pinned SMP lab](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
+  uses SIGINT to save pending messages. Check the service manager's actual
+  stop signal and include the message log backup in the retention inventory.
   [SMP guide](https://simplex.chat/docs/server.html) · [XFTP guide](https://simplex.chat/docs/xftp-server.html)
 - Configure Nebula with approved CA files, the enrolled device certificate,
   and the device-held key. Pre-provision the addresses required for local

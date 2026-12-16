@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import subprocess
 import sys
 import time
@@ -187,11 +188,21 @@ def relay(stack, node, binary, directory, protocol, host, port, *, restart=False
     prefix_args = ()
     if expiry_clock is not None:
         library, hours = expiry_clock
-        require(protocol == "xftp" and restart and hours in (24, 50), "invalid XFTP expiry trial")
-        # Only the disposable XFTP process sees the shifted wall clock.
+        allowed = {"smp": (480, 528), "xftp": (24, 50)}
+        require(restart and hours in allowed[protocol], f"invalid {protocol} expiry trial")
+        # Only the disposable relay process sees the shifted wall clock.
         prefix_args = ("env", f"LD_PRELOAD={library}", f"FAKETIME=+{hours}h", "FAKETIME_DONT_FAKE_MONOTONIC=1")
     process = start(stack, *namespace(node, *prefix_args, binary, "start", *RTS), env=env,
                     stdout=log, stderr=log)
+    if protocol == "smp":
+        # The pinned in-memory SMP server saves pending messages on SIGINT.
+        # ExitStack still runs the generic stop fallback if graceful shutdown fails.
+        def save_messages():
+            require(process.poll() is None, "SMP exited before planned shutdown")
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=10)
+
+        stack.callback(save_messages)
     eventually(lambda: process.poll() is None and f":{port} " in
                run(*namespace(node, "ss", "-H", "-lnt")),
                f"{protocol} did not start", seconds=12)

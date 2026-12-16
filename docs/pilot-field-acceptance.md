@@ -576,7 +576,7 @@ absent. Use the approved observation windows for bounded tests.
 | `correspondent`. A different app key inherits the trust of an enrolled correspondent. Participants bind the current app key to witnessed enrollment. | The local probe rejects a different contact's verification code. The routed drill verifies an enrolled endpoint behind a router and a replacement device whose same-named profile requires fresh verification. | Run the witnessed verification above for both correspondents, including the client behind a separate router. Repeat with a fresh app key and record that the participant must verify it independently. |
 | `group-access`. An enrolled outsider or removed group member reads or sends new group content. Group authorization is enforced in the app. | An uninvited contact receives direct and permitted group traffic while the other group stays isolated. The routed drill checks removal while online and during a link outage, followed by restart and continued access for retained members. | Keep the removed test device online with working direct chat. Check that it cannot send to or receive fresh group traffic while the retained control still exchanges messages. Repeat after reconnect and restart. |
 | `egress`. A client or relay exports data outside approved destinations. Network policy restricts egress and routine telemetry stays aggregate. | The isolated egress guard counts synthetic IPv4 and IPv6 controls and observes actual delivery, relay interruption, and recovery. | Verify DNS, push, and alternate-interface behavior on the actual device roster, including during loss of a relay. Inspect both the emitted fields and their destinations. |
-| `restricted-access`. An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | These checks depend on the deployed roles, stores, and backup settings. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
+| `restricted-access`. An ordinary account reads restricted authority records, or a retained diagnostic or backup outlives its approved bounds. Access controls and deletion limit exposure. | The LAN drill checks XFTP chunk expiry and finds a saved SMP backup after the active queue expires. Access checks depend on the deployed roles and stores. | Compare access from an approved reviewer and an ordinary account. Verify allowed fields in routine logs and inspect enabled backup settings after restart and rollback. Verify deletion using an eligible synthetic record for each retained store, including any local incident diagnostics. |
 
 [Local, restart, egress, and two-Site drills](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
 · [Routed Nebula drill](../dev/federation-testbed/README.md#simplex-over-nebula-with-signed-withdrawal)
@@ -627,6 +627,14 @@ inspection, set `outcome` to `observed` and provide `presence_evidence`,
 A record still present at inspection cannot establish deletion. The joint
 summary shows coverage and failures without policy digests, store labels
 or evidence references.
+
+For SMP, send synthetic text to an offline client. Verify sender completion,
+the saved queue and delivery after an orderly restart before expiry. Repeat
+with a separate message held through the approved deadline. Inspect the
+active queue and any startup backups separately, including
+`smp-server-messages.log.bak`. Confirm fresh delivery to the same contact
+when checking that expired text is absent. A missing message alone cannot
+distinguish expiry from shutdown loss.
 
 For XFTP, use a pending synthetic upload and a completed one. Confirm the
 encrypted chunks are present after upload, then check the store at the

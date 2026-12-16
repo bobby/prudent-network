@@ -26,6 +26,54 @@ from simplex_lab import (
 )
 
 
+def restart_for_expiry(directory, services, node, binary, protocol, original, library, hours):
+    port, sweep_pattern = {
+        "xftp": (5443, rb"Expiration check:"),
+        "smp": (5223, rb"messages stored: ([0-9]+), expired: ([0-9]+),"),
+    }[protocol]
+    log = directory / f"{protocol}.log"
+    offset = log.stat().st_size
+    started = int(time.time())
+    address = relay(services, node, binary, directory, protocol, "192.0.2.1", port,
+                    restart=True, expiry_clock=(library, hours) if hours else None)
+    require(address == original, f"{protocol} identity changed during expiry check")
+
+    # The listener can open before the startup sweep log is flushed.
+    # Only accept a timestamp written by this specific process.
+    def sweep():
+        with log.open("rb") as stream:
+            stream.seek(offset)
+            sample = stream.read(64 * 1024)
+        return re.search(rb"NOTE ([0-9-]+ [0-9:]+ [+-][0-9]{4}) [^\n]+\] " + sweep_pattern, sample)
+
+    match = eventually(sweep, f"{protocol} did not report a startup expiration check")
+    observed = datetime.strptime(match[1].decode("ascii"), "%Y-%m-%d %H:%M:%S %z").timestamp()
+    require(started <= observed - hours * 3600 <= time.time(), f"unexpected {protocol.upper()} expiration clock")
+    return tuple(map(int, match.groups()[1:]))
+
+
+def verify_smp_expiry(directory, services, node, binary, original, library, days, marker):
+    settings = (directory / "smp-config" / "smp-server.ini").read_text().splitlines()
+    require({"store_messages = memory", "restore_messages = on", "expire_messages_days = 21",
+             "expire_messages_on_start = on"}.issubset(settings), "unexpected SMP expiry policy")
+    path = directory / "smp-state" / "smp-server-messages.log"
+    services.close()
+    require(0 < path.stat().st_size <= 1024 * 1024, "missing or oversized SMP queue fixture")
+    saved = path.read_bytes()
+    require(marker.encode() not in saved, "SMP message store exposed the queued text")
+    stored, expired = restart_for_expiry(directory, services, node, binary, "smp", original, library, days * 24)
+    if days < 21:
+        require(stored > 0 and expired == 0, "SMP lost messages before expiry")
+    else:
+        require(stored == 0 and expired > 0, "SMP did not expire the queue")
+    services.close()
+    require(path.with_suffix(".log.bak").read_bytes() == saved, "unexpected SMP startup backup")
+    require(bool(path.stat().st_size) == bool(stored), "unexpected SMP active queue after restart")
+    restored = restart_for_expiry(directory, services, node, binary, "smp", original, library, 0)
+    require(restored == (stored, 0), "SMP queue changed after clock restore")
+    return {"stored": stored, "expired": expired, "startup_backup_matches_input": True}
+
+
 def verify_xftp_expiry(directory, sender, receiver, services, node, binary, original, library):
     settings = directory / "xftp-config" / "file-server.ini"
     require("expire_files_hours = 48" in settings.read_text().splitlines(), "unexpected XFTP expiry policy")
@@ -44,26 +92,8 @@ def verify_xftp_expiry(directory, sender, receiver, services, node, binary, orig
         require(added >= len(data), "missing XFTP expiry fixture")
         return file_id, data
 
-    def restart(hours=None):
-        clock = None if hours is None else (library, hours)
-        log = directory / "xftp.log"
-        offset = log.stat().st_size
-        started = int(time.time())
-        address = relay(services, node, binary, directory, "xftp", "192.0.2.1", 5443,
-                        restart=True, expiry_clock=clock)
-        require(address == original, "XFTP identity changed during expiry check")
-        # The listener can open before the startup sweep log is flushed.
-        # Only accept a timestamp written by this specific XFTP process.
-        def sweep():
-            with log.open("rb") as stream:
-                stream.seek(offset)
-                sample = stream.read(64 * 1024)
-            return re.search(rb"NOTE ([0-9-]+ [0-9:]+ [+-][0-9]{4}) [^\n]+\] Expiration check:", sample)
-
-        match = eventually(sweep, "XFTP did not report a startup expiration check")
-        observed = datetime.strptime(match[1].decode("ascii"), "%Y-%m-%d %H:%M:%S %z").timestamp()
-        unshifted = observed - (hours or 0) * 3600
-        require(started <= unshifted <= time.time(), "unexpected XFTP expiration clock")
+    def restart(hours=0):
+        restart_for_expiry(directory, services, node, binary, "xftp", original, library, hours)
 
     early, early_data = stage("early")
     late, _ = stage("late")
@@ -98,7 +128,7 @@ def verify_xftp_expiry(directory, sender, receiver, services, node, binary, orig
     }
 
 
-def conduct(directory, assets, group_check, restart_check, expiry_library):
+def conduct(directory, assets, group_check, restart_check, expiry_library, smp_check):
     chat, smp_binary, xftp_binary = assets
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
@@ -117,10 +147,6 @@ def conduct(directory, assets, group_check, restart_check, expiry_library):
         xftp = relay(xftp_stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
         alice = open_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
         bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
-        if group_check:
-            carol_stack = stack.enter_context(ExitStack())
-            carol = open_chat(carol_stack, carol_node, directory, chat, "Carol", smp, xftp)
-            carol.ready()
         alice.ready()
         bob.ready()
         connect_contacts(alice, bob, "Alice", "Bob")
@@ -128,6 +154,36 @@ def conduct(directory, assets, group_check, restart_check, expiry_library):
         exchange(alice, bob, "Bob", alpha)
         exchange(bob, alice, "Alice", beta)
         direct_ratchet = verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
+        smp_expiry = {}
+        if smp_check:
+            code = alice.command("/code Bob")["connectionCode"]
+            for days in (20, 22):
+                bob_stack.close()
+                marker = f"synthetic-queued-{days}"
+                alice.command(f"@Bob {marker}")
+                alice.event("chatItemsStatusesUpdated", lambda event: any(
+                    item["chatItem"]["meta"]["itemText"] == marker
+                    and item["chatItem"]["meta"]["itemStatus"] == {"type": "sndSent", "sndProgress": "complete"}
+                    for item in event["chatItems"]
+                ))
+                alice_stack.close()
+                trial = verify_smp_expiry(directory, relay_stack, relay_node, smp_binary, smp,
+                                          expiry_library, days, marker)
+                bob = restart_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
+                alice = restart_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
+                require(alice.command("/code Bob")["connectionCode"] == code
+                        and bob.command("/code Alice")["connectionCode"] == code,
+                        "contact changed during SMP expiry check")
+                exchange(alice, bob, "Bob", f"synthetic-fresh-{days}")
+                delivered = bob.observe("newChatItems", lambda event: has_message(event, marker), seconds=8)
+                require((delivered is not None) == (days < 21), "unexpected queued message delivery")
+                trial.update(queued_delivered=delivered is not None, fresh_delivered=True)
+                smp_expiry[f"simulated_{days}d"] = trial
+            check_disconnected(nodes)
+        if group_check:
+            carol_stack = stack.enter_context(ExitStack())
+            carol = open_chat(carol_stack, carol_node, directory, chat, "Carol", smp, xftp)
+            carol.ready()
         size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
         expiry = None
@@ -164,6 +220,8 @@ def conduct(directory, assets, group_check, restart_check, expiry_library):
             "relay_files_without_fixture_plaintext": relay_files,
             "application_path": "SMP_and_XFTP_on_isolated_LAN",
         }
+        if smp_check:
+            report["smp_expiry"] = {"configured_days": 21, **smp_expiry}
         if expiry is not None:
             report["xftp_expiry"] = expiry
         if group is not None:
@@ -230,7 +288,10 @@ def conduct(directory, assets, group_check, restart_check, expiry_library):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
-    parser.add_argument("--xftp-expiry-check", type=Path, metavar="LIBFAKETIME",
+    expiry = parser.add_mutually_exclusive_group()
+    expiry.add_argument("--relay-expiry-check", type=Path, metavar="LIBFAKETIME",
+                        help="test queued SMP messages and XFTP files using a local libfaketime.so.1")
+    expiry.add_argument("--xftp-expiry-check", type=Path, metavar="LIBFAKETIME",
                         help="test queued file expiry using a local libfaketime.so.1")
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
@@ -245,6 +306,8 @@ def main():
                              sys.executable, "-B", str(Path(__file__).resolve()),
                              "--bin-dir", str(args.bin_dir.resolve()),
                              "--parent-netns-fd", str(parent))
+        if args.relay_expiry_check:
+            command += ("--relay-expiry-check", str(args.relay_expiry_check.resolve(strict=True)))
         if args.xftp_expiry_check:
             command += ("--xftp-expiry-check", str(args.xftp_expiry_check.resolve(strict=True)))
         if args.group_check:
@@ -263,7 +326,8 @@ def main():
     assets = checked_assets(args.bin_dir)
     with tempfile.TemporaryDirectory(prefix="prudent-simplex-local-") as temporary:
         directory = Path(temporary)
-        report = conduct(directory, assets, args.group_check, args.restart_check, args.xftp_expiry_check)
+        report = conduct(directory, assets, args.group_check, args.restart_check,
+                         args.relay_expiry_check or args.xftp_expiry_check, bool(args.relay_expiry_check))
         if args.two_site_check:
             report["two_site_partition"] = verify_two_site_partition(directory, assets)
         if args.egress_check:
