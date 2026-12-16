@@ -196,18 +196,16 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             envelope_bytes: status_wire.clone(),
         }],
     };
+    let clock = Arc::new(FixedClock::new(NOW));
     let status_available = Arc::new(AtomicBool::new(false));
     let status_requests = Arc::new(AtomicUsize::new(0));
+    let tile_available = Arc::new(AtomicBool::new(false));
     let checkpoint_requests = Arc::new(AtomicUsize::new(0));
     let material = Arc::new(FixtureMaterial::default());
     let routes = axum::Router::new()
         .nest(
             "/enroll",
-            wallet_routes(
-                issuer.clone(),
-                material.clone(),
-                Arc::new(FixedClock::new(NOW)),
-            ),
+            wallet_routes(issuer.clone(), material.clone(), clock.clone()),
         )
         .route(
             "/status/0.cbor",
@@ -237,6 +235,30 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             }),
         )
         .route(
+            "/log/tile/0/000.p/2",
+            get({
+                let log = log.clone();
+                let available = tile_available.clone();
+                move || {
+                    let log = log.clone();
+                    let ready = available.load(Ordering::SeqCst);
+                    async move {
+                        if !ready {
+                            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                        }
+                        // A two-leaf proof consists of the other leaf's hash.
+                        assert_eq!(log.len().unwrap(), 2);
+                        let mut tile = Vec::new();
+                        for index in [1, 0] {
+                            let proof = log.proof_at_latest(index).unwrap();
+                            tile.extend_from_slice(&proof.inclusion.merkle_path[0]);
+                        }
+                        tile.into_response()
+                    }
+                }
+            }),
+        )
+        .route(
             "/log/checkpoint",
             get({
                 let log = log.clone();
@@ -260,23 +282,25 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             .expect("serve loopback fixture");
     });
 
-    let directory = tempfile::tempdir().expect("wallet state");
     let status_id = [0xa5; 32];
-    StatusHistory::initialize(
-        &directory.path().join("status-history.sqlite"),
-        StatusHistoryId::new(status_id).expect("history ID"),
-    )
-    .expect("initialize wallet status floor");
-    CheckpointHistory::initialize(
-        &directory.path().join("checkpoint.sqlite"),
-        &pin,
-        &signed_note(&note_signer, 0, Sha256::digest([]).into()),
-        NOW / 1_000,
-    )
-    .expect("initialize wallet log floor");
+    let new_storage = || {
+        let directory = tempfile::tempdir().expect("wallet state");
+        StatusHistory::initialize(
+            &directory.path().join("status-history.sqlite"),
+            StatusHistoryId::new(status_id).expect("history ID"),
+        )
+        .expect("initialize wallet status floor");
+        CheckpointHistory::initialize(
+            &directory.path().join("checkpoint.sqlite"),
+            &pin,
+            &signed_note(&note_signer, 0, Sha256::digest([]).into()),
+            NOW / 1_000,
+        )
+        .expect("initialize wallet log floor");
 
-    let clock = Arc::new(FixedClock::new(NOW));
-    let open_wallet = |deployment: [u8; 32]| {
+        directory
+    };
+    let open_at = |directory: &tempfile::TempDir, deployment: [u8; 32]| {
         EnrollmentWallet::open_with_clock(
             EnrollmentSite {
                 issuer_did: did.as_str().to_owned(),
@@ -304,6 +328,8 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         )
         .expect("open protected mobile wallet")
     };
+    let directory = new_storage();
+    let open_wallet = |deployment| open_at(&directory, deployment);
     let wallet = open_wallet(DEPLOYMENT);
     let thumbprint = wallet_signer.thumbprint();
     let pending = wallet
@@ -612,7 +638,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     assert!(matches!(
-        wallet.recheck_membership(other_signer, verified.clone()),
+        wallet.recheck_membership(other_signer.clone(), verified.clone()),
         Err(EnrollmentWalletError::IssuerResponse)
     ));
     assert_eq!(
@@ -663,7 +689,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     // The same authenticated decision must survive reopening the app.
     drop(wallet);
     assert!(matches!(
-        open_wallet(DEPLOYMENT).recheck_membership(wallet_signer, verified),
+        open_wallet(DEPLOYMENT).recheck_membership(wallet_signer.clone(), verified.clone()),
         Err(EnrollmentWalletError::Revoked)
     ));
     assert_eq!(
@@ -672,5 +698,57 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         "a membership recheck must not redeem another offer"
     );
     assert_eq!(log.len().unwrap(), 1);
+    // Re-enroll with a fresh signer and independent histories after loss.
+    // The Site keeps the original slot revoked while its log grows.
+    let replacement_dir = new_storage();
+    let replacement = open_at(&replacement_dir, DEPLOYMENT);
+    let replacement_offer = issuer
+        .generate_offer(
+            [0xb1; 32],
+            next_device,
+            ScopeSet::from_strings(["mesh.peer"]).unwrap(),
+            StatusListRef::new(format!("https://{address}/status/0.cbor"), 0, slot).unwrap(),
+            NOW + STATUS_AGE_MS,
+            NOW + 60_000,
+            None,
+            clock.decision(),
+        )
+        .unwrap();
+    let pending = replacement
+        .redeem_offer(
+            other_signer.clone(),
+            serde_json::to_vec(&replacement_offer).unwrap(),
+            None,
+        )
+        .expect("redeem replacement on its own wallet");
+    let current = replacement
+        .verify_pending(pending)
+        .expect("replacement slot is clear");
+    drop(replacement);
+    let checked = LoggedEnvelope44::decode(&current).unwrap();
+    let member = MemberVC::decode_from_envelope(&checked.envelope).unwrap();
+    assert_eq!(member.subject_pubkey_thumbprint, next_device);
+    assert_eq!(member.status_list_ref.bucket_index, slot);
+    assert_eq!(log.len().unwrap(), 2);
+    let after_replacement = issuer_requests();
+    assert_eq!(
+        after_replacement,
+        (before_recheck.0 + 1, before_recheck.1 + 1)
+    );
+    // The first wallet must prove growth from size one. A missing tile
+    // is a source outage, and must not be presented as a fresh revocation.
+    assert!(matches!(
+        open_wallet(DEPLOYMENT).recheck_membership(wallet_signer.clone(), verified.clone()),
+        Err(EnrollmentWalletError::AuthorityRefresh)
+    ));
+    open_at(&replacement_dir, DEPLOYMENT)
+        .recheck_membership(other_signer, current)
+        .expect("the restarted replacement remains current");
+    tile_available.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        open_wallet(DEPLOYMENT).recheck_membership(wallet_signer, verified),
+        Err(EnrollmentWalletError::Revoked)
+    ));
+    assert_eq!(issuer_requests(), after_replacement);
     task.abort();
 }

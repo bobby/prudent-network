@@ -138,6 +138,17 @@ The check leaves the saved credential in
 place and uses no new offer. Existing conversations remain subject to the
 [approved outage policy](../../decisions/ADR-0141-bounded-outage-policy.md).
 
+For a lost device, revoke its original status slot. Enroll the replacement
+with its own signer, a different slot and new local histories. Issue a
+separate offer for the replacement's witnessed thumbprint. Keep the retired
+slot revoked when publishing the replacement's status. Check the replacement
+again after restart. If the original device is under witness control during
+a drill, repeat its check independently. A wallet with an older checkpoint
+may need a consistency proof even while a wallet with the latest checkpoint
+can complete its check. Restore the proof service and retry before recording
+an explicit revocation. Never copy an enrollment key or wallet state between
+devices.
+
 Have the witness confirm the person and the full device thumbprint. On those
 same devices, compare the current SimpleX security codes in person or over
 an independently verified channel. Both participants confirm in SimpleX.
