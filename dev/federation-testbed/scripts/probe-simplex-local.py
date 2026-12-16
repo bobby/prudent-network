@@ -274,9 +274,9 @@ def conduct(directory, assets, group_check, restart_check, expiry_library, smp_c
                     message = f"synthetic-private-after-restart-{tag}"
                     sender.command(f"{private} {message}")
                     receiver.event("newChatItems", lambda event: has_message(event, message))
-                report["restart_recovery"]["sampled_group_pair_reported_pq_ratchet"] = private_group_pq_ratchet(
+                report["restart_recovery"].update(private_group_pq_ratchet(
                     alice, carol, private, "Alice", "Carol",
-                )
+                ))
             alice, report["changed_app_key"] = verify_changed_app_key(
                 alice, restarted_bob, bob_node, directory, chat, smp, xftp,
                 lambda: restart_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp),

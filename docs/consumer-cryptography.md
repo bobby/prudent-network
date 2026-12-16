@@ -52,7 +52,12 @@ each device. The release tag and this Linux run establish no mobile result.
 
 In the pinned Linux run, both direct-chat endpoints reported the PQ ratchet
 active for send and receive before and after client and relay restart. The
-sampled private-group pair reported `mixed_or_unreported` in both phases.
+sampled private-group pair omitted both directional flags at both endpoints
+in both phases. Both endpoints reported `pqSupport=false`. The lab records
+that capability separately and labels the active state `unreported` whenever
+any direction is missing or null. It reserves `mixed` for four reported
+directions that disagree. Only four explicit false values establish that
+both directions were disabled at both endpoints.
 Treat the direct-chat and group observations as separate fields in each
 device's field evidence.
 

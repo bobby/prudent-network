@@ -14,6 +14,7 @@ import sys
 import time
 
 from lab_network import eventually, namespace, run, start
+from pilot_simplex import paired_state
 
 ASSETS = {
     "simplex-chat-ubuntu-24_04-x86_64":
@@ -219,17 +220,28 @@ def verify_contact(first, second, first_name, second_name):
                 "SimpleX did not confirm contact verification")
 
 
-def reported_pq_ratchet(first_connection, second_connection):
-    # In the pinned client, these are the active send and receive states.
-    # The separate pqSupport field only indicates capability.
-    states = [connection.get(direction)
-              for connection in (first_connection, second_connection)
-              for direction in ("pqSndEnabled", "pqRcvEnabled")]
-    if all(state is True for state in states):
-        return "enabled_in_both_directions_at_both_endpoints"
-    if all(state is False for state in states):
-        return "disabled_in_both_directions_at_both_endpoints"
-    return "mixed_or_unreported"
+def reported_flag(value):
+    if value is None:
+        return "unreported"
+    require(type(value) is bool, "invalid SimpleX PQ flag")
+    return "on" if value else "off"
+
+
+def endpoint_states(first_connection, second_connection):
+    return {
+        peer: {"send": reported_flag(connection.get("pqSndEnabled")),
+               "receive": reported_flag(connection.get("pqRcvEnabled"))}
+        for peer, connection in (("first", first_connection), ("second", second_connection))
+    }
+
+
+def reported_pq_ratchet(states):
+    # Preserve the lab's explicit descriptions for fully reported uniform pairs.
+    state = paired_state(states)
+    return {
+        "active": "enabled_in_both_directions_at_both_endpoints",
+        "classical": "disabled_in_both_directions_at_both_endpoints",
+    }.get(state, state)
 
 
 def verify_direct_pq_ratchet(first, second, first_name, second_name):
@@ -239,7 +251,7 @@ def verify_direct_pq_ratchet(first, second, first_name, second_name):
     require(left["connectionCode"] == right["connectionCode"]
             and all("connectionCode" in connection for connection in connections),
             "direct ratchet observation requires a mutually verified contact")
-    observed = reported_pq_ratchet(*connections)
+    observed = reported_pq_ratchet(endpoint_states(*connections))
     require(observed == "enabled_in_both_directions_at_both_endpoints",
             f"pinned direct chat did not report bidirectional PQ ratcheting: {observed}")
     return observed
@@ -393,10 +405,18 @@ SEPARATE_PRIVATE_GROUP = "SeparatePrivateGroup"
 
 
 def private_group_pq_ratchet(first, second, group, first_name, second_name):
-    return reported_pq_ratchet(
-        first.command(f"/info {group} @{second_name}")["member"]["activeConn"],
-        second.command(f"/info {group} @{first_name}")["member"]["activeConn"],
-    )
+    left = first.command(f"/info {group} @{second_name}")["member"]["activeConn"]
+    right = second.command(f"/info {group} @{first_name}")["member"]["activeConn"]
+    states = endpoint_states(left, right)
+    return {
+        "sampled_group_pair_reported_pq_ratchet": reported_pq_ratchet(states),
+        "sampled_group_pair_endpoint_states": states,
+        # Capability alone says nothing about either active direction.
+        "sampled_group_pair_pq_support": {
+            "first": reported_flag(left.get("pqSupport")),
+            "second": reported_flag(right.get("pqSupport")),
+        },
+    }
 
 
 def verify_group_separation(alice, bob, carol, *, relay_directory):
@@ -426,7 +446,7 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
         "relay_files_without_group_fixture_plaintext": relay_files,
         "uninvited_join": "rejected",
         "private_delivery": "delivered_both_directions",
-        "sampled_group_pair_reported_pq_ratchet": private_ratchet,
+        **private_ratchet,
         "private_delivery_to_uninvited_contact": "not_observed_for_8_seconds",
         "other_group_delivery_to_contact": "delivered",
         "direct_contact_delivery": "delivered",
