@@ -8,6 +8,11 @@ preserves the full thumbprint, and that damaged storage fails explicitly.
 It also requests both deployment-scoped issuer challenge proofs and Nebula host authorizations
 through the generated Kotlin binding.
 
+The create phase also exercises the witness app's Android text fields for
+device addition and rotation. It checks the complete thumbprint and slot
+and rejects overlong input, nondecimal slots and numeric overflow before
+signing. The runtime app uses synthetic values and produces no approval.
+
 The same phases exercise the production wallet file store with synthetic
 bytes. A restart preserves the pending response and its private permissions.
 An oversized verified write preserves the pending response. A successful

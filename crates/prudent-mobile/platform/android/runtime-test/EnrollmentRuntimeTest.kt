@@ -10,6 +10,7 @@ import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import org.prudent.mobile.EnrollmentDeployment
 import org.prudent.mobile.EnrollmentIdentityStore
+import org.prudent.mobile.witness.DeviceApprovalFields
 import org.prudent.mobile.witness.WalletCredentialFiles
 import uniffi.prudent_mobile.EnrollmentSigner
 
@@ -43,6 +44,7 @@ class EnrollmentRuntimeTest : Instrumentation() {
             }
             when (arguments.getString("phase")) {
                 "create" -> {
+                    checkApprovalFields()
                     expectFailure<IOException> { store.open().close() }
                     val identifier = store.create().use(::exerciseSigner)
                     expectFailure<IllegalStateException> { store.create().close() }
@@ -102,6 +104,34 @@ class EnrollmentRuntimeTest : Instrumentation() {
             report.putString("result", "fail")
             finish(Activity.RESULT_CANCELED, report)
         }
+    }
+
+    private fun checkApprovalFields() {
+        // Exercise EditText filters as well as the parser. Propagate failures
+        // to the instrumentation report instead of crashing the main looper.
+        var result: Result<Unit>? = null
+        runOnMainSync {
+            result = runCatching {
+                val fields = DeviceApprovalFields(targetContext)
+                val hex = "aB".repeat(31) + "01"
+                fields.device.setText(hex)
+                fields.slot.setText("42")
+                val (key, index) = checkNotNull(fields.read())
+                check(key.contentEquals(ByteArray(32) { if (it == 31) 1 else 0xab.toByte() }) && index == 42u)
+                fields.device.text.append("0".repeat(64))
+                check(fields.read() == null)
+                fields.device.setText(hex + "0😀")
+                check(fields.read() == null)
+                fields.device.setText(hex)
+                for (badSlot in listOf("00000000421", "4x2", "4294967296", "+42", "")) {
+                    fields.slot.setText(badSlot)
+                    check(fields.read() == null)
+                }
+                fields.slot.setText("4294967295")
+                check(fields.read()?.second == UInt.MAX_VALUE)
+            }
+        }
+        checkNotNull(result).getOrThrow()
     }
 
     private fun exerciseSigner(signer: EnrollmentSigner): String {

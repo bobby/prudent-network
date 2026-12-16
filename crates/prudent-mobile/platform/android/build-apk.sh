@@ -116,7 +116,7 @@ unzip -p "$jna" "jni/$abi/libjnidispatch.so" > "$stage/dex/lib/$abi/libjnidispat
 "$kotlin/bin/kotlinc" -Werror -jvm-target 1.8 -classpath "$android_jar:$stage/jna.jar" \
     "$stage/generated/uniffi/prudent_mobile/prudent_mobile.kt" \
     "$source_dir/EnrollmentIdentityStore.kt" "$source_dir/WalletCredentialFiles.kt" \
-    "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
+    "$source_dir/DeviceApprovalFields.kt" "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
     -d "$stage/app.jar"
 java -cp "$r8" com.android.tools.r8.D8 --map-diagnostics warning error \
     --min-api 26 --lib "$android_jar" --output "$stage/dex" \

@@ -137,3 +137,18 @@ Before confirming a new or changed SimpleX contact, use
 [Recheck membership](../../../README.md#recheck-membership-for-a-witnessed-comparison)
 on both enrolled phones. Compare the codes in SimpleX and keep them on the
 endpoints.
+
+## Approve a second device or rotate this device
+
+Open the verified wallet on the original phone. Choose **Approve another
+device** to keep both devices active. For a planned handoff choose **Approve
+device rotation**. Rotation requires withdrawal of the original membership
+before the successor can receive its offer.
+
+Compare all 64 hexadecimal characters of the new device thumbprint in
+person. Enter the unused status slot supplied by the Site as up to ten
+decimal digits without spaces or punctuation. If either entry is rejected,
+compare the complete values again before retrying. Give the signed approval
+and original credential to the witness through the approved private channel.
+Follow the [Site procedure](../../../../../docs/site-enrollment-service.md#authorize-an-additional-device)
+and verify the new SimpleX contact independently.

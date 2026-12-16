@@ -272,21 +272,11 @@ class WitnessActivity : Activity() {
     private fun enterApproval(action: EnrollmentDeviceApproval) {
         val expected = thumbprint ?: return
         if (!hasCredential) return
-        val device = EditText(this).apply {
-            hint = "Full new device thumbprint"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            filters = arrayOf(InputFilter.LengthFilter(64))
-        }
-        val slot = EditText(this).apply {
-            hint = "New status slot"
-            inputType = InputType.TYPE_CLASS_NUMBER
-            filters = arrayOf(InputFilter.LengthFilter(10))
-        }
+        val destination = DeviceApprovalFields(this)
         val fields = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(device)
-            addView(slot)
+            addView(destination.device)
+            addView(destination.slot)
         }
         val rotation = action == EnrollmentDeviceApproval.ROTATE
         val instructions = "Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot."
@@ -296,13 +286,10 @@ class WitnessActivity : Activity() {
             .setView(fields)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Sign approval") { _, _ ->
-                val hex = device.text.toString()
-                val index = slot.text.toString().toUIntOrNull()
-                if (hex.length != 64 || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' } || index == null) {
+                val (key, index) = destination.read() ?: run {
                     status.text = "Enter the full 64-character thumbprint and the unused status slot."
                     return@setPositiveButton
                 }
-                val key = ByteArray(32) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
                 runOperation("Could not sign the approval. Check the device and status slot with your witness.", {
                     store.open().use { signer ->
                         check(signer.thumbprint().hex() == expected)
