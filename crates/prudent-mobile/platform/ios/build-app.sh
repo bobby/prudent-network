@@ -155,7 +155,12 @@ if [[ $runtime_test == true ]]; then
     /usr/bin/plutil -replace CFBundleIdentifier -string "$test_bundle_id" "$test_app/Info.plist"
     /usr/bin/plutil -replace CFBundleDisplayName -string 'Prudent Enrollment Runtime Test' "$test_app/Info.plist"
     /usr/bin/plutil -remove NSLocalNetworkUsageDescription "$test_app/Info.plist"
-    link_app "$test_app/PrudentEnrollment" "$test_bundle_id" "$source_dir/runtime-test/EnrollmentRuntimeTest.swift"
+    # The disposable app gets only synthetic assets, independent of the operator's profile.
+    python3 -B "$source_dir/../packaging-fixture.py" "$out/runtime-profile"
+    python3 -B "$source_dir/../pack_profile.py" \
+        3131313131313131313131313131313131313131313131313131313131313131 "$out/runtime-profile" "$test_app"
+    link_app "$test_app/PrudentEnrollment" "$test_bundle_id" \
+        "$source_dir/witness-app/WalletProfile.swift" "$source_dir/runtime-test/EnrollmentRuntimeTest.swift"
     /usr/bin/codesign --force --sign - "$test_app"
     /usr/bin/codesign --verify --strict "$test_app"
 fi

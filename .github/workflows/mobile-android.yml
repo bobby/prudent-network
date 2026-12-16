@@ -12,6 +12,11 @@ on:
       - 'crates/prudent-mobile/**'
   workflow_dispatch:
 
+# Supersede older builds of the same PR. Preserve independent manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -49,7 +54,7 @@ jobs:
           rustup target add "$RUST_TARGET"
           target_libdir=$(rustc --print target-libdir --target "$RUST_TARGET")
           compgen -G "$target_libdir/libcore-*" >/dev/null
-      - name: Prepare pinned Kotlin compiler and JNA library
+      - name: Prepare pinned Kotlin compiler, D8 and JNA library
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
@@ -59,6 +64,11 @@ jobs:
           curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o kotlin.zip \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/JetBrains/kotlin/releases/assets/329300201
+          # build-apk.sh verifies the same digest for CI and local builds.
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o r8lib.jar \
+            https://storage.googleapis.com/r8-releases/raw/8.13.19/r8lib.jar ||
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o r8lib.jar \
+            https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.13.19/r8-8.13.19.jar
           echo 'Downloading the pinned Android JNA library'
           curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o jna.aar \
             https://raw.githubusercontent.com/java-native-access/jna/5.18.1/dist/jna.aar ||
@@ -79,6 +89,7 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
+          export PRUDENT_ANDROID_R8_JAR="$RUNNER_TEMP/r8lib.jar"
           export JNA_ANDROID_AAR="$RUNNER_TEMP/jna.aar"
           if [[ "$APP" == witness-app ]]; then
             python3 -B crates/prudent-mobile/platform/test_pack_profile.py

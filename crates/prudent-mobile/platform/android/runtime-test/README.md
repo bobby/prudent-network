@@ -29,13 +29,22 @@ certificate import and traffic require the separate two-Site field trial.
 ## Build on Linux
 
 Use Android SDK Platform 34, Build Tools 35.0.0, Android NDK r28 or later,
-Kotlin 2.3.0, and the JNA 5.18.1 Android AAR. Set `ANDROID_SDK_ROOT`,
+Kotlin 2.3.0, R8 8.13.19 and the JNA 5.18.1 Android AAR. Set `ANDROID_SDK_ROOT`,
 `ANDROID_NDK_HOME`, `KOTLIN_HOME`, and `JNA_ANDROID_AAR` to the installed
 tools and local archive. Add the Rust target for the device under test.
 Use `x86_64-linux-android` for an x86-64 emulator and
 `aarch64-linux-android` for an ARM64 emulator or test device.
 
+Both Android builds use the [D8 version required by Kotlin 2.3](https://developer.android.com/build/kotlin-support)
+from Google's R8 jar. The D8 bundled with Build Tools 35 cannot read
+Kotlin 2.3 metadata. Stage the jar once on the build host and set
+`PRUDENT_ANDROID_R8_JAR` to its path for offline builds. The build script
+verifies its SHA-256 before use and treats D8 warnings as errors.
+
 ```sh
+export PRUDENT_ANDROID_R8_JAR="$PWD/r8lib-8.13.19.jar"
+curl -fSL https://storage.googleapis.com/r8-releases/raw/8.13.19/r8lib.jar \
+  -o "$PRUDENT_ANDROID_R8_JAR"
 crates/prudent-mobile/platform/android/runtime-test/build-apk.sh x86_64 "$new_output_directory"
 ```
 

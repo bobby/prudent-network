@@ -41,7 +41,10 @@ struct EnrollmentRuntimeApp: App {
     }
 
     private func runPhase(_ phase: String, expected: String?) throws -> String? {
-        let deployment = try EnrollmentDeployment(Data(repeating: 0x31, count: 32))
+        let profile = try WalletProfile()
+        let deployment = profile.deployment
+        guard deployment.bytes == Data(repeating: 0x31, count: 32),
+              profile.statusMaxAgeMs == 30_000 else { throw Failure.invalidWalletProfile }
         var otherBytes = deployment.bytes
         otherBytes[31] = 0x32
         let otherDeployment = try EnrollmentDeployment(otherBytes)
@@ -178,7 +181,7 @@ struct EnrollmentRuntimeApp: App {
     private enum Failure: Error {
         case expectedMissing, expectedDuplicate, preparedDuplicate, expectedDamaged
         case changedIdentity, invalidPublicMaterial, invalidProof, unknownPhase
-        case invalidWalletState
+        case invalidWalletState, invalidWalletProfile
         case couldNotDamageFixture(OSStatus)
     }
 }

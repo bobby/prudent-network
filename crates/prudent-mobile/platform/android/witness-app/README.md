@@ -9,7 +9,8 @@ Both private key sets stay on the phone in their respective apps.
 ## Build and distribute the pilot APK
 
 Install the [Android build prerequisites](../runtime-test/README.md#build-on-linux),
-CMake, and Python 3.10 or later. Use a signing key controlled by the Site
+including the pinned D8 jar in `PRUDENT_ANDROID_R8_JAR`, plus CMake
+and Python 3.10 or later. Use a signing key controlled by the Site
 operator and retain it for updates. Prepare the wallet profile described
 below. Pass the same deployment ID used by `project-nebula-enrollment` and
 the Site issuer's `admission_audience` setting. The app uses that ID to verify

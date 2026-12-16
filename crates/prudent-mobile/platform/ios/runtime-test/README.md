@@ -7,6 +7,12 @@ check the same thumbprint, and confirms that damaged Keychain data fails
 explicitly. The reopened identity must still produce deployment-scoped challenge proofs and
 Mobile Nebula host authorizations.
 
+Each launch reads the synthetic deployment and 30,000 ms maximum status
+age through the witness app's profile reader. The disposable bundle uses
+the shared packaging fixture independently of the operator's Site profile.
+The fixture exercises configuration loading only. Live membership checks
+require the approved Site's signed catalogue and initialized histories.
+
 The same phases exercise the production wallet file store with synthetic
 bytes. The pending response and its private permissions survive relaunch.
 An oversized verified write preserves the pending response. A successful

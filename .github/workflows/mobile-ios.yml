@@ -12,6 +12,11 @@ on:
       - 'crates/prudent-mobile/**'
   workflow_dispatch:
 
+# Supersede older builds of the same PR. Preserve independent manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
