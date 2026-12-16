@@ -24,3 +24,8 @@ newly authorized artifacts. The old digest inputs are not accepted. This
 change covers authorization signing inputs. Site- and deployment-bound
 rounds, governed activation, the PQ policy for officer rosters, and recovery
 remain under #63 and #79.
+
+The [deployment-scoped profile](../docs/scoped-identity-wire.md#deployment-scoped-disaster-issuance)
+defines the v2 role tags and appends the independently supplied binding.
+A configured Admission audience requires that profile. The original raw
+v1 inputs remain available to the standalone fixture and library profile.

@@ -284,10 +284,12 @@ fn trusted_decode_budget_and_global_payload_cap() {
     );
 }
 
-const PURPOSES: [CosePurpose; 29] = {
+const PURPOSES: [CosePurpose; 31] = {
     use CosePurpose::*;
     [
         Oid4vciProof,
+        DeviceAddition,
+        DeviceRotation,
         ReaffirmationChallenge,
         MemberVc,
         XSiteTrust,
@@ -426,4 +428,33 @@ fn every_purpose_matches_independent_standard_inputs_and_envelope_bytes() {
             "missing {label}"
         );
     }
+}
+
+#[test]
+fn admission_audience_matches_the_shared_external_aad_vectors() {
+    use prudent_core::credentials::AdmissionAudience;
+
+    let vectors = include_str!("../../../spec/vectors/cose/admission-audience.tsv");
+    let mut checked = 0;
+    for line in vectors.lines().filter(|line| !line.starts_with('#')) {
+        let fields: Vec<_> = line.split('\t').collect();
+        let [label, audience, aad] = fields.as_slice() else {
+            panic!("invalid audience fixture");
+        };
+        let purpose = match *label {
+            "member-vc" => CosePurpose::MemberVc,
+            "x-site-trust" => CosePurpose::XSiteTrust,
+            "federation-group" => CosePurpose::FederationGroup,
+            "capability-delta" => CosePurpose::CapabilityDelta,
+            _ => panic!("invalid audience fixture purpose"),
+        };
+        let audience =
+            AdmissionAudience::new(hex::decode(audience).unwrap().try_into().unwrap()).unwrap();
+        assert_eq!(
+            audience.context(purpose).external_aad(),
+            hex::decode(aad).unwrap()
+        );
+        checked += 1;
+    }
+    assert_eq!(checked, 8);
 }

@@ -8,7 +8,10 @@ use alloc::vec::Vec;
 
 use dcbor::{ByteString, CBORCase, Map, CBOR};
 
-use super::{DisasterError, MAX_DISASTER_AUTH_PAYLOAD, MAX_OFFICERS_PER_AUTH, MAX_OFFICER_ID_LEN};
+use super::{
+    DisasterBinding, DisasterError, MAX_DISASTER_AUTH_PAYLOAD, MAX_OFFICERS_PER_AUTH,
+    MAX_OFFICER_ID_LEN,
+};
 use crate::capability::ScopeSet;
 use crate::credentials::member_vc::decode_keyset;
 use crate::credentials::{
@@ -82,9 +85,19 @@ impl DisasterAuthorization {
     /// Tagged bytes signed directly by both Site root keys. The canonical
     /// payload includes the officer signatures and excludes the Site signature.
     pub fn site_root_signing_input(&self) -> Vec<u8> {
-        tagged_input(
+        self.site_root_signing_input_with_binding(None)
+    }
+
+    /// Site countersignature input under the independently selected deployment binding.
+    pub fn site_root_signing_input_with_binding(
+        &self,
+        binding: Option<&DisasterBinding>,
+    ) -> Vec<u8> {
+        authorization_input(
             DISASTER_SITE_ROOT_DOMAIN_TAG,
+            b"prudent-disaster-site-root-v2\0",
             &self.site_root_signing_payload(),
+            binding,
         )
     }
 
@@ -123,13 +136,24 @@ impl DisasterAuthorization {
 
     /// Verify the required inline Site root signature against the pinned keys.
     pub fn verify_site_root_sig(&self, site_root_pks: &KeySetBytes) -> Result<(), DisasterError> {
+        self.verify_site_root_sig_with_binding(site_root_pks, None)
+    }
+
+    pub fn verify_site_root_sig_with_binding(
+        &self,
+        site_root_pks: &KeySetBytes,
+        binding: Option<&DisasterBinding>,
+    ) -> Result<(), DisasterError> {
         use crate::crypto::hybrid::verify_hybrid_44_bytes;
+        if let Some(binding) = binding {
+            binding.check_round(self.round_id)?;
+        }
         let sig = self
             .site_root_sig
             .as_ref()
             .ok_or(DisasterError::SiteRootSigMissing)?;
         self.check_officer_signature_limits()?;
-        let input = self.site_root_signing_input();
+        let input = self.site_root_signing_input_with_binding(binding);
         verify_hybrid_44_bytes(&site_root_pks.ed25519, &site_root_pks.mldsa, &input, sig)
             .map_err(|source| DisasterError::SiteRootSigFailed { source })
     }
@@ -365,7 +389,42 @@ pub const DISASTER_SITE_ROOT_DOMAIN_TAG: &[u8] = b"prudent-disaster-site-root-v1
 /// Tagged bytes signed directly by an officer. Both roles' signatures are
 /// excluded from the canonical payload.
 pub fn officer_signing_input(auth: &DisasterAuthorization) -> Vec<u8> {
-    tagged_input(DISASTER_OFFICER_DOMAIN_TAG, &auth.officer_signing_payload())
+    officer_signing_input_with_binding(auth, None)
+}
+
+/// Officer input under the independently selected deployment binding.
+pub fn officer_signing_input_scoped(
+    auth: &DisasterAuthorization,
+    binding: &DisasterBinding,
+) -> Vec<u8> {
+    officer_signing_input_with_binding(auth, Some(binding))
+}
+
+pub(super) fn officer_signing_input_with_binding(
+    auth: &DisasterAuthorization,
+    binding: Option<&DisasterBinding>,
+) -> Vec<u8> {
+    authorization_input(
+        DISASTER_OFFICER_DOMAIN_TAG,
+        b"prudent-disaster-officer-v2\0",
+        &auth.officer_signing_payload(),
+        binding,
+    )
+}
+
+fn authorization_input(
+    unscoped_tag: &[u8],
+    scoped_tag: &[u8],
+    payload: &[u8],
+    binding: Option<&DisasterBinding>,
+) -> Vec<u8> {
+    let Some(binding) = binding else {
+        return tagged_input(unscoped_tag, payload);
+    };
+    let mut input = tagged_input(scoped_tag, payload);
+    input.extend_from_slice(&(binding.as_bytes().len() as u64).to_be_bytes());
+    input.extend_from_slice(binding.as_bytes());
+    input
 }
 
 fn tagged_input(tag: &[u8], payload: &[u8]) -> Vec<u8> {

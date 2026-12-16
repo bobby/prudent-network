@@ -493,9 +493,11 @@ the [time guard unit](systemd/prudent-nebula-time-guard.service), and the
 alongside the withdrawal startup drop-in. Reload systemd and restart the
 receiver. The guard reports ready when the authenticated interval contains the
 receiver's wall-clock reading and the observation can cover another 2.5 seconds
-of boot-clock time. When this check fails, systemd stops the dependent Nebula
-service, including its established flows. Keep the supplied one-second bounds
-for the guard watchdog and the Nebula stop. The margin also reserves time for
+of boot-clock time. A backward step observed in the running guard also stops
+it, even within the authenticated interval. When the guard fails, systemd
+stops the dependent Nebula service, including its established flows. Keep
+the supplied one-second bounds for the guard watchdog and the Nebula stop.
+The margin also reserves time for
 scheduling and stop propagation. Choose a refresh period that leaves the
 margin available during normal operation.
 
@@ -998,7 +1000,10 @@ cargo build -p prudent-mesh --features daemon,admission-trust \
 ```
 
 The script tests contact-code verification, text in both directions and a
-128 KiB file. It then publishes a signed status change and tests fresh TCP
+128 KiB file. It also checks that a missing audience prevents startup, that
+the same signed credentials are denied by a daemon expecting a different
+audience, and that the approved configuration restores access. It then
+publishes a signed status change and tests fresh TCP
 denial and the same two eight-second SimpleX delivery checks used with Nebula.
 The retained member must still exchange text after withdrawal and restart.
 The comparison uses directly attached mesh nodes. Keep the client-behind-gateway,
@@ -1068,9 +1073,25 @@ retained-client messaging must still hold after restarting the daemons with
 the source unavailable. The previously retained status remains within its
 signed validity during the trial.
 
-This exercises stock online status and restart behavior with a pinned local
-model checkpoint. Live checkpoint growth, extended expiry, hardware and
-field-source operations have separate acceptance tests.
+Use `--status-expiry-check` for a longer HTTPS outage. This option enables
+`--https-status` and runs before the audience and withdrawal checks. It
+works directly and with `--behind-gateways`. Run checkpoint drills separately
+so their timing does not consume the short status window.
+
+The initial signed bucket expires after 150 seconds. All three members
+share it and their credentials last an hour. The probe requires working
+chat during the outage before the deadline, then checks fresh SMP and XFTP
+connections from both remote clients after expiry. It sends a message in
+an established conversation and watches for delivery for eight seconds.
+It restarts the sender's daemon with the same history, serves the expired
+bytes again, requires an HTTP 200 to that node, and repeats the access and
+delivery checks. It then publishes a newer signed bucket without changing
+the configured catalogue. Both remote clients must reach both ports, and
+the queued message and a fresh reply must arrive.
+
+This exercise uses the lab clock and a pinned local model checkpoint.
+The observations bound delivery during the sampled windows. They do not
+measure the precise cutoff instant or establish field clock continuity.
 [HTTPS catalogue decision](../../decisions/ADR-0126-https-status-catalogue-refresh.md)
 
 Add `--checkpoint-check` to the native command to include a tiled HTTPS

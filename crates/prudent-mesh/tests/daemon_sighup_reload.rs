@@ -30,6 +30,10 @@ use prudent_mesh::daemon::generate_keys;
 use prudent_mesh::trust::SiteRootPubkey;
 use tempfile::TempDir;
 
+#[cfg(all(target_os = "linux", feature = "admission-trust"))]
+#[path = "../../prudent-admission/tests/support/roughtime.rs"]
+mod roughtime;
+
 /// Build a valid (unsigned) `BootstrapList` CBOR file at `path`. The
 /// daemon doesn't care about the peers list contents for Wave D — it
 /// only needs the file to decode + carry a valid `network_gid`.
@@ -101,8 +105,7 @@ fn wait_for_socket(path: &Path, deadline: Duration) {
     );
 }
 
-#[test]
-fn sighup_triggers_reload_without_shutdown() {
+fn write_daemon_fixture(extra_config: &str) -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new().expect("tempdir");
     let dir = tmp.path();
 
@@ -144,13 +147,74 @@ fn sighup_triggers_reload_without_shutdown() {
         vc_path.display(),
         stats_socket.display(),
     );
-    std::fs::write(&config_path, config_body).expect("write config.toml");
+    std::fs::write(&config_path, config_body + extra_config).expect("write config.toml");
+    (tmp, config_path, stats_socket)
+}
 
+#[test]
+fn sighup_triggers_reload_without_shutdown() {
+    let (_tmp, config_path, stats_socket) = write_daemon_fixture("");
+    check_daemon_reload(&config_path, &stats_socket);
+}
+
+#[cfg(all(target_os = "linux", feature = "admission-trust"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stock_daemon_requires_configured_time_on_restart() {
+    let time_servers = roughtime::TimeServers::start().await;
+    let (_tmp, config, socket) = write_daemon_fixture(&time_servers.config());
+    let config_for_reload = config.clone();
+    let socket_for_reload = socket.clone();
+    tokio::task::spawn_blocking(move || {
+        check_daemon_reload(&config_for_reload, &socket_for_reload);
+    })
+    .await
+    .unwrap();
+
+    time_servers.set_available(false);
+    tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(meshd_binary())
+            .args(["run", "--config"])
+            .arg(&config)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("daemon did not refuse startup with configured time unavailable");
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
+        assert!(!status.success());
+        let mut stderr = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(
+            stderr.contains("native admission authenticated time"),
+            "{stderr}"
+        );
+    })
+    .await
+    .unwrap();
+    assert!(!socket.exists());
+}
+
+fn check_daemon_reload(config_path: &Path, stats_socket: &Path) {
     // Spawn the daemon. stderr captured so we can assert on the
     // reload log line.
     let mut child = Command::new(meshd_binary())
         .args(["run", "--config"])
-        .arg(&config_path)
+        .arg(config_path)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -158,7 +222,7 @@ fn sighup_triggers_reload_without_shutdown() {
 
     // Wait until the daemon is fully up — proxied by the stats UDS
     // appearing on disk.
-    wait_for_socket(&stats_socket, Duration::from_secs(5));
+    wait_for_socket(stats_socket, Duration::from_secs(5));
 
     let pid = child.id();
 

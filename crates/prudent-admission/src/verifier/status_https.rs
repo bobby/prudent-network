@@ -377,6 +377,19 @@ impl StatusBucketProvider for HttpsStatusProvider {
         self.history.check_known(references, now.earliest_ms())
     }
 
+    fn fetch_retained_at_interval(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
+        self.require_configured_identity(issuer, reference)?;
+        let observed = local_time(&self.clock, &self.observed_time, now.earliest_ms())?;
+        let interval =
+            TimeInterval::new(now.earliest_ms(), now.latest_ms().max(observed.latest_ms()))?;
+        self.history.read_current(issuer, reference, interval)
+    }
+
     fn fetch(
         &self,
         issuer: &DidUri,
@@ -751,12 +764,20 @@ mod tests {
         assert_eq!(retained_healthy.generation, 0);
         assert_eq!(retained_healthy.valid_until, NOW + 100);
         assert!(provider
-            .fetch(&issuer, &reference, NOW)
+            .fetch_retained_at_interval(&issuer, &reference, TimeInterval::at(NOW))
             .unwrap()
             .decompress()
             .unwrap()
             .is_revoked(0)
             .unwrap());
+        assert!(matches!(
+            provider.fetch_retained_at_interval(
+                &issuer,
+                &reference,
+                TimeInterval::new(NOW, NOW + 100).unwrap(),
+            ),
+            Err(StatusError::InvalidBucket(_))
+        ));
         assert!(matches!(
             refresh_one(&provider, entry).await,
             Err(StatusError::Rollback(StatusRollback::Generation))

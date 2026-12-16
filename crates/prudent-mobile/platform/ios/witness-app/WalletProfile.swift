@@ -7,11 +7,12 @@ struct WalletProfile: Sendable {
         case invalidIdentifier
     }
 
-    private struct Metadata: Decodable {
+    private struct Metadata: Decodable, Sendable {
         let issuerDid: String
         let issuerUrl: String
         let requiredCapability: String
         let statusHistoryId: String
+        let statusMaxAgeMs: UInt64
         let logOrigin: String
         let logVerifierKey: String
         let logTilesUrl: String
@@ -19,21 +20,32 @@ struct WalletProfile: Sendable {
 
     private let resources: URL
     private let container: URL
-    private var state: URL { container.appendingPathComponent("wallet", isDirectory: true) }
+    private let metadata: Metadata
+    var statusMaxAgeMs: UInt64 { metadata.statusMaxAgeMs }
+    let deployment: EnrollmentDeployment
+    private var state: URL { container.appendingPathComponent(deployment.walletDirectoryName, isDirectory: true) }
     private var files: WalletCredentialFiles { WalletCredentialFiles(directory: state) }
     private static let enrollmentLock = NSLock()
     private static let historyLimit = 64 * 1024 * 1024
 
     init() throws {
-        resources = Bundle.main.bundleURL
+        let bundle = Bundle.main.bundleURL
+        resources = bundle
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let profile = try WalletCredentialFiles.read(
+            bundle.appendingPathComponent("wallet/site.json"), limit: 8192
+        )
+        let settings = try decoder.decode(Metadata.self, from: profile)
+        guard (1...86_400_000).contains(settings.statusMaxAgeMs) else { throw Failure.invalidIdentifier }
+        metadata = settings
+        deployment = try EnrollmentDeployment(
+            WalletCredentialFiles.read(bundle.appendingPathComponent("deployment-id"), limit: 32, exact: true)
+        )
         let support = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         )
         container = support.appendingPathComponent("PrudentEnrollment", isDirectory: true)
-    }
-
-    func approvedDeployment() throws -> Data {
-        try WalletCredentialFiles.read(resources.appendingPathComponent("deployment-id"), limit: 32, exact: true)
     }
 
     func initializeHistories() throws {
@@ -98,8 +110,21 @@ struct WalletProfile: Sendable {
         try Self.enrollmentLock.withLock { try files.discardPending() }
     }
 
+    func recheckMembership(signer: EnrollmentSigner) throws {
+        try Self.enrollmentLock.withLock {
+            guard !files.hasPending else { throw Failure.history }
+            try open().recheckMembership(signer: signer, credential: files.readVerified())
+        }
+    }
+
     func readVerified(signer: EnrollmentSigner) throws -> Data {
         try checkedCredential(wallet: open(), signer: signer)
+    }
+
+    func approveDevice(action: EnrollmentDeviceApproval, signer: EnrollmentSigner, device: Data, slot: UInt32) throws -> Data {
+        try open().approveDevice(
+            action: action, signer: signer, credential: files.readVerified(), newDevice: device, statusIndex: slot
+        )
     }
 
     func credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner) -> Bool? {
@@ -114,9 +139,6 @@ struct WalletProfile: Sendable {
     }
 
     private func site() throws -> EnrollmentSite {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let metadata = try decoder.decode(Metadata.self, from: asset("site.json", limit: 8192))
         let hex = Array(metadata.statusHistoryId.utf8)
         guard hex.count == 64 else { throw Failure.invalidIdentifier }
         let historyId = try Data(stride(from: 0, to: hex.count, by: 2).map { index in
@@ -135,11 +157,13 @@ struct WalletProfile: Sendable {
         )
         return try EnrollmentSite(
             issuerDid: metadata.issuerDid, issuerUrl: metadata.issuerUrl,
+            deploymentId: deployment.bytes,
             issuerTlsRootDer: asset("issuer-tls-root.der", limit: WalletCredentialFiles.limit),
             rootKeys: root, requiredCapability: metadata.requiredCapability,
             statusCatalogue: asset("status-catalogue.cbor", limit: 8 * 1024 * 1024),
             statusTlsRootDer: asset("status-tls-root.der", limit: WalletCredentialFiles.limit),
-            statusHistoryId: historyId, logOrigin: metadata.logOrigin, logVerifierKey: metadata.logVerifierKey,
+            statusHistoryId: historyId, statusMaxAgeMs: metadata.statusMaxAgeMs,
+            logOrigin: metadata.logOrigin, logVerifierKey: metadata.logVerifierKey,
             logTilesUrl: metadata.logTilesUrl, logTlsRootDer: asset("log-tls-root.der", limit: WalletCredentialFiles.limit)
         )
     }

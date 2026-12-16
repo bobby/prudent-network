@@ -4,7 +4,7 @@ Go generates the signed empty and populated indices. The Rust Site signer
 reproduces both envelopes. The signed negatives cover duplicate buckets,
 an undeclared field, an integer freeze flag, and the wrong signing purpose.
 
-The verifier pins the issuer and its key. Admission still depends on the
+The verifier pins the issuer, its key and the catalogue ID of 32 bytes of `0xc1`. Admission still depends on the
 signed bucket and current bounded time.
 
 Run the fixture checks from the repository root.

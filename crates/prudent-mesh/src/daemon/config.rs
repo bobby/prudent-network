@@ -128,16 +128,16 @@ impl StatusHistoryConfig {
 pub struct SiteRootLineageConfig {
     #[serde(deserialize_with = "de_capped_path_req")]
     pub(super) path: PathBuf,
-    #[serde(deserialize_with = "de_root_lineage_hex")]
+    #[serde(deserialize_with = "de_full_hex_digest")]
     pub(super) scope: [u8; 32],
     pub(super) genesis_epoch: u64,
-    #[serde(deserialize_with = "de_root_lineage_hex")]
+    #[serde(deserialize_with = "de_full_hex_digest")]
     pub(super) genesis_event: [u8; 32],
     pub(super) recovery_threshold: usize,
     #[serde(deserialize_with = "de_root_recovery_paths")]
     pub(super) recovery_key_paths: Vec<PathBuf>,
     pub(super) active_epoch: u64,
-    #[serde(deserialize_with = "de_root_lineage_hex")]
+    #[serde(deserialize_with = "de_full_hex_digest")]
     pub(super) active_event: [u8; 32],
     pub(super) time_floor_ms: u64,
 }
@@ -162,7 +162,7 @@ impl SiteRootLineageConfig {
     }
 }
 
-fn de_root_lineage_hex<'de, D: serde::Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
+fn de_full_hex_digest<'de, D: serde::Deserializer<'de>>(de: D) -> Result<[u8; 32], D::Error> {
     struct Hex;
     impl serde::de::Visitor<'_> for Hex {
         type Value = [u8; 32];
@@ -339,6 +339,10 @@ pub enum ConfigError {
     MissingStatusHistory,
     #[error("seeded admission requires a configured checkpoint_history table")]
     MissingCheckpointHistory,
+    #[error("native admission requires a nonzero native_admission_audience")]
+    MissingNativeAdmissionAudience,
+    #[error("native_admission_audience requires an admission-trust build and a configured admission_snapshot_path")]
+    NativeAdmissionAudienceNeedsSnapshot,
     #[error("checkpoint history requires an admission-trust build and a configured admission_snapshot_path")]
     CheckpointHistoryNeedsSnapshot,
     #[error("checkpoint history requires an absolute path")]
@@ -460,12 +464,17 @@ struct DaemonConfigRaw {
     /// entirely in non-`admission-trust` (TOFU) builds.
     #[serde(default, deserialize_with = "de_capped_path")]
     admission_snapshot_path: Option<PathBuf>,
+    #[serde(default, deserialize_with = "de_native_admission_audience")]
+    native_admission_audience: Option<[u8; 32]>,
     #[serde(default)]
     status_history: Option<StatusHistoryConfig>,
     #[serde(default)]
     checkpoint_history: Option<CheckpointHistoryConfig>,
     #[serde(default)]
     status_source: StatusSourceKind,
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    #[serde(default)]
+    authenticated_time: Option<prudent_admission::authenticated_time::Config>,
 
     /// UDS path for the stats query surface (ADR-0068 decision 6).
     #[serde(default, deserialize_with = "de_capped_path")]
@@ -534,9 +543,14 @@ pub struct DaemonConfig {
     /// functional-verifier provisioning source. Set from the raw config's
     /// `admission_snapshot_path` TOML key.
     pub admission_snapshot_path: Option<PathBuf>,
+    /// Expected deployment audience for the native daemon's membership verifier.
+    pub native_admission_audience: Option<[u8; 32]>,
     pub status_history: Option<StatusHistoryConfig>,
     pub checkpoint_history: Option<CheckpointHistoryConfig>,
     pub status_source: StatusSourceKind,
+    /// Optional pinned Roughtime sources for admission decisions.
+    #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+    pub authenticated_time: Option<prudent_admission::authenticated_time::Config>,
     pub stats_socket: PathBuf,
     pub data_plane: DataPlaneKind,
     /// ADR-0077: internet-gateway role — `true` when this node holds a
@@ -585,7 +599,12 @@ impl DaemonConfigRaw {
                 return Err(ConfigError::StatusIssuerKeysNeedSnapshot);
             }
         }
-        if cfg!(feature = "admission-trust") && self.admission_snapshot_path.is_some() {
+        let has_admission =
+            cfg!(feature = "admission-trust") && self.admission_snapshot_path.is_some();
+        if self.native_admission_audience.is_some() && !has_admission {
+            return Err(ConfigError::NativeAdmissionAudienceNeedsSnapshot);
+        }
+        if has_admission {
             if self.status_history.is_none() {
                 return Err(ConfigError::MissingStatusHistory);
             }
@@ -640,9 +659,12 @@ impl DaemonConfigRaw {
             credential_recipients: self.credential_recipients,
             credential_presentations: self.credential_presentations,
             admission_snapshot_path: self.admission_snapshot_path,
+            native_admission_audience: self.native_admission_audience,
             status_history: self.status_history,
             checkpoint_history: self.checkpoint_history,
             status_source: self.status_source,
+            #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
+            authenticated_time: self.authenticated_time,
             stats_socket,
             data_plane: self.data_plane,
             gateway: self.gateway,
@@ -749,6 +771,18 @@ fn de_bootstrap_network_gid<'de, D: serde::Deserializer<'de>>(
         ));
     }
     Ok(Some(prudent_core::address::NetworkGid::new(gid)))
+}
+
+fn de_native_admission_audience<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<[u8; 32]>, D::Error> {
+    let bytes = de_full_hex_digest(de)?;
+    if bytes == [0; 32] {
+        return Err(serde::de::Error::custom(
+            "native admission audience must be nonzero",
+        ));
+    }
+    Ok(Some(bytes))
 }
 
 fn decode_recipient(value: &str) -> Result<PubkeyThumbprint, &'static str> {

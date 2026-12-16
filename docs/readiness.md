@@ -73,6 +73,7 @@ in the Go module. The commands below exercise the named components.
 ```sh
 cargo test -p prudent-conformance --all-features
 cargo test -p prudent-admission --all-features --test verifier_e2e --test federation_revocation_e2e --test disaster_e2e
+dev/run-madsim-tests.sh --release -p prudent-admission --features durable-status --test disaster_e2e
 cargo test -p prudent-mesh --all-features --test tls_authentication --test runtime_admission_e2e --test runtime_bootstrap_loop
 cargo test -p prudent-mesh --all-features --test group_on_the_wire --test checkpoint_history_cli
 cargo test -p prudent-l2 --all-features --lib resolver::tests
@@ -80,6 +81,12 @@ cargo test -p prudent-l2 --all-features --lib unicast_egress_client_behind_node_
 cargo test -p prudent-l2 --all-features --test e2e_memory --test multinode_datapath
 (cd crates/reference-impl-go && go test ./... -count=1 -race)
 ```
+
+The disaster tests reopen signed SQLite histories and drive the same
+admission decisions under Tokio and madsim. They model the status transport
+and log checkpoint. They check the original expiry during a partition,
+revocation on reconnect, and local emergency issuance through round closure.
+The subprocess crash tests run separately under Tokio.
 
 The [federation testbed](../dev/federation-testbed/README.md) measures synthetic
 status observation. A real enforcement record adds the issuer decision time,

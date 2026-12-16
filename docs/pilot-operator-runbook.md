@@ -81,17 +81,25 @@ versions, witness and sign one synthetic enrollment, and verify the
 certificate import and reconnect after restart. Repeat with a replacement
 key and certificate, then measure effective denial for the retired device
 at every reachable ingress while its certificate remains valid. Approve
-the phone setup only after actual delivery and denial are observed. The
-Linux rehearsal exercised the pinned mobile backend's key generation and
-certificate match against a synthetic Nebula 1.12.0 certificate. The phone
-app, VPN integration and same-device Prudent authorization still require
-verification.
+the phone setup only after actual delivery and denial are observed. A
+[synthetic Android rehearsal](https://github.com/bobby/prudent-network/issues/263)
+verified stock Mobile Nebula v0.12.0 certificate import and replacement
+through the [Android enrollment app](../crates/prudent-mobile/platform/android/witness-app/README.md#witness-the-phone-and-authorize-its-vpn-key).
+Both certificates survived app restarts. Physical phones, VPN traffic and
+withdrawal at each receiver still need field verification.
 [Pinned mobile backend](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/nebula/mobileNebula.go#L486-L521)
 · [Field acceptance](pilot-field-acceptance.md)
 
 For witnessed mobile issuance, start the
 [Site enrollment service](site-enrollment-service.md) and create the one-time
 offer only after the witness compares the full device thumbprint.
+
+Also exercise [approval of a second device](site-enrollment-service.md#authorize-an-additional-device)
+on each phone platform. Use an existing verified wallet to sign for the new
+phone's witnessed thumbprint and the unused slot supplied by the Site. Confirm
+that both devices can enroll and that the added device completes its own
+SimpleX correspondent verification. Record the outcome without retaining the
+approval, thumbprints or contact codes in the field report.
 
 ## Exercise issuance and publication
 
@@ -114,12 +122,27 @@ Generate and authorize the host key on the enrolled device and keep both
 sets of private keys there. Transfer only the authorization and enrollment
 presentation to the issuer. Use a separately generated host key for each
 deployment. The issuer verifies both member signatures and can use the
-authorization again for renewal with current membership.
+authorization again for renewal with current membership only if the host
+key stays the same. In the stock Android v0.12.0 **Replace certificate**
+flow the app generated a new public key. Compare it with the previous
+one. When it changes, repeat the witnessed host authorization and issue
+against the new key. After confirming replacement access, follow
+[host key retirement](#retire-the-old-nebula-host-key).
 [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
+
+Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)
+independently for every projection, including after recovery. Set
+`retained_authority_max_age_ms` from the approved candidate record. It
+limits each required status bucket and the Delta approval independently.
+This example assumes an explicitly approved empty set. For active Deltas add one
+`--delta FILE` per logged bundle in issuer order to the projection command.
 
 ```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --status-max-age-ms "$retained_authority_max_age_ms" \
+  --expected-delta-fingerprint "$approved_delta_fingerprint" \
+  --delta-issued-at-ms "$delta_start" --delta-valid-until-ms "$delta_end" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \
   --host-key-authorization "$host_key_authorization" --out "$new_private_manifest"
 ```
@@ -236,6 +259,21 @@ and status authority changes in the field acceptance record.
 [Nebula CA rotation](https://nebula.defined.net/docs/guides/rotating-certificate-authority/)
 
 ## Exercise outage and return to service
+
+On a Linux native mesh receiver, put the same approved `[authenticated_time]`
+server pins and holdover policy in the `prudent-meshd` TOML. With this section
+configured, startup requires a signed time observation before it loads
+admission authority. The daemon refreshes the observation independently of
+peer traffic. Reconnect, installed-session deadlines, and withdrawal polling
+use the authenticated interval. During a time-source outage the receiver can
+use its current holdover until its original time or uncertainty limit. An
+expired holdover stops new admission and ends time-bound sessions.
+
+Checkpoint initialization, checkpoint advancement, and Site-root cutover use
+the receiver's configured time policy. During source loss, use the history
+fingerprint and inspection commands to compare retained state with the
+independently saved floor. These reads remain available while fresh time is
+unavailable.
 
 1. Record a successful baseline on both sites. Disconnect the approved
    uplinks and cellular fallback while leaving local infrastructure powered.

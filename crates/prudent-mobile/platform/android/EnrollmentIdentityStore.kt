@@ -18,12 +18,25 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import uniffi.prudent_mobile.EnrollmentSigner
 
+/** Deployment from the signed app bundle. Storage names use its complete identifier. */
+internal class EnrollmentDeployment(bytes: ByteArray) {
+    private val identifier = bytes.copyOf().also {
+        require(it.size == 32 && it.any { byte -> byte != 0.toByte() })
+    }
+    val hex: String = identifier.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    val walletDirectoryName: String = "wallet-$hex"
+
+    fun bytes(): ByteArray = identifier.copyOf()
+}
+
 /** Device-local Prudent enrollment seed for Android API 26 and later. */
-class EnrollmentIdentityStore(context: Context) {
+internal class EnrollmentIdentityStore(context: Context, deployment: EnrollmentDeployment) {
     private val app = context.applicationContext
     private val directory = app.noBackupFilesDir
-    private val enrollment = File(directory, "prudent-member-v1")
-    private val lockFile = File(directory, "prudent-member-lock")
+    private val enrollment = File(directory, "prudent-member-v2-${deployment.hex}")
+    private val lockFile = File(directory, "prudent-member-lock-${deployment.hex}")
+    private val keyAlias = "org.prudent.mobile.enrollment.v2.${deployment.hex}"
+    private val aad = "prudent-android-member-seed-v2\u0000".encodeToByteArray() + deployment.bytes()
 
     init {
         require(!app.isDeviceProtectedStorage) { "Use credential-protected application storage" }
@@ -32,7 +45,7 @@ class EnrollmentIdentityStore(context: Context) {
     /** Create a fresh identity as an explicit enrollment operation. */
     fun create(prepareEnrollment: () -> Unit = {}): EnrollmentSigner = withIdentityLock {
         val keystore = openKeystore()
-        check(!enrollment.exists() && !keystore.containsAlias(KEY_ALIAS)) {
+        check(!enrollment.exists() && !keystore.containsAlias(keyAlias)) {
             "Prudent identity already exists or needs recovery"
         }
         prepareEnrollment()
@@ -42,7 +55,7 @@ class EnrollmentIdentityStore(context: Context) {
             val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE)
             generator.init(
                 KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
+                    keyAlias,
                     KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
                 )
                     .setKeySize(256)
@@ -52,7 +65,7 @@ class EnrollmentIdentityStore(context: Context) {
             )
             val cipher = Cipher.getInstance(TRANSFORMATION)
             cipher.init(Cipher.ENCRYPT_MODE, generator.generateKey())
-            cipher.updateAAD(AAD)
+            cipher.updateAAD(aad)
             val ciphertext = cipher.doFinal(seed)
             val iv = cipher.iv
             check(iv.size == IV_SIZE && ciphertext.size == CIPHERTEXT_SIZE) {
@@ -78,7 +91,7 @@ class EnrollmentIdentityStore(context: Context) {
 
     /** Open an existing identity. Missing or damaged state requires recovery. */
     fun open(): EnrollmentSigner = withIdentityLock {
-        val key = openKeystore().getKey(KEY_ALIAS, null) as? SecretKey
+        val key = openKeystore().getKey(keyAlias, null) as? SecretKey
             ?: throw IOException("Prudent identity key is unavailable")
         val iv = ByteArray(IV_SIZE)
         val ciphertext = ByteArray(CIPHERTEXT_SIZE)
@@ -94,7 +107,7 @@ class EnrollmentIdentityStore(context: Context) {
         }
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, iv))
-        cipher.updateAAD(AAD)
+        cipher.updateAAD(aad)
         val seed = cipher.doFinal(ciphertext)
         try {
             EnrollmentSigner(seed)
@@ -113,14 +126,12 @@ class EnrollmentIdentityStore(context: Context) {
 
     private companion object {
         const val KEYSTORE = "AndroidKeyStore"
-        const val KEY_ALIAS = "org.prudent.mobile.enrollment.v1"
         const val TRANSFORMATION = "AES/GCM/NoPadding"
-        const val VERSION = 1
+        const val VERSION = 2
         const val SEED_SIZE = 32
         const val IV_SIZE = 12
         const val TAG_BITS = 128
         const val CIPHERTEXT_SIZE = SEED_SIZE + TAG_BITS / 8
-        val AAD = "prudent-android-member-seed-v1".encodeToByteArray()
         val processLock = Any()
     }
 }

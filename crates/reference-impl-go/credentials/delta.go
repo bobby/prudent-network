@@ -82,15 +82,15 @@ func VerifyCapabilityDelta(wire []byte, issuer string, edPublic, mlPublic []byte
 	if err != nil {
 		return nil, err
 	}
-	return verifyCapabilityDeltaEnvelope(env, issuer, edPublic, mlPublic, memberID, now)
+	return verifyCapabilityDeltaEnvelope(env, nil, issuer, edPublic, mlPublic, memberID, now)
 }
 
-func verifyCapabilityDeltaEnvelope(env *cose.Envelope, issuer string, edPublic, mlPublic []byte, memberID [16]byte, now uint64) (*CapabilityDeltaClaim, error) {
+func verifyCapabilityDeltaEnvelope(env *cose.Envelope, binding []byte, issuer string, edPublic, mlPublic []byte, memberID [16]byte, now uint64) (*CapabilityDeltaClaim, error) {
 	claim, err := DecodeCapabilityDeltaClaim(env.Payload)
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyClaim(env, "capability-delta", issuer, claim.Issuer, edPublic, mlPublic, claim.ValidFrom, claim.ValidUntil, now); err != nil {
+	if err := verifyClaimContext(env, "capability-delta", binding, issuer, claim.Issuer, edPublic, mlPublic, claim.ValidFrom, claim.ValidUntil, now); err != nil {
 		return nil, err
 	}
 	if claim.MemberID != memberID {

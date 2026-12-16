@@ -6,8 +6,8 @@ use ed25519_dalek::VerifyingKey;
 use prudent_core::{
     codec::{cose_sign1::Ed25519Envelope, CosePurpose},
     disaster::{
-        DisasterError, DisasterLogEntry, DisasterLogRecord, EntryType,
-        MAX_DISASTER_LOG_ENTRY_PAYLOAD, MAX_LOG_ENTRIES_PER_BATCH,
+        DisasterBinding, DisasterDeployment, DisasterError, DisasterLogEntry, DisasterLogRecord,
+        EntryType, MAX_DISASTER_LOG_ENTRY_PAYLOAD, MAX_LOG_ENTRIES_PER_BATCH,
     },
 };
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -39,6 +39,7 @@ struct RoundPin {
     round_id: [u8; 8],
     thumbprint: [u8; 32],
     key: VerifyingKey,
+    binding: Option<DisasterBinding>,
 }
 
 /// An append-only outage log shared by processes on a protected filesystem.
@@ -55,18 +56,32 @@ impl SqliteDisasterLog {
         root: TrustedRoot,
         round_id: [u8; 8],
     ) -> Result<(), DisasterIssuerError> {
-        let pin = RoundPin::new(root, round_id)?;
+        Self::initialize_pinned(path, RoundPin::new(root, round_id, None)?)
+    }
+
+    /// Provision a store for one independently configured deployment.
+    pub fn initialize_scoped(
+        path: &Path,
+        root: TrustedRoot,
+        round_id: [u8; 8],
+        deployment: DisasterDeployment,
+    ) -> Result<(), DisasterIssuerError> {
+        Self::initialize_pinned(path, RoundPin::new(root, round_id, Some(deployment))?)
+    }
+
+    fn initialize_pinned(path: &Path, pin: RoundPin) -> Result<(), DisasterIssuerError> {
         let (mut connection, file) = initialize_database(path)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(SCHEMA)?;
         tx.pragma_update(None, "application_id", APP_ID)?;
-        tx.pragma_update(None, "user_version", 1)?;
+        tx.pragma_update(None, "user_version", 2)?;
         tx.execute(
-            "INSERT INTO prudent_disaster_meta VALUES (1, ?1, ?2, ?3)",
+            "INSERT INTO prudent_disaster_meta VALUES (1, ?1, ?2, ?3, ?4)",
             params![
                 pin.root.site.as_str(),
                 pin.thumbprint.as_slice(),
-                pin.round_id.as_slice()
+                pin.round_id.as_slice(),
+                binding_bytes(pin.binding.as_ref()),
             ],
         )?;
         tx.commit()?;
@@ -82,24 +97,51 @@ impl SqliteDisasterLog {
         round_id: [u8; 8],
         floor: DisasterLogFloor,
     ) -> Result<Self, DisasterIssuerError> {
-        let pin = RoundPin::new(root, round_id)?;
+        Self::open_pinned(path, RoundPin::new(root, round_id, None)?, floor)
+    }
+
+    /// Authenticate a deployment-specific round and its retained exact prefix.
+    pub fn open_existing_scoped(
+        path: &Path,
+        root: TrustedRoot,
+        round_id: [u8; 8],
+        floor: DisasterLogFloor,
+        deployment: DisasterDeployment,
+    ) -> Result<Self, DisasterIssuerError> {
+        Self::open_pinned(
+            path,
+            RoundPin::new(root, round_id, Some(deployment))?,
+            floor,
+        )
+    }
+
+    fn open_pinned(
+        path: &Path,
+        pin: RoundPin,
+        floor: DisasterLogFloor,
+    ) -> Result<Self, DisasterIssuerError> {
         let mut connection = open_database(path)?;
         connection.busy_timeout(Duration::from_millis(250))?;
         durability(&connection)?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         validate_schema(&tx)?;
-        let (site, thumbprint, round) = tx.query_row(
-            "SELECT site, root_thumbprint, round_id FROM prudent_disaster_meta WHERE id = 1",
+        let (site, thumbprint, round, binding) = tx.query_row(
+            "SELECT site, root_thumbprint, round_id, deployment_binding FROM prudent_disaster_meta WHERE id = 1",
             [],
             |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     blob(row, 1, 32)?,
                     blob(row, 2, 8)?,
+                    blob(row, 3, 133)?,
                 ))
             },
         )?;
-        if site != pin.root.site.as_str() || thumbprint != pin.thumbprint || round != round_id {
+        if site != pin.root.site.as_str()
+            || thumbprint != pin.thumbprint
+            || round != pin.round_id
+            || binding != binding_bytes(pin.binding.as_ref())
+        {
             return Err(DisasterIssuerError::LogFormat);
         }
         let (_, fingerprint) = pin.read_round(&tx, floor)?;
@@ -126,10 +168,12 @@ impl SqliteDisasterLog {
         round_id: [u8; 8],
         authorization: &[u8],
         earliest_ms: u64,
+        binding: Option<&DisasterBinding>,
     ) -> Result<Ed25519Envelope, DisasterIssuerError> {
         if self.pin.root.site != root.site
             || self.pin.root.root_pubkeys != root.root_pubkeys
             || self.pin.round_id != round_id
+            || binding_bytes(self.pin.binding.as_ref()) != binding_bytes(binding)
         {
             return Err(DisasterIssuerError::LogFormat);
         }
@@ -222,19 +266,27 @@ impl DisasterLog for SqliteDisasterLog {
 }
 
 impl RoundPin {
-    fn new(root: TrustedRoot, round_id: [u8; 8]) -> Result<Self, DisasterIssuerError> {
-        let thumbprint = *root
+    fn new(
+        root: TrustedRoot,
+        round_id: [u8; 8],
+        deployment: Option<DisasterDeployment>,
+    ) -> Result<Self, DisasterIssuerError> {
+        let thumbprint = root
             .root_pubkeys
             .thumbprint()
-            .map_err(DisasterError::SubjectKeyset)?
-            .as_bytes();
+            .map_err(DisasterError::SubjectKeyset)?;
+        let binding = deployment.map(|policy| policy.bind(&root.site, thumbprint));
+        if let Some(binding) = &binding {
+            binding.check_round(round_id)?;
+        }
         let key = VerifyingKey::from_bytes(&root.root_pubkeys.ed25519)
             .map_err(|_| DisasterIssuerError::LogFormat)?;
         Ok(Self {
             root,
             round_id,
-            thumbprint,
+            thumbprint: *thumbprint.as_bytes(),
             key,
+            binding,
         })
     }
 
@@ -244,8 +296,12 @@ impl RoundPin {
         floor: DisasterLogFloor,
     ) -> Result<(RoundLog, DisasterLogFingerprint), DisasterIssuerError> {
         floor.validate()?;
-        let mut fingerprint =
-            DisasterLogFingerprint::new(&self.root.site, self.thumbprint, self.round_id);
+        let mut fingerprint = DisasterLogFingerprint::new(
+            &self.root.site,
+            self.thumbprint,
+            self.round_id,
+            self.binding.as_ref(),
+        );
         let mut state = RoundLog::default();
 
         let mut statement = conn.prepare(
@@ -283,7 +339,10 @@ impl RoundPin {
         }
         record
             .envelope()
-            .verify(CosePurpose::DisasterLogEntry, &self.key)
+            .verify(
+                DisasterBinding::context_for(self.binding.as_ref(), CosePurpose::DisasterLogEntry),
+                &self.key,
+            )
             .map_err(|source| DisasterError::LogEntrySigFailed {
                 at_seq: entry.seq,
                 source,
@@ -299,7 +358,12 @@ impl RoundPin {
             {
                 match entry.entry_type {
                     EntryType::Issuance => {
-                        verify_logged_issuance(entry, &self.root.site, &self.root.root_pubkeys)?;
+                        verify_logged_issuance(
+                            entry,
+                            &self.root.site,
+                            &self.root.root_pubkeys,
+                            self.binding.as_ref(),
+                        )?;
                     }
                     EntryType::RoundClose if entry.payload.is_empty() => {}
                     _ => return Err(DisasterIssuerError::LogFormat),
@@ -311,11 +375,15 @@ impl RoundPin {
     }
 }
 
+fn binding_bytes(binding: Option<&DisasterBinding>) -> &[u8] {
+    binding.map_or(&[], |scope| scope.as_bytes().as_slice())
+}
+
 fn validate_schema(conn: &Connection) -> Result<(), DisasterIssuerError> {
     let app: i64 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let integrity: String = conn.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
-    if app != APP_ID || version != 1 || integrity != "ok" {
+    if app != APP_ID || version != 2 || integrity != "ok" {
         return Err(DisasterIssuerError::LogFormat);
     }
     let mut statement =

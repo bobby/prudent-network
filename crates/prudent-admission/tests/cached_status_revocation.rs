@@ -26,7 +26,7 @@ use support::{World, LOG, NOW};
 const DELTA_URL: &str = "https://site2.example/delta-status";
 
 fn world() -> World {
-    let mut w = World::new(2);
+    let mut w = World::scoped(2);
     w.deltas.push(CapabilityDelta {
         delta_id: [0xD6; 16],
         vc_id_ref: w.vc.vc_id,
@@ -354,8 +354,13 @@ fn cached_rac_reads_a_revocation_committed_by_an_independent_sql_connection() {
         w.raw.clone(),
         StatusHistory::open_existing(&path, id, pins()).unwrap(),
     ));
-    let verifier = Verifier::new(vec![w.sites[0].root()], provider, w.cache.clone(), LOG);
+    let verifier = Verifier::new(vec![w.sites[0].root()], provider, w.cache.clone(), LOG)
+        .with_admission_audience(support::rac_audience());
     let (member, rac) = cached(&w, &verifier, &clock);
+    let disaster = verifier.for_disaster_mode();
+    assert!(disaster
+        .authenticate_member(&w.evidence, clock.decision())
+        .is_ok());
     let writer = SignedStatusProvider::new(
         w.raw.clone(),
         StatusHistory::open_existing(&path, id, pins()).unwrap(),
@@ -379,6 +384,21 @@ fn cached_rac_reads_a_revocation_committed_by_an_independent_sql_connection() {
         Err(VerifierError::KnownStatusRejected(
             StatusError::KnownRevoked(_)
         ))
+    ));
+    assert!(matches!(
+        disaster.authenticate_member(&w.evidence, clock.decision()),
+        Err(VerifierError::DeltaRevoked { .. })
+    ));
+    let reopened = Arc::new(SignedStatusProvider::new(
+        w.raw.clone(),
+        StatusHistory::open_existing(&path, id, pins()).unwrap(),
+    ));
+    let restored = Verifier::new(vec![w.sites[0].root()], reopened, w.cache.clone(), LOG)
+        .with_admission_audience(support::rac_audience())
+        .for_disaster_mode();
+    assert!(matches!(
+        restored.authenticate_member(&w.evidence, clock.decision()),
+        Err(VerifierError::DeltaRevoked { .. })
     ));
 }
 
@@ -426,7 +446,8 @@ fn controlled(w: &World, clock: &FixedClock) -> (Arc<ControlledSource>, Verifier
         source.clone(),
         w.cache.clone(),
         LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     (source, verifier)
 }
 
@@ -510,7 +531,8 @@ async fn async_rac_success_and_known_revocation_use_the_same_cached_context() {
         w.source.clone(),
         w.cache.clone(),
         LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     assert!(matches!(
         foreign
             .verify_rac_async(
@@ -596,7 +618,8 @@ fn full_authentication_rechecks_an_earlier_reference_after_a_later_fetch() {
         trigger: w.groups[0].status_list_ref.bucket_url.clone(),
         armed: AtomicBool::new(true),
     });
-    let verifier = Verifier::new(vec![w.sites[0].root()], source, w.cache.clone(), LOG);
+    let verifier = Verifier::new(vec![w.sites[0].root()], source, w.cache.clone(), LOG)
+        .with_admission_audience(support::rac_audience());
     let result = verifier.verify(VerifierInput {
         evidence: w.evidence.clone(),
         required_capability: Scope::admission("mesh.peer").unwrap(),

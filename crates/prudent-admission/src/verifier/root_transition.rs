@@ -138,8 +138,11 @@ impl VerifiedSiteRootTransition {
         self.predecessor_root == *root && self.log == log
     }
 
+    /// Validate both bounds and return the lower bound for the lineage floor.
     pub fn check_fresh(&self) -> Result<u64, DecisionTimeError> {
-        self.validity.check()
+        self.validity
+            .check_interval()
+            .map(prudent_core::clock::TimeInterval::earliest_ms)
     }
 }
 
@@ -158,7 +161,11 @@ pub fn verify_site_root_transition(
     {
         return Err(SiteRootTransitionError::PinnedState);
     }
-    if time.check_until(claim.valid_until_ms)? < claim.cutover_ms {
+    if time
+        .check_interval_until(claim.valid_until_ms)?
+        .earliest_ms()
+        < claim.cutover_ms
+    {
         return Err(SiteRootTransitionError::BeforeCutover);
     }
     if shares_signing_key(&state.root, &claim.successor_keys) {
@@ -220,9 +227,9 @@ pub fn verify_site_root_transition(
         state.log,
         &leaf,
         &proofs.successor.receipt.inclusion,
-        time.now_ms()? / 1000,
+        time.interval()?.earliest_ms() / 1000,
     )?;
-    let validity = DecisionValidity::new(time, claim.valid_until_ms.min(log_deadline))?;
+    let validity = DecisionValidity::new_interval(time, claim.valid_until_ms.min(log_deadline))?;
     Ok(VerifiedSiteRootTransition {
         claim,
         event_id,

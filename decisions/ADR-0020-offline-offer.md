@@ -1,5 +1,10 @@
 # ADR-0020 — Offline (QR-bound) Credential Offer (Phase 1B.3)
 
+The deployed profile in Admission §6.2 requires a configured audience and a
+logged Member VC. The scoped issue and redemption functions replace the
+initial function names below. ADR-0140 specifies the current durable
+redemption and interval-time boundary.
+
 > ADR-0139 supersedes the replay-cache and redemption procedure in this record.
 
 **Status:** Accepted

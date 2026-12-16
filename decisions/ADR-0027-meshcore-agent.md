@@ -156,3 +156,11 @@ After signing all per-recipient envelopes, the agent fills the local PSK array w
 - FIPS 203 — ML-KEM-768.
 - RFC 5869 — HKDF.
 - RFC 8439 — ChaCha20-Poly1305.
+
+
+The current envelope profile in [Admission §10.3](../ADMISSION.md#103-meshcore--reticulum-lora-edge)
+uses standard COSE with an explicit Site, group, recipient and rotation
+binding. The receiver requires the independently configured rotation and
+checks signed validity before recovering the PSK. The agent reports a new
+rotation only after staging all recipient envelopes. The historical signing
+input in this ADR is superseded by this profile and ADR-0090.

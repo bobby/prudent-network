@@ -49,9 +49,13 @@ func TestLockedLoggedStatusMutation(t *testing.T) {
 		}
 		return wire
 	}
-	binding := []byte(issuer)
-	item := loggedEnvelope{wire: sign(claim.Encode(), binding), opening: repeatedBytes32(0x31), log: log.ID, size: 1}
-	context, err := cose.ExternalAAD(statusMutationPurpose, binding)
+	catalogue := StatusCatalogueID(repeatedBytes32(0xC1))
+	binding, err := catalogue.bind(issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	item := loggedEnvelope{wire: sign(claim.Encode(), binding[:]), opening: repeatedBytes32(0x31), log: log.ID, size: 1}
+	context, err := cose.ExternalAAD(statusMutationPurpose, binding[:])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,39 +85,58 @@ func TestLockedLoggedStatusMutation(t *testing.T) {
 		return head.Receipt()
 	}
 	receipt := receiptAt(now)
-	if actual, err := VerifyLoggedStatusMutation(rust, issuer, keys, log, receipt, now); err != nil || actual != claim {
+	if actual, err := VerifyLoggedStatusMutation(rust, issuer, catalogue, keys, log, receipt, now); err != nil || actual != claim {
 		t.Fatalf("verify locked mutation: %v", err)
 	}
 	last := now + maxStatusMutationAgeMS
-	if _, err := VerifyLoggedStatusMutation(rust, issuer, keys, log, receiptAt(last), last); err != nil {
+	if _, err := VerifyLoggedStatusMutation(rust, issuer, catalogue, keys, log, receiptAt(last), last); err != nil {
 		t.Fatalf("valid last-millisecond mutation: %v", err)
 	}
-	if _, err := VerifyLoggedStatusMutation(rust, issuer, keys, log, receiptAt(last), last+1); !errors.Is(err, ErrTime) {
+	if _, err := VerifyLoggedStatusMutation(rust, issuer, catalogue, keys, log, receiptAt(last), last+1); !errors.Is(err, ErrTime) {
 		t.Fatalf("expired mutation: %v", err)
 	}
-	if _, err := VerifyLoggedStatusMutation(rust, issuer, keys, log, receipt, now-1); !errors.Is(err, ErrTime) {
+	if _, err := VerifyLoggedStatusMutation(rust, issuer, catalogue, keys, log, receipt, now-1); !errors.Is(err, ErrTime) {
 		t.Fatalf("future mutation: %v", err)
 	}
-	if _, err := VerifyLoggedStatusMutation(rust, "did:web:other.example", keys, log, receipt, now); err == nil {
+	if _, err := VerifyLoggedStatusMutation(rust, "did:web:other.example", catalogue, keys, log, receipt, now); err == nil {
 		t.Fatal("accepted a different Site sharing the issuer keys")
 	}
-	if _, err := VerifyLoggedStatusMutation(rust, issuer, keys, log, transparency.CheckpointReceipt{}, now); !errors.Is(err, ErrTime) {
+	if _, err := VerifyLoggedStatusMutation(rust, issuer, catalogue, keys, log, transparency.CheckpointReceipt{}, now); !errors.Is(err, ErrTime) {
 		t.Fatalf("accepted missing checkpoint: %v", err)
+	}
+	otherCatalogue := catalogue
+	otherCatalogue[31] ^= 1
+	if _, err := VerifyLoggedStatusMutation(rust, issuer, otherCatalogue, keys, log, receipt, now); err == nil {
+		t.Fatal("accepted a same-Site event from another catalogue")
+	}
+	otherBinding, err := otherCatalogue.bind(issuer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relabelled := item
+	relabelled.wire = sign(claim.Encode(), otherBinding[:])
+	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(relabelled), issuer, otherCatalogue, keys, log, receipt, now); !errors.Is(err, ErrCredentialReceipt) {
+		t.Fatalf("accepted a re-signed mutation with the original catalogue's receipt: %v", err)
+	}
+	legacy := item
+	legacy.wire = sign(claim.Encode(), []byte(issuer))
+	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(legacy), issuer, catalogue, keys, log, receipt, now); err == nil {
+		t.Fatal("accepted a mutation with a Site-only binding")
 	}
 	replacement := claim
 	replacement.Index++
 	altered := item
-	altered.wire = sign(replacement.Encode(), binding)
-	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, keys, log, receipt, now); !errors.Is(err, ErrCredentialReceipt) {
+	altered.wire = sign(replacement.Encode(), binding[:])
+	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, catalogue, keys, log, receipt, now); !errors.Is(err, ErrCredentialReceipt) {
 		t.Fatalf("accepted freshly signed replacement at the old receipt: %v", err)
 	}
 	replacement.Revoked = false
-	altered.wire = sign(replacement.Encode(), binding)
-	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, keys, log, receipt, now); !errors.Is(err, ErrClaim) {
+	altered.wire = sign(replacement.Encode(), binding[:])
+	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, catalogue, keys, log, receipt, now); !errors.Is(err, ErrClaim) {
 		t.Fatalf("accepted a signed clear-bit mutation: %v", err)
 	}
 	altered.wire = sign(claim.Encode(), nil)
-	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, keys, log, receipt, now); err == nil {
+	if _, err := VerifyLoggedStatusMutation(loggedFixtureBytes(altered), issuer, catalogue, keys, log, receipt, now); err == nil {
 		t.Fatal("accepted a mutation with empty Site context")
 	}
 }

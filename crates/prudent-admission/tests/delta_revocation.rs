@@ -23,7 +23,7 @@ const DELTA_ID: [u8; 16] = [0xD5; 16];
 const DELTA_URL: &str = "https://site2.example/delta-status";
 
 fn world(removal: bool) -> World {
-    let mut w = World::new(2);
+    let mut w = World::scoped(2);
     if !removal {
         w.vc.capabilities = ScopeSet::from_strings(["audit.read"]).unwrap();
     }
@@ -407,7 +407,8 @@ async fn async_verification_rechecks_delta_status_after_source_delay() {
         }),
         w.cache.clone(),
         LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     assert!(matches!(
         verifier.verify_async(input(&w, clock.decision())).await,
         Err(VerifierError::DeltaStatusBucket {

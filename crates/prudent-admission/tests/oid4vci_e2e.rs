@@ -25,7 +25,7 @@ use prudent_admission::verifier::{
 };
 use prudent_core::capability::{Scope, ScopeSet};
 use prudent_core::clock::FixedClock;
-use prudent_core::credentials::{DidUri, StatusListRef};
+use prudent_core::credentials::{AdmissionAudience, DidUri, StatusListRef};
 use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes, KeySetTyped, PubkeyThumbprint};
 use prudent_core::status_list::StatusListBucket;
 
@@ -37,6 +37,30 @@ const NOW_MS: u64 = 1_700_500_000_000;
 const VC_VALID_FROM: u64 = 1_700_000_000_000;
 const VC_VALID_UNTIL: u64 = 1_800_000_000_000;
 const LOG_BYTE: u8 = 0xAB;
+
+const ISSUER_BASE: &str = "https://test-issuer.example/";
+
+fn audience() -> AdmissionAudience {
+    AdmissionAudience::new([0x21; 32]).unwrap()
+}
+
+fn build_fixture_proof(
+    nonce: &str,
+    issuer: &DidUri,
+    device: PubkeyThumbprint,
+    signer: &ed25519_dalek::SigningKey,
+) -> prudent_admission::issuer::oid4vci::ProofOfPossession {
+    use prudent_core::oid4vci::{sign_proof_with_context, DeploymentProofBinding};
+    use sha2::{Digest, Sha256};
+
+    let binding =
+        DeploymentProofBinding::new(&audience(), &device, Sha256::digest(ISSUER_BASE).into());
+    let wire = sign_proof_with_context(nonce, issuer, binding.context(), signer).unwrap();
+    prudent_admission::issuer::oid4vci::ProofOfPossession {
+        proof_type: "cose_sign1_admission_vc".into(),
+        cose_sign1: B64URL.encode(wire),
+    }
+}
 
 fn decision_at(now_ms: u64) -> prudent_core::clock::DecisionTime {
     FixedClock::new(now_ms).decision()
@@ -77,6 +101,7 @@ fn fixture(site_seed: u8, member_seed: u8) -> Fixture {
     let rekor = Arc::new(MemoryContentLog::new(LogId([LOG_BYTE; 32])));
     let issuer = OID4VCIIssuerBuilder::new(
         issuer_did.clone(),
+        audience(),
         site_secrets,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -136,7 +161,11 @@ async fn full_flow_round_trip_with_no_pin() {
 
     // Step 3: wallet posts proof at /credential.
     let cred_req = wallet
-        .credential_request(&token_resp.c_nonce)
+        .credential_request_for_deployment(
+            &token_resp.c_nonce,
+            ISSUER_BASE.parse().unwrap(),
+            &audience(),
+        )
         .expect("wallet credential request");
     let issued = fx
         .issuer
@@ -207,7 +236,8 @@ async fn full_flow_round_trip_with_no_pin() {
         status as Arc<dyn StatusBucketProvider>,
         sth_cache as Arc<dyn STHCache>,
         log_id,
-    );
+    )
+    .with_admission_audience(audience());
     let req = Scope::admission("mesh.peer").unwrap();
     let (logged, verified) = wallet
         .verify_credential(
@@ -455,12 +485,12 @@ async fn rejects_wrong_credential_configuration_id() {
         .unwrap();
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id: "SomeOtherCredential".into(),
-        proof: prudent_admission::issuer::oid4vci::issuer::build_proof(
+        proof: build_fixture_proof(
             &token_resp.c_nonce,
             &fx.issuer_did,
+            fx.member_typed.thumbprint(),
             &fx.member_secrets.ed25519,
-        )
-        .expect("build test artifact"),
+        ),
         subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
             &fx.member_bytes,
         ),
@@ -515,12 +545,12 @@ async fn rejects_l15_thumbprint_mismatch() {
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
-        proof: prudent_admission::issuer::oid4vci::issuer::build_proof(
+        proof: build_fixture_proof(
             &token_resp.c_nonce,
             &fx.issuer_did,
+            other_member.0.thumbprint(),
             &other_member.1.ed25519, // signed with other_member, payload matches expected
-        )
-        .expect("build test artifact"),
+        ),
         subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
             &other_bytes, // wrong keys
         ),
@@ -569,12 +599,12 @@ async fn rejects_wrong_c_nonce_in_proof() {
         )
         .unwrap();
     // Build proof with a different c_nonce than the server cached.
-    let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+    let proof = build_fixture_proof(
         "totally-wrong-nonce",
         &fx.issuer_did,
+        fx.member_typed.thumbprint(),
         &fx.member_secrets.ed25519,
-    )
-    .expect("build test artifact");
+    );
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -629,12 +659,12 @@ async fn rejects_bad_proof_signature() {
     // Build proof with the correct c_nonce + DID but signed by a
     // DIFFERENT signing key than the one in subject_keys.
     let (_other_typed, other_secrets) = derive_keyset_from_seed([0xFE; 32]);
-    let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+    let proof = build_fixture_proof(
         &token_resp.c_nonce,
         &fx.issuer_did,
+        fx.member_typed.thumbprint(),
         &other_secrets.ed25519,
-    )
-    .expect("build test artifact");
+    );
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -780,12 +810,12 @@ async fn access_token_survives_failed_validation_for_retry() {
     assert!(matches!(err, OID4VCIError::UnsupportedProofType(_)));
     // Attempt 2: the SAME access token, now with a valid proof.
     // Must succeed — the bad attempt did NOT burn the token.
-    let good_proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+    let good_proof = build_fixture_proof(
         &token_resp.c_nonce,
         &fx.issuer_did,
+        fx.member_typed.thumbprint(),
         &fx.member_secrets.ed25519,
-    )
-    .expect("build test artifact");
+    );
     let good_cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -883,12 +913,12 @@ async fn rejects_cross_issuer_proof_transplant() {
         )
         .unwrap();
     // Build proof targeted at issuer A.
-    let proof_for_a = prudent_admission::issuer::oid4vci::issuer::build_proof(
+    let proof_for_a = build_fixture_proof(
         &token_a.c_nonce,
         &fx_a.issuer_did,
+        fx_a.member_typed.thumbprint(),
         &fx_a.member_secrets.ed25519,
-    )
-    .expect("build test artifact");
+    );
     // Try to redeem at B with B's access token but A's proof.
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
@@ -947,12 +977,12 @@ async fn rejects_expired_access_token_distinct_from_not_found() {
             decision_at(NOW_MS),
         )
         .unwrap();
-    let proof = prudent_admission::issuer::oid4vci::issuer::build_proof(
+    let proof = build_fixture_proof(
         &token_resp.c_nonce,
         &fx.issuer_did,
+        fx.member_typed.thumbprint(),
         &fx.member_secrets.ed25519,
-    )
-    .expect("build test artifact");
+    );
     let cred_req = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
@@ -1091,6 +1121,7 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
     let (_, sk) = derive_keyset_from_seed([0x10; 32]);
     fx.issuer = OID4VCIIssuerBuilder::new(
         fx.issuer_did.clone(),
+        audience(),
         sk,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -1124,12 +1155,12 @@ async fn log_failure_retries_same_content_without_consuming_allowance() {
     let request = prudent_admission::issuer::oid4vci::CredentialRequest {
         credential_configuration_id:
             prudent_admission::issuer::oid4vci::SUPPORTED_CREDENTIAL_CONFIGURATION_ID.into(),
-        proof: prudent_admission::issuer::oid4vci::issuer::build_proof(
+        proof: build_fixture_proof(
             &token.c_nonce,
             &fx.issuer_did,
+            fx.member_typed.thumbprint(),
             &fx.member_secrets.ed25519,
-        )
-        .expect("proof"),
+        ),
         subject_keys: prudent_admission::issuer::oid4vci::types::SubjectKeysWire::from_keyset_bytes(
             &fx.member_bytes,
         ),
@@ -1310,6 +1341,7 @@ async fn transparency_completion_requires_current_enrollment_time() {
         );
         let mut builder = OID4VCIIssuerBuilder::new(
             did.clone(),
+            audience(),
             site_keys,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
@@ -1344,7 +1376,11 @@ async fn transparency_completion_requires_current_enrollment_time() {
             )
             .expect("token");
         let request = enrollment
-            .credential_request(&token.c_nonce)
+            .credential_request_for_deployment(
+                &token.c_nonce,
+                ISSUER_BASE.parse().unwrap(),
+                &audience(),
+            )
             .expect("proof");
         let source: Arc<dyn Clock> = if guarded {
             Arc::new(
@@ -1415,6 +1451,7 @@ fn bounded_enrollment_state_preserves_offers_after_rejected_token_reservations()
     let tokens = Arc::new(InMemoryAccessTokenStore::with_capacity(1).unwrap());
     let issuer = OID4VCIIssuerBuilder::new(
         did,
+        audience(),
         site_keys,
         offers.clone(),
         tokens.clone(),
@@ -1543,6 +1580,7 @@ fn token_reservation_cannot_outlive_or_consume_the_expiring_offer() {
         let (member, _) = derive_keyset_from_seed([0x83; 32]);
         let issuer = OID4VCIIssuerBuilder::new(
             DidUri::new("did:web:test-issuer.example").unwrap(),
+            audience(),
             site_keys,
             offers.clone(),
             tokens.clone(),
@@ -1673,6 +1711,7 @@ async fn enrollment_respects_both_ends_of_authenticated_time() {
         });
         let issuer = OID4VCIIssuerBuilder::new(
             did.clone(),
+            audience(),
             site,
             Arc::new(InMemoryPreAuthCodeStore::new()),
             Arc::new(InMemoryAccessTokenStore::new()),
@@ -1709,7 +1748,13 @@ async fn enrollment_respects_both_ends_of_authenticated_time() {
         elapsed.set(12_200);
         let token = token().expect("offer is still available after the lower bound catches up");
         assert_eq!(token.expires_in, if should_issue { 3 } else { 1 });
-        let request = device.credential_request(&token.c_nonce).unwrap();
+        let request = device
+            .credential_request_for_deployment(
+                &token.c_nonce,
+                ISSUER_BASE.parse().unwrap(),
+                &audience(),
+            )
+            .unwrap();
         let redeem = || {
             issuer.handle_credential_request(
                 &token.access_token,

@@ -100,10 +100,15 @@ both list signatures, the expected network and the signed freshness window.
 Go reproduces the locked Rust bootstrap envelope byte for byte.
 [Bootstrap fixtures](../../spec/vectors/bootstrap/README.md)
 
-Rust and Go verify the signed DID document companion against exact document
-bytes and an independently supplied Site pin. The shared fixtures exercise
-the discovery service entry, malformed framing and changed signature context.
+Rust and Go verify the signed DID document companion against the current
+full Site root, Site identifier and independently approved document revision.
+The shared fixtures cover malformed framing and substituted contexts.
 [DID signature fixtures](../../spec/vectors/did-document-signature/README.md)
+
+Rust and Go reproduce the signed MeshCore PSK carrier and verify the
+configured Site, group, full recipient and rotation. The Go witness
+authenticates the encrypted carrier. The Rust receiver also recovers the
+key. [MeshCore PSK witness](../../spec/vectors/meshcore-psk/README.md)
 
 The X-Site trust discovery bundle has a closed, bounded container decoder.
 Go and Rust reproduce the shared empty and populated containers and reject
@@ -127,11 +132,10 @@ verifies proof of possession before using a membership result for a peer.
 
 
 The logged status-mutation witness independently regenerates the complete
-COSE Sign1 and private inclusion bundle. It verifies the expected Site
-binding even when two Sites share signing keys, the 24-hour event window,
-the monotonic revocation value, and inclusion against a pinned signed
-checkpoint. The feed consumer still owns per-Site sequencing, gap handling
-and bucket applicability.
+COSE Sign1 and private inclusion bundle. It verifies the expected Site and
+catalogue binding, the 24-hour event window, the monotonic revocation value,
+and inclusion against a pinned signed checkpoint. Consumers enforce sequence
+and gap handling per Site and catalogue and check bucket applicability.
 [Mutation fixture](../../spec/vectors/status-mutation/README.md)
 
 The Site root transition witness implements the bounded claim and proof bundle

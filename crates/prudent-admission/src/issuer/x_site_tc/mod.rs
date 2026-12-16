@@ -19,21 +19,15 @@
 //!   other (Rekor submission, federation publish).
 //! - [`error::XSiteTCIssueError`] — discriminated rejections (L11).
 //!
-//! # Scope (this sub-phase)
-//!
-//! - Issuer-side helper only. Push/pull chain discovery (the
-//!   transport that fetches an X-Site TC chain from a peer Site
-//!   via did:web service entries) lands in Phase 1D.3.
-//! - Signing input is the canonical
-//!   [`XSiteTC::encode_payload`](prudent_core::credentials::XSiteTC::encode_payload)
-//!   bytes directly (no L25 domain tag). See `issuer.rs` module docs
-//!   §"Signing input" for the L25 caveat — the cross-credential
-//!   domain-separation fix is tracked as an open issue in ADR-0031
-//!   and addressed via a coordinated wire-spec amendment that re-spins
-//!   MemberVC, XSiteTC, FederationGroup, and CapabilityDelta together.
+//! Deployment-scoped issuers use [`prepare_x_site_tc`] to bind the signature
+//! and its log request to one approved audience. The publisher uses
+//! [`encode_x_site_publication`] to produce the audience-scoped bundle that
+//! the discovery module fetches from the Site's DID service endpoint.
 
 pub mod error;
 pub mod issuer;
+mod publication;
 
 pub use error::XSiteTCIssueError;
-pub use issuer::{build_x_site_tc, SignedXSiteTC, XSiteTCIssuanceInput};
+pub use issuer::{build_x_site_tc, prepare_x_site_tc, SignedXSiteTC, XSiteTCIssuanceInput};
+pub use publication::{encode_x_site_publication, XSitePublicationError};

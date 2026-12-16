@@ -7,6 +7,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.nio.file.attribute.PosixFilePermissions
 import org.json.JSONObject
+import org.prudent.mobile.EnrollmentDeployment
+import uniffi.prudent_mobile.EnrollmentDeviceApproval
 import uniffi.prudent_mobile.EnrollmentPublicKeys
 import uniffi.prudent_mobile.EnrollmentSigner
 import uniffi.prudent_mobile.EnrollmentSite
@@ -16,7 +18,10 @@ import uniffi.prudent_mobile.EnrollmentWallet
 internal class WalletProfile(context: Context) {
     private val assets = context.applicationContext.assets
     private val directory = context.noBackupFilesDir.toPath()
-    private val state = directory.resolve("wallet")
+    val deployment = assets.open("deployment-id").use { EnrollmentDeployment(it.readBounded(32)) }
+    private val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
+    val statusMaxAgeMs = (metadata.get("status_max_age_ms") as Int).also { require(it in 1..86_400_000) }
+    private val state = directory.resolve(deployment.walletDirectoryName)
     private val credentials = WalletCredentialFiles(state)
 
     fun prepareFirstEnrollment() {
@@ -79,9 +84,17 @@ internal class WalletProfile(context: Context) {
 
     fun discardPending() = synchronized(enrollmentLock) { credentials.discardPending() }
 
+    fun recheckMembership(signer: EnrollmentSigner) = synchronized(enrollmentLock) {
+        check(!credentials.hasPending())
+        open().use { wallet -> wallet.recheckMembership(signer, credentials.readVerified()) }
+    }
+
     fun readCredential(signer: EnrollmentSigner): ByteArray = open().use { wallet ->
         checkedCredential(wallet, signer)
     }
+
+    fun approveDevice(action: EnrollmentDeviceApproval, signer: EnrollmentSigner, device: ByteArray, slot: UInt): ByteArray =
+        open().use { wallet -> wallet.approveDevice(action, signer, credentials.readVerified(), device, slot) }
 
     fun credentialMatches(wallet: EnrollmentWallet, signer: EnrollmentSigner): Boolean? {
         if (!credentials.hasVerified()) return null
@@ -95,12 +108,12 @@ internal class WalletProfile(context: Context) {
     }
 
     private fun site(): EnrollmentSite {
-        val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
         val historyId = metadata.getString("status_history_id")
         require(historyId.matches(Regex("[0-9a-f]{64}")))
         return EnrollmentSite(
             issuerDid = metadata.getString("issuer_did"),
             issuerUrl = metadata.getString("issuer_url"),
+            deploymentId = deployment.bytes(),
             issuerTlsRootDer = asset("issuer-tls-root.der", MAX_ROOT_BYTES),
             rootKeys = EnrollmentPublicKeys(
                 ed25519 = exactAsset("site-ed25519.pub", 32),
@@ -112,6 +125,7 @@ internal class WalletProfile(context: Context) {
             statusCatalogue = asset("status-catalogue.cbor", 8 * 1024 * 1024),
             statusTlsRootDer = asset("status-tls-root.der", MAX_ROOT_BYTES),
             statusHistoryId = ByteArray(32) { index -> historyId.substring(index * 2, index * 2 + 2).toInt(16).toByte() },
+            statusMaxAgeMs = statusMaxAgeMs.toULong(),
             logOrigin = metadata.getString("log_origin"),
             logVerifierKey = metadata.getString("log_verifier_key"),
             logTilesUrl = metadata.getString("log_tiles_url"),

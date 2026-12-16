@@ -10,6 +10,14 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/octet-stream" />
+                <!-- Android may classify Mobile Nebula device.pub as a Publisher document. -->
+                <data android:mimeType="application/x-mspublisher" />
+                <data android:mimeType="application/vnd.ms-publisher" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

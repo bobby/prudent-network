@@ -16,10 +16,10 @@ use prudent_admission::{
 };
 use prudent_core::{
     capability::ScopeSet,
-    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CosePurpose},
+    codec::{cose::HybridEnvelope44, cose_sign1::Ed25519Envelope, CoseContext, CosePurpose},
     credentials::{
-        CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest, MemberVC, StatusListRef,
-        XSiteTC,
+        AdmissionAudience, CapabilityDelta, DidUri, FederationGroup, MemberCredentialDigest,
+        MemberVC, StatusListRef, XSiteTC,
     },
     identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
     reaffirmation::{ReAffirmChallenge, ReAffirmProof, ReAffirmRequest},
@@ -86,6 +86,7 @@ impl StatusBucketProvider for Source {
     }
 }
 pub struct World {
+    audience: Option<AdmissionAudience>,
     pub sites: Vec<Party>,
     pub member: Party,
     pub vc: MemberVC,
@@ -103,10 +104,31 @@ impl World {
     pub fn new(hops: usize) -> Self {
         Self::at(hops, NOW)
     }
+    pub fn scoped(hops: usize) -> Self {
+        Self::scoped_at(hops, NOW)
+    }
+
+    pub fn scoped_at(hops: usize, now: u64) -> Self {
+        Self::with_scoped_root(hops, now, 0x11)
+    }
+
+    pub fn with_scoped_root(hops: usize, now: u64, root_seed: u8) -> Self {
+        Self::with_root_policy(hops, now, root_seed, Some(rac_audience()))
+    }
+
     pub fn at(hops: usize, now: u64) -> Self {
         Self::with_root_seed(hops, now, 0x11)
     }
     pub fn with_root_seed(hops: usize, now: u64, root_seed: u8) -> Self {
+        Self::with_root_policy(hops, now, root_seed, None)
+    }
+
+    fn with_root_policy(
+        hops: usize,
+        now: u64,
+        root_seed: u8,
+        audience: Option<AdmissionAudience>,
+    ) -> Self {
         assert!(hops <= 2);
         let sites: Vec<_> = (0..=hops)
             .map(|i| {
@@ -180,14 +202,23 @@ impl World {
         });
         let cache = Arc::new(MemorySTHCache::new());
         let verifier = Verifier::new(vec![sites[0].root()], source.clone(), cache.clone(), LOG);
+        let verifier = match audience {
+            Some(audience) => verifier.with_admission_audience(audience),
+            None => verifier,
+        };
         let log = MemoryContentLog::new(LOG);
         let envelope = Self::anchor(
             &log,
             &sites[hops],
             vc.encode_payload(),
-            CosePurpose::MemberVc,
+            audience
+                .as_ref()
+                .map_or(CoseContext::new(CosePurpose::MemberVc), |value| {
+                    value.context(CosePurpose::MemberVc)
+                }),
         );
         let mut world = Self {
+            audience,
             sites,
             member,
             vc,
@@ -211,18 +242,19 @@ impl World {
         world.publish(now);
         world
     }
-    fn anchor(
+    fn anchor<'a>(
         log: &MemoryContentLog,
         site: &Party,
         payload: Vec<u8>,
-        purpose: CosePurpose,
+        context: impl Into<CoseContext<'a>>,
     ) -> LoggedEnvelope44 {
+        let context = context.into();
         let envelope =
-            HybridEnvelope44::sign(payload, purpose, &site.secret.ed25519, &site.secret.mldsa)
+            HybridEnvelope44::sign(payload, context, &site.secret.ed25519, &site.secret.mldsa)
                 .unwrap();
         let opening = CommitmentOpening::new([0x71; 32]);
         let encoded = envelope.encode().unwrap();
-        let binding = LogBinding::new(&encoded, purpose, &site.keys, &LOG.0, &opening).unwrap();
+        let binding = LogBinding::new(&encoded, context, &site.keys, &LOG.0, &opening).unwrap();
         let req = AnchorRequest::prepare(&binding, AnchorEntropy::new([0x72; 32])).unwrap();
         let receipt = log.submit(&req, 0).now_or_never().unwrap().unwrap();
         LoggedEnvelope44 {
@@ -232,12 +264,20 @@ impl World {
         }
     }
     pub fn publish(&mut self, now: u64) {
+        let audience = self.audience;
+        self.publish_for_audience(now, audience.as_ref());
+    }
+
+    pub fn publish_for_audience(&mut self, now: u64, audience: Option<&AdmissionAudience>) {
+        self.audience = audience.copied();
+        let context =
+            |purpose| audience.map_or(CoseContext::new(purpose), |value| value.context(purpose));
         let home = self.sites.len() - 1;
         self.evidence = MembershipEvidence::new(Self::anchor(
             &self.log,
             &self.sites[home],
             self.vc.encode_payload(),
-            CosePurpose::MemberVc,
+            context(CosePurpose::MemberVc),
         ));
         self.evidence.chain = self
             .tcs
@@ -248,7 +288,7 @@ impl World {
                     &self.log,
                     &self.sites[i],
                     tc.encode_payload(),
-                    CosePurpose::XSiteTrust,
+                    context(CosePurpose::XSiteTrust),
                 ))
             })
             .collect();
@@ -260,7 +300,7 @@ impl World {
                     &self.log,
                     &self.sites[0],
                     g.encode_payload(),
-                    CosePurpose::FederationGroup,
+                    context(CosePurpose::FederationGroup),
                 )
             })
             .collect();
@@ -272,7 +312,7 @@ impl World {
                     &self.log,
                     &self.sites[home],
                     d.encode_payload(),
-                    CosePurpose::CapabilityDelta,
+                    context(CosePurpose::CapabilityDelta),
                 )
             })
             .collect();
@@ -300,6 +340,9 @@ impl World {
             cache.clone(),
             LOG,
         );
+        if let Some(audience) = self.audience {
+            self.verifier = self.verifier.with_admission_audience(audience);
+        }
         self.cache = cache;
     }
 
@@ -411,17 +454,22 @@ impl World {
             .unwrap()
     }
     pub fn proof(&self, envelope: &Ed25519Envelope, now: u64) -> ReAffirmProof {
-        ReAffirmProof::from_challenge(
+        ReAffirmProof::from_challenge_for_audience(
             envelope,
             &self.sites[0].did,
             &self.sites[0].secret.ed25519.verifying_key(),
             &self.evidence.envelope.envelope,
             &self.member.secret.ed25519,
             now,
+            self.audience.as_ref().unwrap(),
         )
         .unwrap()
     }
     pub fn decode_challenge(envelope: &Ed25519Envelope) -> ReAffirmChallenge {
         ReAffirmChallenge::decode_from_envelope(envelope).unwrap()
     }
+}
+
+pub fn rac_audience() -> AdmissionAudience {
+    AdmissionAudience::new([0x31; 32]).unwrap()
 }

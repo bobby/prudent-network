@@ -51,12 +51,14 @@ esac
 : "${ANDROID_SDK_ROOT:?Set ANDROID_SDK_ROOT to an installed Android SDK}"
 : "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to an installed Android NDK}"
 : "${KOTLIN_HOME:?Set KOTLIN_HOME to a Kotlin compiler distribution}"
+: "${PRUDENT_ANDROID_R8_JAR:?Set PRUDENT_ANDROID_R8_JAR to the pinned R8 8.13.19 jar}"
 : "${JNA_ANDROID_AAR:?Set JNA_ANDROID_AAR to the local JNA Android AAR}"
 
 sdk=$(realpath "$ANDROID_SDK_ROOT")
 ndk=$(realpath "$ANDROID_NDK_HOME")
 kotlin=$(realpath "$KOTLIN_HOME")
 jna=$(realpath "$JNA_ANDROID_AAR")
+r8=$(realpath "$PRUDENT_ANDROID_R8_JAR")
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(git -C "$source_dir" rev-parse --show-toplevel)
 package_dir="$source_dir/$mode"
@@ -66,10 +68,17 @@ toolchain_bin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
 linker="$toolchain_bin/${target}26-clang"
 compiler_target=${target//-/_}
 
-for file in "$android_jar" "$linker" "$build_tools/aapt2" "$build_tools/d8" \
+for file in "$android_jar" "$linker" "$build_tools/aapt2" "$r8" \
     "$build_tools/zipalign" "$build_tools/apksigner" "$kotlin/bin/kotlinc" "$jna"; do
     [[ -f "$file" ]] || { printf 'Missing build input %s\n' "$file" >&2; exit 1; }
 done
+
+# Build Tools 35 ships a D8 that cannot read Kotlin 2.3 metadata.
+r8_sha256=7712edbae6a71f35937ffc1bd5f4c202919ef2a5e58d3c3544015a868a3cf457
+if [[ $(sha256sum < "$r8") != "$r8_sha256  -" ]]; then
+    printf '%s\n' 'Expected the approved R8 8.13.19 jar. Check PRUDENT_ANDROID_R8_JAR.' >&2
+    exit 1
+fi
 
 mkdir -- "$3"
 out=$(realpath "$3")
@@ -107,9 +116,10 @@ unzip -p "$jna" "jni/$abi/libjnidispatch.so" > "$stage/dex/lib/$abi/libjnidispat
 "$kotlin/bin/kotlinc" -Werror -jvm-target 1.8 -classpath "$android_jar:$stage/jna.jar" \
     "$stage/generated/uniffi/prudent_mobile/prudent_mobile.kt" \
     "$source_dir/EnrollmentIdentityStore.kt" "$source_dir/WalletCredentialFiles.kt" \
-    "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
+    "$source_dir/DeviceApprovalFields.kt" "$package_dir/$kotlin_source" "${kotlin_support[@]}" \
     -d "$stage/app.jar"
-"$build_tools/d8" --min-api 26 --lib "$android_jar" --output "$stage/dex" \
+java -cp "$r8" com.android.tools.r8.D8 --map-diagnostics warning error \
+    --min-api 26 --lib "$android_jar" --output "$stage/dex" \
     "$stage/app.jar" "$stage/jna.jar" "$kotlin/lib/kotlin-stdlib.jar"
 "$build_tools/aapt2" link --manifest "$package_dir/AndroidManifest.xml" -I "$android_jar" \
     "${asset_args[@]}" -o "$stage/unsigned.apk"

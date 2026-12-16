@@ -357,7 +357,7 @@ StatusMutation = {
 }
 ```
 
-Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. Each signed mutation is content-committed to Rekor per §3.4, with a private `logged_sign1` bundle delivered to authorized subscribers. A public log observer sees blinded evidence rather than member/status plaintext. Status-mutation COSE external AAD MUST bind the expected issuer Site DID as its UTF-8 binding bytes, so Sites sharing keys cannot replay each other's events. Empty or different Site bindings are rejected. Single-signature authorization is bounded to 24 hours from the signed timestamp; reject future/stale events and attempts to clear a revoked bit. Consumers still enforce per-issuer sequence and gap handling; log inclusion does not establish those policies.
+Consumers SHOULD subscribe to the feed when available; absence falls back to periodic polling of the active bucket. Each signed mutation is content-committed to Rekor per §3.4, with a private `logged_sign1` bundle delivered to authorized subscribers. A public log observer sees blinded evidence rather than member/status plaintext. The signature and its log commitment both use the status catalogue binding from §8.1. Subscribers check the expected Site and catalogue, then apply the event only to a bucket and index from a reference authorized in that catalogue. Single-signature authorization is bounded to 24 hours from the signed timestamp; reject future/stale events and attempts to clear a revoked bit. Consumers still enforce sequence and gap handling per Site and catalogue; log inclusion does not establish those policies.
 
 ## 4. Cryptography
 
@@ -564,22 +564,30 @@ OfflineCredentialOffer = {
   "v": 1,
   "type": "offline_credential_offer",
   "issuer_did": "did:web:site.example",
-  "credential": <pre-issued Member VC envelope bytes>,
+  "credential": <pre-issued logged Member VC carrier bytes>,
   "offer_id": <16-byte UUIDv7>,
   "expires_at": <epoch ms>
 }
 ```
 
-The receiver rejects an offer when `now > expires_at`. After checking the
-expected issuer and verifying the delivery signature, it atomically records
-the pair `(issuer_did, offer_id)` and returns the embedded credential for
-normal admission verification. The store permits only one successful
-redemption for that pair. Receivers that require this guarantee across
-processes or restart share a durable store with atomic claims. On a single
-host, the SDK's SQLite replay cache can supply that store under the
-`durable-status` feature. See ADR-0139 and ADR-0140.
+Use the full configured Admission audience as the COSE external binding.
+Before recording redemption, the receiver MUST authenticate the delivery
+signature, the logged Member VC for the same issuing Site and audience, and
+the full expected device thumbprint. Verify the credential against retained
+status and checkpoint policy. The receiver checks that its trusted time
+interval ends strictly before the offer and membership deadlines immediately
+before and after recording redemption.
 
-The offline path requires the member's public keys to be known to the Site in advance (e.g., enrolled at first contact with a delayed VC issuance, or generated jointly during an in-person onboarding ceremony).
+The store atomically records `(issuer_did, offer_id)` and allows one
+successful redemption for that pair. A decision that expires after commit
+leaves the offer claimed. The Site allocates offer IDs uniquely across its
+deployments. Receivers that require single use across processes or restart
+share a durable store with atomic claims. On one host the SDK's SQLite
+replay cache can supply that store under the `durable-status` feature.
+See ADR-0139 and ADR-0140.
+
+The Site must know the witnessed device's full public keys before issuing
+the credential. Each device generates and retains its own private keys.
 
 ### 6.3 Member key generation requirements
 
@@ -610,7 +618,10 @@ this package; the compact messages below identify it without repeating it.
 A raw key registration, signature-only chain walk or optional revocation check
 is insufficient. Caller-selected evidence does not establish completeness of
 an issuer's Delta feed; authoritative feed/publication policy remains required
-by §11 and the production-source gates.
+by §11 and the production-source gates. Issuer, client and receiver require
+an independently configured Admission audience. The Site verifies membership
+under that policy. The challenge and RAC each authenticate the full 32-byte
+Admission audience as their COSE external binding.
 
 `credential_digest` is:
 
@@ -656,7 +667,7 @@ bucket (ADR-0101), further bounded by consumed checkpoint freshness (ADR-0103).
 This includes local freshness constraints, not just signed credential expiry.
 `valid_until` is the
 minimum of that ceiling and five minutes after issuance. The client verifies
-the expected Site DID and pinned COSE key/purpose, exact credential/subject key,
+the expected Site DID, pinned COSE key, purpose and audience, exact credential/subject key,
 and bounded time interval before signing. It must not sign an arbitrary
 unverified challenge supplied by a peer.
 
@@ -670,12 +681,12 @@ reaffirm_proof = {
 ```
 
 The raw Ed25519 member proof directly signs
-`b"prudent-rac-proof-v2\0"` followed by a **u32 big-endian length before every
+`b"prudent-rac-proof-v3\0"` followed by a **u32 big-endian length before every
 field**, in this exact order: challenge ID, nonce, Site timestamp, challenge
-expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes). All
+expiry, authority expiry, VC ID, credential digest, Site DID UTF-8 bytes and the pinned Site Ed25519 public key (32 bytes), and the full Admission audience (32 bytes). All
 three times are eight-byte big-endian values. The issuer reconstructs the
 challenge from immutable cached state; redundant nonce/time/VC echoes are
-removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input` ([ADR-0144](decisions/ADR-0144-rac-member-signing-input.md), L25).
+removed. The Site key is selected from the verified challenge pin, not from untrusted proof data; this prevents in-flight consent from transferring between keys for one Site DID. The shared signer/verifier helper is `proof_signing_input_with_audience` ([ADR-0144](decisions/ADR-0144-rac-member-signing-input.md), L25).
 
 On a valid proof the issuer returns `COSE_Sign1` under purpose `reaffirmation`,
 with this eight-field payload:
@@ -773,7 +784,7 @@ operation policy and verification requirements.
 
 ### 8.1 Pre-distributed status snapshots
 
-Each Site publishes a daily-signed snapshot of every current status list bucket:
+Each Site publishes a daily-signed snapshot of every current status list bucket in the selected catalogue:
 
 ```
 StatusSnapshot = {
@@ -790,10 +801,31 @@ StatusSnapshot = {
 }
 ```
 
-The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot` and
-empty external binding. The receiver checks the configured Site key and issuer
-DID. Each bucket number occurs once at most. Admission still checks the signed
-bucket and current bounded time.
+The Site wraps this payload in COSE_Sign1 with purpose `status-snapshot`.
+The 64-byte external binding is SHA-256 of the pinned Site DID's UTF-8 bytes,
+followed by the independently provisioned nonzero 32-byte status catalogue ID.
+The receiver checks the configured Site key, catalogue binding and issuer DID.
+Reusing a catalogue across deployments is an explicit operator decision and
+means the bucket and sequence namespace is shared in full. Use different
+catalogue IDs for independently maintained bucket or sequence namespaces.
+Each bucket number occurs once at most. Admission still checks the applicable
+signed bucket, an authorized status reference and current bounded time.
+
+An explicit mesh transition to a cached verifier retains the approved
+Admission audience, trust anchors, Site-root lineage and checkpoint log pin.
+The cached verifier must enforce the live status age limit or a stricter one.
+The endpoint uses the ordinary peer scope in both modes. A mismatched fallback
+is rejected before the endpoint or the runner enters Disaster Mode.
+
+During mesh Disaster Mode, the same authenticated status history supplies
+current buckets and retained withdrawals without fetching from a publisher.
+Each decision requires a local observation for every applicable reference.
+A later authenticated withdrawal in that history applies to new decisions
+even when the verifier entered Disaster Mode before the withdrawal arrived. The explicit
+disaster lookup checks the exact receipt against the current authenticated
+checkpoint head and retained ancestry. It measures the disaster freshness
+window from the original observation and leaves ordinary checkpoint freshness
+policy in force for other verifiers.
 
 The target outage policy lets edge devices cache authenticated snapshots for a
 bounded, explicitly authorized partition window of at most 30 days. This remains
@@ -908,6 +940,15 @@ DisasterBatch = {
 
 The complete batch is hybrid-signed using `DisasterBatch` COSE purpose/context, committed and submitted as a private `hashedrekord` 0.0.2 entry per §3.4, and carried in a detached logged bundle. Authorized auditors receive the private batch and opening and validate the original entry signatures and the hash chain. A batch starts with one open record and ends with one close record, both with empty payloads. The timestamps must be nondecreasing. Each intervening entry must contain a canonical, Site-countersigned authorization with a unique issuance ID, the same Site and round, and a record timestamp within the authorization window. Officer changes require a separate round until roster history can be authenticated. Audit inclusion leaves credential validity and issuance authority subject to the original authorization checks. No custom Rekor entry type or publicly disclosed membership batch is used. A retroactively-rejected issuance (e.g., the federation revokes recognition of disaster-issued credentials) is handled via normal X-Site TC revocation, not via batch repudiation.
 
+A provisioned deployment pins the Admission audience, network GID, current
+Site root and SHA-256 of the canonical officer roster independently of any
+presented evidence. Its round records, inline authorization and logged batch
+use the binding in [the scoped identity profile](docs/scoped-identity-wire.md#deployment-scoped-disaster-issuance).
+The Site publishes a Site-signed roster. Every deployment-scoped authorization
+grants exactly `mesh.peer` within that deployment. A roster or authority change
+requires a fresh round. A verifier configured with an Admission audience
+requires the scoped profile for both direct and recovered authorization.
+
 An auditor reconciling against retained records pins the expected Site,
 round, and nonempty prefix fingerprint. A validly logged competing history
 fails reconciliation if its original signed records differ within that
@@ -1014,7 +1055,21 @@ may be nested, counting the document itself. The first service entry of a
 requested type supplies the endpoint. The caller establishes authority for
 keys and endpoints separately.
 
-**Document signing.** For host-only `did:web` identifiers, Prudent fetches the document directly from the requested host over HTTPS and rejects redirects. The resolver enforces a 64 KiB body limit while receiving the response and checks the document's `id` before caching. Additionally, the Site SHOULD publish a `did.json.sig` companion file containing a COSE_Sign1 over the canonical-JSON DID Document, signed by the current root key, for offline / cached verification. The companion uses the strict COSE profile with purpose `did-document` and empty external binding. Its embedded payload must exactly equal the provisioned or fetched body bytes. The signature verifier limits the companion to 96 KiB. The offline verifier supplies the independently trusted Ed25519 Site root and selects the intended Site and an acceptable document revision.
+**Document signing.** For host-only `did:web` identifiers, Prudent fetches the
+document directly from the requested host over HTTPS and rejects redirects.
+The resolver enforces a 64 KiB body limit while receiving the response and
+checks the document's `id` before caching. Sites may publish a `did.json.sig`
+companion to authenticate a provisioned revision during offline verification.
+The companion uses COSE_Sign1 with purpose `did-document`. Its 64-byte
+external binding is SHA-256 of the configured `did:web` identifier's UTF-8
+bytes followed by the current Site root's full four-key thumbprint. Prudent
+derives the canonical HTTPS origin from that Site identifier. The current
+Site root signs the exact JSON bytes using its Ed25519 key. The offline
+verifier enforces the 64 KiB body and 96 KiB companion limits, verifies the
+signature and document ID against its independently pinned Site and root, and
+requires SHA-256 of the exact body to match the revision provisioned through
+trusted local state. A valid document can supply discovery metadata. Admission
+and Site authority changes still require their respective verification.
 
 **DisasterOfficerSet wire format:**
 
@@ -1105,10 +1160,22 @@ Each LoRa group is a single trust domain identified by a rotating group PSK. The
 
 **Honest limitation.** Neither MeshCore nor Reticulum has first-class post-quantum primitives in 2026. The LoRa segment inherits whatever those protocols provide.
 
-The implemented adapter emits encrypted per-recipient PSK envelopes. It does
-not acknowledge their delivery or activation at radios. A native Reticulum
-integration, key-sharing limits, old-key cutoff, partition/restart recovery and
-effective removal still require explicit consumer profiles and tests (#72/#79).
+The adapter emits encrypted per-recipient PSK envelopes. Each successful
+rotation reports one random 32-byte rotation ID shared by its envelopes.
+Provision the currently approved ID at the receiver through the local
+operator's authenticated control path, independently of any presented
+envelope. The COSE external binding covers SHA-256 of the expected Site DID,
+the 16-byte group ID, the recipient's full four-key thumbprint, and the
+approved rotation ID, in that order. The receiver checks the pinned Site
+signing key, this external binding, the canonical signed fields and both
+bounds of the current decision interval before recovering a key. Each
+envelope's interval is at most 24 hours and its expiry cannot exceed the
+projected member authorization deadline.
+
+The receiver API returns recovered key material for the independently approved
+rotation. A radio integration, delivery confirmation, old-key cutoff,
+durable recovery of the operator's rotation pin and effective removal still
+require consumer implementation and testing (#72/#79).
 
 ### 10.4 Tor v3 onion services
 
@@ -1188,6 +1255,10 @@ Composition remains `(base ∪ added) ∖ removed` in Delta validity order, foll
 by the chain-tail authority ceiling and finally the Federation Group ceiling.
 This does not discover omitted restrictive Deltas: an authoritative complete
 Delta feed and operation-specific policy remain #14/#63/#72 requirements.
+For witnessed Nebula projection, [ADR-0168](decisions/ADR-0168-nebula-delta-set.md)
+specifies independently provisioned complete sets, including explicitly
+empty sets. The issuer remains responsible for approval currency and
+withdrawal on later restrictive changes.
 
 ## 12. Wire formats and conformance
 

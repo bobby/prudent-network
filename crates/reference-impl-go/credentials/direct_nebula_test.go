@@ -26,22 +26,40 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, _, issuer := fixtureKeys(t, 0x96)
+	issuerEd, issuerML, issuer := fixtureKeys(t, 0x96)
 	memberEd, memberML, memberKeys := fixtureKeys(t, 0x94)
-	artifacts, log, receipt := signedLoggedTestArtifacts(t, nebulaWitnessTime,
-		[]loggedTestArtifact{{presentation.Member, "member-vc", issuer}})
-	if len(artifacts) != 1 {
-		t.Fatal("expected one direct enrollment artifact")
-	}
-	member := loggedFixtureBytes(artifacts[0])
-	verifier, err := NewMembershipVerifier(map[string]KeySet{nebulaWitnessIssuer: issuer}, log)
-	if err != nil {
-		t.Fatal(err)
-	}
 	witness := DirectNebulaWitness{
 		Issuer:          nebulaWitnessIssuer,
 		WitnessedDevice: memberKeys.Thumbprint(), RequiredScope: "mesh.peer",
 		Deployment: repeatedBytes32(0x31),
+	}
+	original, err := decodeLoggedHybrid44(presentation.Member, maxCarrierCredential)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrolled, err := cose.Sign(cose.Hybrid44, original.envelope.Payload, "member-vc", witness.Deployment[:], issuerEd, issuerML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original.wire, err = enrolled.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifacts, log, receipt, _, _ := signedLoggedTestCorpusBinding(t, nebulaWitnessTime,
+		[]loggedTestArtifact{{loggedFixtureBytes(original), "member-vc", issuer}}, witness.Deployment[:])
+	member := loggedFixtureBytes(artifacts[0])
+	witness.DeltaSet = NebulaDeltaSet{IssuedAtMS: nebulaWitnessTime, ValidUntilMS: nebulaWitnessTime + 2000}
+	witness.ExpectedDeltaFingerprint, err = witness.DeltaSet.Fingerprint(witness.Deployment, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := NewMembershipVerifier(map[string]KeySet{nebulaWitnessIssuer: issuer}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err = verifier.WithAdmissionAudience(witness.Deployment)
+	if err != nil {
+		t.Fatal(err)
 	}
 	host := repeatedBytes32(0x32)
 	binding := nebulaHostBinding(witness.Deployment, memberKeys)
@@ -70,6 +88,23 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil || got != host {
 		t.Fatalf("authorized host differs from the exported key: %x, %v", got, err)
 	}
+	bounded := witness
+	bounded.MaxAuthorityAgeMS = 1000
+	if _, err := decide(bounded, clear, nebulaWitnessTime); !errors.Is(err, ErrTime) {
+		t.Fatalf("expected status age cutoff: %v", err)
+	}
+	bounded.MaxAuthorityAgeMS++
+	if _, err := decide(bounded, clear, nebulaWitnessTime); err != nil {
+		t.Fatalf("status still current: %v", err)
+	}
+	bounded.DeltaSet.IssuedAtMS -= bounded.MaxAuthorityAgeMS
+	bounded.ExpectedDeltaFingerprint, err = bounded.DeltaSet.Fingerprint(bounded.Deployment, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decide(bounded, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) {
+		t.Fatalf("expected Delta approval age cutoff: %v", err)
+	}
 	revoked := directEnrollmentStatus(t, 0x96, 0x40, "https://d.example/status/0.cbor", 0, &clear)
 	wrongKey := directEnrollmentStatus(t, 0x50, 0, "https://d.example/status/0.cbor", 0, nil)
 	wrongBucket := directEnrollmentStatus(t, 0x96, 0, "https://d.example/status/0.cbor", 1, nil)
@@ -93,6 +128,16 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 		})
 	}
 
+	for _, at := range []uint64{nebulaWitnessTime - 1, witness.DeltaSet.ValidUntilMS} {
+		if _, err := decide(witness, clear, at); !errors.Is(err, ErrDirectNebulaWitness) {
+			t.Fatalf("accepted time outside the issuer interval: %v", err)
+		}
+	}
+	missing := witness
+	missing.ExpectedDeltaFingerprint = [32]byte{}
+	if _, err := decide(missing, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) {
+		t.Fatalf("missing empty set approval: %v", err)
+	}
 	wrongWitness := witness
 	wrongWitness.WitnessedDevice[31] ^= 1
 	if got, err := decide(wrongWitness, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) || got != ([32]byte{}) {

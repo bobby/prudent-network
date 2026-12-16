@@ -46,3 +46,8 @@ ed25519_envelope = [
   payload: cose_payload,
   signature: ed25519_signature
 ]
+
+; did-document COSE_Sign1 external binding (64 bytes)
+; SHA-256(UTF-8(configured host-only Site DID)) || current full Site root thumbprint.
+; The payload holds the exact JSON body bytes. An offline verifier also pins
+; SHA-256 of the accepted body revision in separately authenticated state.

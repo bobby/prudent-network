@@ -9,6 +9,7 @@ import (
 	"slices"
 
 	"github.com/bobby/prudent-network/crates/reference-impl-go/internal/protectedfile"
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 )
 
@@ -235,15 +236,25 @@ func NewMembershipVerifierFromSiteRootLineage(lineage *SiteRootLineage, floor Si
 	return verifier, nil
 }
 
-// VerifyAndCommit checks the exact expected lineage under its write lock and
-// authenticates the receipt against the independently retained checkpoint
-// floor. clock supplies trusted milliseconds and is checked again before
-// persistence. A competing valid successor quarantines the lineage. If a
-// concurrent writer changes the floor, retry only with its independently
-// retained result so competing bundles are checked against the new state.
+// VerifyAndCommit accepts a trusted point clock as a zero-width interval.
 func (s *SiteRootLineage) VerifyAndCommit(expected SiteRootLineageFloor, wire []byte,
 	checkpoints *transparency.CheckpointStore, checkpointFloor transparency.CheckpointFloor,
 	clock func() (uint64, error)) (SiteRootCommitOutcome, SiteRootLineageFloor, error) {
+	if clock == nil {
+		return 0, SiteRootLineageFloor{}, ErrSiteRootLineage
+	}
+	return s.VerifyAndCommitWithTime(expected, wire, checkpoints, checkpointFloor, func() (roughtime.Interval, error) {
+		now, err := clock()
+		return roughtime.Interval{EarliestMS: now, LatestMS: now}, err
+	})
+}
+
+// VerifyAndCommitWithTime checks both trusted bounds before verification and
+// again under the write lock before committing the lower time bound. A valid
+// competing successor quarantines the lineage.
+func (s *SiteRootLineage) VerifyAndCommitWithTime(expected SiteRootLineageFloor, wire []byte,
+	checkpoints *transparency.CheckpointStore, checkpointFloor transparency.CheckpointFloor,
+	clock func() (roughtime.Interval, error)) (SiteRootCommitOutcome, SiteRootLineageFloor, error) {
 	if checkpoints == nil || clock == nil {
 		return 0, SiteRootLineageFloor{}, ErrSiteRootLineage
 	}
@@ -274,10 +285,11 @@ func (s *SiteRootLineage) VerifyAndCommit(expected SiteRootLineageFloor, wire []
 		if err != nil {
 			return err
 		}
-		if now < h.floor.TimeFloorMS {
+		if now.EarliestMS < h.floor.TimeFloorMS || now.EarliestMS > now.LatestMS ||
+			now.LatestMS >= claim.ValidUntilMS || !receipt.ValidAt(now.LatestMS) {
 			return ErrTime
 		}
-		if _, err := decoded.verifyReceipt(h.predecessor, receipt, now); err != nil {
+		if _, err := decoded.verifyReceipt(h.predecessor, receipt, now.EarliestMS); err != nil {
 			return err
 		}
 		id := rootEvent(decoded.successor.envelope.Payload)
@@ -286,7 +298,9 @@ func (s *SiteRootLineage) VerifyAndCommit(expected SiteRootLineageFloor, wire []
 		if err != nil {
 			return err
 		}
-		if finalTime < now || finalTime >= claim.ValidUntilMS || !receipt.ValidAt(finalTime) {
+		if finalTime.EarliestMS > finalTime.LatestMS || finalTime.EarliestMS < now.EarliestMS ||
+			finalTime.LatestMS < now.LatestMS || finalTime.LatestMS >= claim.ValidUntilMS ||
+			!receipt.ValidAt(finalTime.LatestMS) {
 			return ErrTime
 		}
 		if h.hasSuccessor && h.successorEvent == id {
@@ -296,8 +310,8 @@ func (s *SiteRootLineage) VerifyAndCommit(expected SiteRootLineageFloor, wire []
 		if !h.hasSuccessor && h.head.Epoch-s.genesis.Epoch >= maxSiteRootLineageEvents {
 			return ErrSiteRootCapacity
 		}
-		binary.BigEndian.PutUint64(h.wire[lineageTimeOffset:lineageQuarantineOffset], finalTime)
-		h.floor.TimeFloorMS = finalTime
+		binary.BigEndian.PutUint64(h.wire[lineageTimeOffset:lineageQuarantineOffset], finalTime.EarliestMS)
+		h.floor.TimeFloorMS = finalTime.EarliestMS
 		if h.hasSuccessor {
 			h.wire[lineageQuarantineOffset] = 1
 			copy(h.wire[lineageConflictOffset:siteRootLineageHeader], id[:])

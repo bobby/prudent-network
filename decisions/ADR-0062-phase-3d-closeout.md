@@ -4,6 +4,10 @@
 **Date:** 2026-05-25
 **Author:** Bobby Calderwood
 
+
+The copied snapshot bucket design below has been superseded by the local
+status history path in [ADR-0147](ADR-0147-isolate-disaster-verification.md).
+
 ## Context
 
 Phase 3D wires the admission layer's Disaster Mode into the mesh routing runner. During a partition (Rekor transparency log unreachable > 72 h), the operator enters Disaster Mode: the mesh verifier switches to a cached status-list + Rekor STH snapshot, new QUIC connections are accepted against a 30-day staleness window (instead of 24 h), and disaster-issued credentials (`DisasterAuthorization`, per `ADMISSION.md §8.4`) are accepted from the admission layer. On recovery, the runner triggers retroactive Rekor batch submission and resets the disaster-mode metric.

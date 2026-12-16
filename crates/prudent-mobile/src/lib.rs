@@ -1,8 +1,8 @@
 //! Native bindings for the device-held part of Prudent enrollment.
 
 use prudent_core::{
-    credentials::DidUri,
-    identity::{derive_keyset_from_seed, KeySetBytes, SecretKeyBundle},
+    credentials::{AdmissionAudience, DidUri},
+    identity::{derive_keyset_from_seed, KeySetBytes, PubkeyThumbprint, SecretKeyBundle},
     nebula_host_key, oid4vci,
 };
 use thiserror::Error;
@@ -29,6 +29,8 @@ pub enum EnrollmentSignerError {
     Seed,
     #[error("invalid approved issuer DID")]
     Issuer,
+    #[error("invalid approved issuer base digest length")]
+    IssuerBase,
     #[error("could not create the enrollment challenge proof")]
     Proof,
     #[error("invalid deployment identifier")]
@@ -80,16 +82,33 @@ impl EnrollmentSigner {
         }
     }
 
-    /// Sign the challenge for the issuer selected in trusted configuration.
-    /// Returns the raw COSE envelope to encode in the credential request.
+    /// Sign for the approved deployment and issuer, binding this device's
+    /// full thumbprint. Supply the SHA-256 digest of the independently
+    /// configured canonical HTTPS issuer base, including its trailing slash.
     pub fn credential_proof(
         &self,
         issuer_did: String,
         nonce: String,
+        deployment: Vec<u8>,
+        issuer_base_sha256: Vec<u8>,
     ) -> Result<Vec<u8>, EnrollmentSignerError> {
         let nonce = Zeroizing::new(nonce);
         let issuer_did = DidUri::new(issuer_did).map_err(|_| EnrollmentSignerError::Issuer)?;
-        oid4vci::sign_proof(&nonce, &issuer_did, &self.keys.ed25519)
+        let audience = AdmissionAudience::new(
+            deployment
+                .try_into()
+                .map_err(|_| EnrollmentSignerError::Deployment)?,
+        )
+        .map_err(|_| EnrollmentSignerError::Deployment)?;
+        let issuer_base = issuer_base_sha256
+            .try_into()
+            .map_err(|_| EnrollmentSignerError::IssuerBase)?;
+        let binding = oid4vci::DeploymentProofBinding::new(
+            &audience,
+            &PubkeyThumbprint(self.thumbprint),
+            issuer_base,
+        );
+        oid4vci::sign_proof_with_context(&nonce, &issuer_did, binding.context(), &self.keys.ed25519)
             .map_err(|_| EnrollmentSignerError::Proof)
     }
 

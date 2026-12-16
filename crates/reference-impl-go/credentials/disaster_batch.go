@@ -94,6 +94,26 @@ func DisasterBatchReceiptReference(wire []byte) (transparency.CheckpointReferenc
 // original signed records and their round and issuance bindings.
 func VerifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log CredentialLogPin,
 	receipt transparency.CheckpointReceipt, nowMS uint64) (DisasterBatch, error) {
+	return verifyLoggedDisasterBatch(wire, site, keys, log, receipt, nowMS, nil)
+}
+
+// VerifyLoggedDisasterBatchScoped authenticates audit evidence for the
+// selected deployment.
+func VerifyLoggedDisasterBatchScoped(wire []byte, site string, keys KeySet, log CredentialLogPin,
+	receipt transparency.CheckpointReceipt, nowMS uint64, deployment DisasterDeployment) (DisasterBatch, error) {
+	binding, err := deployment.binding(site, keys)
+	if err != nil {
+		return DisasterBatch{}, err
+	}
+	batch, err := verifyLoggedDisasterBatch(wire, site, keys, log, receipt, nowMS, binding)
+	if err == nil && batch.Round != deployment.Round {
+		return DisasterBatch{}, ErrDisasterRound
+	}
+	return batch, err
+}
+
+func verifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log CredentialLogPin,
+	receipt transparency.CheckpointReceipt, nowMS uint64, binding []byte) (DisasterBatch, error) {
 	logged, err := decodeLoggedHybrid44(wire, maxLoggedDisasterBatch)
 	if err != nil {
 		return DisasterBatch{}, err
@@ -101,10 +121,10 @@ func VerifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log Creden
 	if !disasterEdPoints(keys.Ed25519[:], logged.envelope.EdSignature) {
 		return DisasterBatch{}, ErrDisasterRoot
 	}
-	if err := logged.envelope.Verify(disasterBatchPurpose, nil, keys.Ed25519[:], keys.MLDSA[:]); err != nil {
+	if err := logged.envelope.Verify(disasterBatchPurpose, binding, keys.Ed25519[:], keys.MLDSA[:]); err != nil {
 		return DisasterBatch{}, err
 	}
-	if err := logged.verifyReceipt(disasterBatchPurpose, nil, keys, log, receipt, nowMS); err != nil {
+	if err := logged.verifyReceipt(disasterBatchPurpose, binding, keys, log, receipt, nowMS); err != nil {
 		return DisasterBatch{}, err
 	}
 	batch, err := decodeDisasterBatch(logged.envelope.Payload)
@@ -114,7 +134,7 @@ func VerifyLoggedDisasterBatch(wire []byte, site string, keys KeySet, log Creden
 	if batch.Site != site {
 		return DisasterBatch{}, ErrIssuer
 	}
-	if err := batch.verifyEntries(keys); err != nil {
+	if err := batch.verifyEntries(keys, binding); err != nil {
 		return DisasterBatch{}, err
 	}
 	return batch, nil
@@ -130,20 +150,38 @@ type RetainedDisasterRound struct {
 // prefix. The verified checkpoint must remain current at both time bounds.
 func ReconcileLoggedDisasterBatch(wire []byte, site string, keys KeySet, retained RetainedDisasterRound,
 	log CredentialLogPin, receipt transparency.CheckpointReceipt, now roughtime.Interval) (DisasterBatch, DisasterLogFloor, error) {
+	return reconcileLoggedDisasterBatch(wire, site, keys, retained, log, receipt, now, nil)
+}
+
+// ReconcileLoggedDisasterBatchScoped also pins the deployment of the retained prefix.
+func ReconcileLoggedDisasterBatchScoped(wire []byte, site string, keys KeySet, retained RetainedDisasterRound,
+	log CredentialLogPin, receipt transparency.CheckpointReceipt, now roughtime.Interval, deployment DisasterDeployment) (DisasterBatch, DisasterLogFloor, error) {
+	if retained.Round != deployment.Round {
+		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterRound
+	}
+	binding, err := deployment.binding(site, keys)
+	if err != nil {
+		return DisasterBatch{}, DisasterLogFloor{}, err
+	}
+	return reconcileLoggedDisasterBatch(wire, site, keys, retained, log, receipt, now, binding)
+}
+
+func reconcileLoggedDisasterBatch(wire []byte, site string, keys KeySet, retained RetainedDisasterRound,
+	log CredentialLogPin, receipt transparency.CheckpointReceipt, now roughtime.Interval, binding []byte) (DisasterBatch, DisasterLogFloor, error) {
 	if retained.Floor.Count == 0 {
 		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterLogFloor
 	}
 	if now.EarliestMS > now.LatestMS || !receipt.ValidAt(now.LatestMS) {
 		return DisasterBatch{}, DisasterLogFloor{}, ErrTime
 	}
-	batch, err := VerifyLoggedDisasterBatch(wire, site, keys, log, receipt, now.EarliestMS)
+	batch, err := verifyLoggedDisasterBatch(wire, site, keys, log, receipt, now.EarliestMS, binding)
 	if err != nil {
 		return DisasterBatch{}, DisasterLogFloor{}, err
 	}
 	if batch.Round != retained.Round {
 		return DisasterBatch{}, DisasterLogFloor{}, ErrDisasterLogFloor
 	}
-	floor, err := checkDisasterFingerprint(batch.records, site, keys, batch.Round, retained.Floor)
+	floor, err := checkDisasterFingerprint(batch.records, site, keys, batch.Round, retained.Floor, binding)
 	if err != nil {
 		return DisasterBatch{}, DisasterLogFloor{}, err
 	}
@@ -153,8 +191,8 @@ func ReconcileLoggedDisasterBatch(wire []byte, site string, keys KeySet, retaine
 	return batch, floor, nil
 }
 
-func (batch *DisasterBatch) verifyEntries(keys KeySet) error {
-	history, err := verifyDisasterRoundLog(batch.records, batch.Site, keys, batch.Round)
+func (batch *DisasterBatch) verifyEntries(keys KeySet, binding []byte) error {
+	history, err := verifyDisasterRoundLogForIssuance(batch.records, batch.Site, keys, batch.Round, nil, binding)
 	if err != nil {
 		return err
 	}
@@ -174,12 +212,8 @@ type disasterRoundHistory struct {
 	matched           bool
 }
 
-func verifyDisasterRoundLog(records [][]byte, site string, keys KeySet, round [8]byte) (disasterRoundHistory, error) {
-	return verifyDisasterRoundLogForIssuance(records, site, keys, round, nil)
-}
-
 func verifyDisasterRoundLogForIssuance(records [][]byte, site string, keys KeySet, round [8]byte,
-	authorization []byte) (disasterRoundHistory, error) {
+	authorization, binding []byte) (disasterRoundHistory, error) {
 	if len(records) > maxDisasterRecords || !validDID(site) {
 		return disasterRoundHistory{}, ErrDisasterBatch
 	}
@@ -193,7 +227,7 @@ func verifyDisasterRoundLogForIssuance(records [][]byte, site string, keys KeySe
 		if !disasterEdPoints(keys.Ed25519[:], envelope.EdSignature) {
 			return disasterRoundHistory{}, ErrDisasterBatch
 		}
-		if err := envelope.Verify("disaster-log-entry", nil, keys.Ed25519[:], nil); err != nil {
+		if err := envelope.Verify("disaster-log-entry", binding, keys.Ed25519[:], nil); err != nil {
 			return disasterRoundHistory{}, errors.Join(ErrDisasterBatch, err)
 		}
 		entry, err := decodeDisasterLogEntry(envelope.Payload)
@@ -216,7 +250,7 @@ func verifyDisasterRoundLogForIssuance(records [][]byte, site string, keys KeySe
 			}
 			history.closed = true
 		case entry.kind == "issuance":
-			id, err := verifyLoggedDisasterIssuance(entry, site, keys)
+			id, err := verifyLoggedDisasterIssuance(entry, site, keys, binding)
 			if err != nil {
 				return disasterRoundHistory{}, err
 			}
@@ -240,7 +274,7 @@ func verifyDisasterRoundLogForIssuance(records [][]byte, site string, keys KeySe
 	return history, nil
 }
 
-func verifyLoggedDisasterIssuance(entry disasterLogEntry, site string, keys KeySet) ([16]byte, error) {
+func verifyLoggedDisasterIssuance(entry disasterLogEntry, site string, keys KeySet, binding []byte) ([16]byte, error) {
 	auth, err := decodeDisasterAuthorization(entry.payload)
 	if err != nil {
 		return [16]byte{}, errors.Join(ErrDisasterBatch, err)
@@ -249,7 +283,7 @@ func verifyLoggedDisasterIssuance(entry disasterLogEntry, site string, keys KeyS
 		entry.timestamp >= auth.ValidUntil || auth.ValidUntil-auth.ValidFrom > maxDisasterValidity {
 		return [16]byte{}, ErrDisasterBatch
 	}
-	if err := auth.verifySiteRoot(keys); err != nil {
+	if err := auth.verifySiteRoot(keys, binding); err != nil {
 		return [16]byte{}, err
 	}
 	return auth.ID, nil

@@ -39,21 +39,22 @@ trap cleanup EXIT
 xcrun simctl boot "$device"
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
-container=$(xcrun simctl get_app_container "$device" "$bundle" data)
-report="$container/Documents/runtime-report.json"
-
 run_phase() {
-    local phase=$1 thumbprint=${2:-}
+    local phase=$1 first=${2:-} second=${3:-} outcome=${4:-pass} container report
+    container=$(xcrun simctl get_app_container "$device" "$bundle" data) || return 1
+    report="$container/Documents/runtime-report.json"
     rm -f -- "$report"
-    printf 'Starting iOS runtime phase %s\n' "$phase" >&2
-    if ! SIMCTL_CHILD_PRUDENT_RUNTIME_PHASE="$phase" SIMCTL_CHILD_PRUDENT_RUNTIME_THUMBPRINT="$thumbprint" \
+    printf 'Starting iOS runtime phase %s (expected %s)\n' "$phase" "$outcome" >&2
+    if ! SIMCTL_CHILD_PRUDENT_RUNTIME_PHASE="$phase" SIMCTL_CHILD_PRUDENT_RUNTIME_THUMBPRINT="$first" \
+        SIMCTL_CHILD_PRUDENT_RUNTIME_OTHER_THUMBPRINT="$second" \
         xcrun simctl launch "$device" "$bundle" >&2; then
         xcrun simctl spawn "$device" log show --last 1m --style compact \
             --predicate "eventMessage CONTAINS '$bundle'" | tail -60 >&2 || true
         return 1
     fi
-    if ! python3 - "$phase" "$report" <<'PY'
+    if ! python3 - "$phase" "$report" "$outcome" "$first" "$second" <<'PY'
 import json
+import re
 from pathlib import Path
 import sys
 import time
@@ -65,17 +66,35 @@ while not path.exists():
         sys.exit(f"{phase}: no simulator report")
     time.sleep(0.25)
 report = json.loads(path.read_text())
-if report.get("phase") != phase or report.get("result") != "pass":
-    sys.exit(str(report))
-print(report.get("thumbprint", ""))
+if report.get("phase") != phase:
+    sys.exit("Unexpected simulator phase")
+if sys.argv[3] == "changedIdentity":
+    if report.get("result") != "fail" or report.get("reason") != "changedIdentity":
+        sys.exit("The substituted identity did not produce the expected rejection")
+else:
+    if report.get("result") != "pass":
+        sys.exit(f"{phase}: {report.get('reason', 'missing result')}")
+    pair = [report.get("thumbprint"), report.get("otherThumbprint")]
+    if not all(isinstance(t, str) and re.fullmatch("[0-9a-f]{64}", t) for t in pair) or pair[0] == pair[1]:
+        sys.exit("Expected two distinct full thumbprints")
+    if phase == "create":
+        print(*pair)
+    elif pair != sys.argv[4:]:
+        sys.exit(f"{phase}: deployment identity changed")
 PY
     then
         return 1
     fi
     xcrun simctl terminate "$device" "$bundle" >&2
 }
-thumbprint=$(run_phase create)
-[[ $thumbprint =~ ^[0-9a-f]{64}$ ]]
-[[ $(run_phase reopen "$thumbprint") == "$thumbprint" ]]
-run_phase corrupt >/dev/null
+identities=$(run_phase create)
+read -r first second <<< "$identities"
+# Preserve the same Keychain and app container through a full simulator restart.
+xcrun simctl shutdown "$device"
+xcrun simctl boot "$device"
+xcrun simctl bootstatus "$device" -b
+# A different secondary identity must fail before the pending wallet is published.
+run_phase reopen "$first" "$first" changedIdentity
+run_phase reopen "$first" "$second"
+run_phase corrupt "$first" "$second"
 printf '%s\n' 'iOS Keychain and wallet storage restart checks passed'

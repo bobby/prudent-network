@@ -79,6 +79,10 @@ func TestSiteRootCutoverMembershipCorpus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	current, err = current.WithAdmissionAudience(repeatedBytes32(0x31))
+	if err != nil {
+		t.Fatal(err)
+	}
 	oldMember := cutoverPresentation(t, read("member-before.cbor"), nil)
 	newMember := cutoverPresentation(t, read("member-after.cbor"), nil)
 	partner := read("member-partner.cbor")
@@ -170,6 +174,10 @@ func TestSiteRootCutoverMembershipCorpus(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	replacement, err = replacement.WithAdmissionAudience(repeatedBytes32(0x31))
+	if err != nil {
+		t.Fatal(err)
+	}
 	rotatedMember := assertAllowed(replacement, newMember, newSources)
 	assertAllowed(replacement, newLink, newSources)
 	assertDenied(replacement, oldMember, newSources)
@@ -192,7 +200,7 @@ func runCutoverRAC(t *testing.T, read func(string) []byte, phase string, seed by
 	t.Helper()
 	siteKey, _, site := fixtureKeys(t, seed)
 	memberKey, _, _ := fixtureKeys(t, 12)
-	issuer, err := NewReaffirmationIssuer(member.Member.Issuer, site.Ed25519, 10, commitTime(rootCutoverMS))
+	issuer, err := NewReaffirmationIssuerForAudience(member.Member.Issuer, site.Ed25519, 10, commitTime(rootCutoverMS), repeatedBytes32(0x31))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,7 +229,7 @@ func runCutoverRAC(t *testing.T, read func(string) []byte, phase string, seed by
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := SignReaffirmationProof(challenge, logged.wire, member.Member.Issuer, site.Ed25519, memberKey, rootCutoverMS)
+	proof, err := SignReaffirmationProofForAudience(challenge, logged.wire, member.Member.Issuer, site.Ed25519, memberKey, rootCutoverMS, repeatedBytes32(0x31))
 	if err != nil {
 		t.Fatal(err)
 	}

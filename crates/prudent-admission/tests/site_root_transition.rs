@@ -202,6 +202,22 @@ fn delivered_bundles_reject_duplicate_recovery_proofs_and_unregistered_fields() 
     );
 }
 
+fn time_bounds(lower: u64, upper: u64) -> prudent_core::clock::DecisionTime {
+    use prudent_core::clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval};
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Bounds(TimeInterval);
+
+    impl IntervalClock for Bounds {
+        fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
+            Ok(self.0)
+        }
+    }
+
+    DecisionTime::from_interval_clock(Arc::new(Bounds(TimeInterval::new(lower, upper).unwrap())))
+}
+
 #[test]
 fn scheduled_and_recovery_proofs_verify_only_in_the_cutover_window() {
     for kind in [
@@ -219,6 +235,24 @@ fn scheduled_and_recovery_proofs_verify_only_in_the_cutover_window() {
         assert_eq!(verified.claim().kind, kind);
         assert_eq!(verified.claim().successor_epoch, 5);
         assert_eq!(verified.claim().event_id().unwrap(), verified.event_id());
+        let verify_at = |lower, upper| {
+            verify_site_root_transition(
+                &fixture.state,
+                &fixture.proofs,
+                &fixture.cache,
+                time_bounds(lower, upper),
+            )
+        };
+        assert!(matches!(
+            verify_at(CUTOVER - 1, CUTOVER + 1),
+            Err(SiteRootTransitionError::BeforeCutover)
+        ));
+        let verified_interval = verify_at(CUTOVER, CUTOVER + 1).unwrap();
+        assert_eq!(verified_interval.check_fresh().unwrap(), CUTOVER);
+        assert!(matches!(
+            verify_at(DEADLINE - 1, DEADLINE),
+            Err(SiteRootTransitionError::Time(_))
+        ));
         fixture.clock.set(DEADLINE);
         assert!(verified.check_fresh().is_err());
         assert!(matches!(
@@ -386,7 +420,11 @@ mod durable {
         assert_eq!(store.floor().unwrap(), baseline);
         assert_eq!(
             store
-                .verify_and_commit_bundle(&wire, &fixture.cache, fixture.clock.decision())
+                .verify_and_commit_bundle(
+                    &wire,
+                    &fixture.cache,
+                    time_bounds(CUTOVER, CUTOVER + 999)
+                )
                 .unwrap(),
             SiteRootLineageCommit::Accepted
         );
@@ -517,9 +555,9 @@ mod admission_cutover {
     };
     use prudent_core::{
         capability::{Scope, ScopeSet},
-        clock::{DecisionTime, DecisionTimeError, IntervalClock, TimeInterval},
+        clock::DecisionTime,
         codec::cose_sign1::Ed25519Envelope,
-        credentials::{MemberVC, StatusListRef, XSiteTC},
+        credentials::{AdmissionAudience, MemberVC, StatusListRef, XSiteTC},
         identity::KeySetTyped,
         reaffirmation::{ReAffirmProof, ReAffirmRequest},
         status_list::StatusListBucket,
@@ -529,6 +567,10 @@ mod admission_cutover {
     const ORIGIN: &str = "site.example/admission-cutover";
     const LOCAL_STATUS: &str = "https://site.example/status/0";
     const PARTNER_STATUS: &str = "https://partner.example/status/0";
+
+    fn audience() -> AdmissionAudience {
+        AdmissionAudience::new([0x31; 32]).unwrap()
+    }
 
     fn peer() -> ScopeSet {
         ScopeSet::from_strings(["mesh.peer"]).unwrap()
@@ -541,9 +583,11 @@ mod admission_cutover {
         secret: &SecretKeyBundle,
         log: LogId,
     ) -> LoggedEnvelope44 {
+        let audience = audience();
+        let context = audience.context(purpose);
         let envelope =
-            HybridEnvelope44::sign(payload, purpose, &secret.ed25519, &secret.mldsa).unwrap();
-        content::logged(envelope, purpose, &KeySetBytes::from(keys), log)
+            HybridEnvelope44::sign(payload, context, &secret.ed25519, &secret.mldsa).unwrap();
+        content::logged(envelope, context, &KeySetBytes::from(keys), log)
     }
 
     fn corpus_file(name: &str, bytes: &[u8]) {
@@ -636,13 +680,14 @@ mod admission_cutover {
                 time.decision(),
             )
             .unwrap();
-        let proof = ReAffirmProof::from_challenge(
+        let proof = ReAffirmProof::from_challenge_for_audience(
             &challenge,
             server.site_did(),
             &issuer_key.verifying_key(),
             &evidence.envelope.envelope,
             member_key,
             CUTOVER,
+            &audience(),
         )
         .unwrap()
         .encode();
@@ -670,14 +715,7 @@ mod admission_cutover {
     }
 
     fn bounded(upper: u64) -> DecisionTime {
-        #[derive(Debug)]
-        struct Bounds(u64);
-        impl IntervalClock for Bounds {
-            fn checked_interval(&self) -> Result<TimeInterval, DecisionTimeError> {
-                TimeInterval::new(CUTOVER, self.0)
-            }
-        }
-        DecisionTime::from_interval_clock(Arc::new(Bounds(upper)))
+        time_bounds(CUTOVER, upper)
     }
 
     #[tokio::test]
@@ -696,6 +734,24 @@ mod admission_cutover {
         let (device, device_secret) = derive_keyset_from_seed([12; 32]);
         let partner_did = DidUri::new("did:web:partner.example").unwrap();
         let issuer = &fixture.state.issuer;
+        let document = format!(r#"{{"id":"{issuer}"}}"#);
+        let document = document.as_bytes();
+        let revision = <sha2::Sha256 as sha2::Digest>::digest(document).into();
+        let old_companion =
+            prudent_admission::did_resolver::sign_did_document(document, issuer, &old_secret)
+                .unwrap();
+        let new_companion =
+            prudent_admission::did_resolver::sign_did_document(document, issuer, &new_secret)
+                .unwrap();
+        let discovery = |verifier: &Verifier, wire: &[u8]| {
+            verifier.verify_cached_did_document(
+                issuer,
+                revision,
+                document,
+                wire,
+                fixture.clock.decision(),
+            )
+        };
         let issue_member = |id, did: &DidUri, url: &str, keys, secret| {
             logged_claim(
                 MemberVC {
@@ -797,7 +853,18 @@ mod admission_cutover {
             original_status.clone(),
             cache.clone(),
         )
-        .unwrap();
+        .unwrap()
+        .with_admission_audience(audience());
+        let fallback = verifier.for_disaster_mode();
+        assert!(fallback.preserves_authority_of(&verifier));
+        let without_lineage = Verifier::new(
+            verifier.trusted_roots().to_vec(),
+            original_status.clone(),
+            cache.clone(),
+            verifier.checkpoint_log_id(),
+        )
+        .with_admission_audience(audience());
+        assert!(!without_lineage.preserves_authority_of(&verifier));
         let direct = |envelope| {
             VerifierInput::new(
                 envelope,
@@ -810,11 +877,14 @@ mod admission_cutover {
             input.evidence.chain.push(ChainLink::new(link));
             input
         };
+        assert!(discovery(&verifier, &old_companion).is_ok());
+        assert!(discovery(&verifier, &new_companion).is_err());
         let earlier = verifier
             .verify(direct(old_member.clone()))
             .unwrap()
             .validity()
             .clone();
+        assert!(fallback.verify(direct(old_member.clone())).is_ok());
         assert_eq!(earlier.check_time_async().await.unwrap(), CUTOVER);
         let earlier_membership = Arc::new(
             verifier
@@ -881,7 +951,15 @@ mod admission_cutover {
         let after = store.floor().unwrap();
         drop(store);
         assert!(matches!(
+            discovery(&verifier, &old_companion),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
             verifier.verify(direct(old_member.clone())),
+            Err(VerifierError::RootLineage(_))
+        ));
+        assert!(matches!(
+            fallback.verify(direct(old_member.clone())),
             Err(VerifierError::RootLineage(_))
         ));
         assert!(matches!(
@@ -928,7 +1006,8 @@ mod admission_cutover {
         );
         let replacement =
             Verifier::from_site_root_lineage(reopened, after, replacement_status.clone(), cache)
-                .unwrap();
+                .unwrap()
+                .with_admission_audience(audience());
         assert_eq!(
             replacement
                 .verify(direct(new_member.clone()))
@@ -946,6 +1025,8 @@ mod admission_cutover {
         assert!(replacement.verify(direct(old_member)).is_err());
         assert!(replacement.verify(delegated(old_link)).is_err());
 
+        assert!(discovery(&replacement, &new_companion).is_ok());
+        assert!(discovery(&replacement, &old_companion).is_err());
         let evidence = MembershipEvidence::new(new_member);
         let new_membership = replacement
             .authenticate_member(&evidence, fixture.clock.decision())

@@ -1,26 +1,33 @@
 //! The mobile wallet admits a credential through the normal Site verifier.
 
-use std::{path::Path, sync::Arc};
+use std::{num::NonZeroU64, path::Path, sync::Arc};
 
 use ed25519_dalek::VerifyingKey;
 use prudent_admission::{
     issuer::oid4vci::{
         types::MAX_OID4VCI_SHORT_STRING_BYTES,
-        wallet::{DeviceEnrollment, EnrollmentCheckpointError, PendingEnrollment},
+        wallet::{
+            DeviceEnrollment, EnrollmentCheckpointError, EnrollmentResponseError, PendingEnrollment,
+        },
         wallet_https::{WalletHttps, WalletHttpsError},
         CredentialOffer,
     },
     transparency::{CheckpointHistory, CheckpointTileSource, LogId, PinnedContentLog},
     verifier::{
         AdmissionSnapshot, HttpsStatusProvider, StatusHistory, StatusHistoryId, TrustedRoot,
-        Verifier,
+        Verifier, VerifierError,
     },
 };
 use prudent_core::{
     capability::Scope,
     clock::{Clock, DecisionTime, RegressionCheckedClock, SystemClock},
-    credentials::DidUri,
-    identity::KeySetBytes,
+    credentials::{
+        device_approval::MAX_DEVICE_APPROVAL_VALIDITY_MS, AdmissionAudience, DeviceApproval,
+        DeviceApprovalAction, DidUri, MemberCredentialDigest, MemberVC,
+    },
+    identity::{KeySetBytes, PubkeyThumbprint},
+    status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
+    transparency::LoggedEnvelope44,
 };
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
@@ -37,12 +44,15 @@ const MAX_STATE_PATH_BYTES: usize = 4096;
 pub struct EnrollmentSite {
     pub issuer_did: String,
     pub issuer_url: String,
+    pub deployment_id: Vec<u8>,
     pub issuer_tls_root_der: Vec<u8>,
     pub root_keys: EnrollmentPublicKeys,
     pub required_capability: String,
     pub status_catalogue: Vec<u8>,
     pub status_tls_root_der: Vec<u8>,
     pub status_history_id: Vec<u8>,
+    /// Approved maximum age from the signed status issue time.
+    pub status_max_age_ms: u64,
     pub log_origin: String,
     pub log_verifier_key: String,
     pub log_tiles_url: String,
@@ -67,6 +77,26 @@ pub enum EnrollmentWalletError {
     Clock,
     #[error("the device credential was not verified")]
     Verification,
+    #[error("the requested device or status slot is invalid for approval")]
+    DeviceApproval,
+    #[error("the Site revoked this device credential")]
+    Revoked,
+}
+
+/// The user selects whether to add a device or replace the current one.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum EnrollmentDeviceApproval {
+    Add,
+    Rotate,
+}
+
+impl From<EnrollmentDeviceApproval> for DeviceApprovalAction {
+    fn from(action: EnrollmentDeviceApproval) -> Self {
+        match action {
+            EnrollmentDeviceApproval::Add => Self::Add,
+            EnrollmentDeviceApproval::Rotate => Self::Rotate,
+        }
+    }
 }
 
 /// Opaque device-bound credential response awaiting Site verification.
@@ -93,9 +123,11 @@ pub struct EnrollmentWallet {
     issuer: DidUri,
     wallet: WalletHttps,
     status: Arc<HttpsStatusProvider>,
+    status_max_age_ms: NonZeroU64,
     checkpoints: CheckpointTileSource,
     trusted_root: TrustedRoot,
     log_id: LogId,
+    audience: AdmissionAudience,
     scope: Scope,
     clock: Arc<dyn Clock>,
     runtime: tokio::runtime::Runtime,
@@ -177,6 +209,76 @@ impl EnrollmentWallet {
         self.restore_pending(signer, credential).map(|_| ())
     }
 
+    /// Check this device's saved membership before a witnessed comparison.
+    /// Refresh status and checkpoint evidence only after local binding succeeds.
+    /// A successful result applies to this check alone. No correspondent data
+    /// enters the wallet, and the caller keeps the original saved credential.
+    pub fn recheck_membership(
+        &self,
+        signer: Arc<EnrollmentSigner>,
+        credential: Vec<u8>,
+    ) -> Result<(), EnrollmentWalletError> {
+        let pending = self.restore_pending(signer, credential)?;
+        self.verify_pending(pending).map(|_| ())
+    }
+
+    /// Sign the selected device approval with the existing device keys.
+    /// The target slot belongs to the same status bucket as the saved member.
+    /// This operation is local. The issuing Site checks current authorization.
+    pub fn approve_device(
+        &self,
+        action: EnrollmentDeviceApproval,
+        signer: Arc<EnrollmentSigner>,
+        credential: Vec<u8>,
+        new_device: Vec<u8>,
+        status_index: u32,
+    ) -> Result<Vec<u8>, EnrollmentWalletError> {
+        let device = PubkeyThumbprint(
+            new_device
+                .try_into()
+                .map_err(|_| EnrollmentWalletError::DeviceApproval)?,
+        );
+        if device.0 == signer.thumbprint || status_index >= MAX_BUCKET_SIZE {
+            return Err(EnrollmentWalletError::DeviceApproval);
+        }
+        let enrollment = DeviceEnrollment::new(&self.issuer, &signer.keys);
+        let pending = enrollment
+            .restore_pending(&credential)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        pending
+            .check_retry_binding(&self.trusted_root, self.log_id, self.audience)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let credential = LoggedEnvelope44::decode(&credential)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let member = MemberVC::decode_from_envelope(&credential.envelope)
+            .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
+        let mut status = member.status_list_ref;
+        if status_index == status.bucket_index {
+            return Err(EnrollmentWalletError::DeviceApproval);
+        }
+        status.bucket_index = status_index;
+        let interval = DecisionTime::new(self.clock.clone())
+            .interval()
+            .map_err(|_| EnrollmentWalletError::Clock)?;
+        let issued_at = interval.earliest_ms();
+        let valid_until = issued_at
+            .saturating_add(MAX_DEVICE_APPROVAL_VALIDITY_MS)
+            .min(member.valid_until);
+        if issued_at < member.valid_from || interval.latest_ms() >= valid_until {
+            return Err(EnrollmentWalletError::Clock);
+        }
+        DeviceApproval {
+            member: MemberCredentialDigest::from_envelope(&credential.envelope)
+                .map_err(|_| EnrollmentWalletError::IssuerResponse)?,
+            device,
+            status,
+            issued_at,
+            valid_until,
+        }
+        .sign(action.into(), self.audience, &signer.keys)
+        .map_err(|_| EnrollmentWalletError::DeviceApproval)
+    }
+
     /// Refresh the two independently pinned sources and verify this response.
     /// Reusing `pending` on this wallet after a refresh error makes no new
     /// issuer request. After reopening the wallet, restore the saved response
@@ -198,6 +300,7 @@ impl EnrollmentWallet {
                     &self.checkpoints,
                     &self.trusted_root,
                     self.log_id,
+                    self.audience,
                     time.clone()
                 )
             );
@@ -213,12 +316,19 @@ impl EnrollmentWallet {
                 self.status.clone(),
                 checkpoint,
                 self.log_id,
-            );
+            )
+            .with_admission_audience(self.audience)
+            .with_status_max_age(self.status_max_age_ms);
             let (credential, _) = pending
                 .response
                 .verify(&verifier, self.scope.clone(), time)
                 .await
-                .map_err(|_| EnrollmentWalletError::Verification)?;
+                .map_err(|error| match error {
+                    EnrollmentResponseError::Verification(VerifierError::Revoked { .. }) => {
+                        EnrollmentWalletError::Revoked
+                    }
+                    _ => EnrollmentWalletError::Verification,
+                })?;
             credential
                 .encode()
                 .map_err(|_| EnrollmentWalletError::Verification)
@@ -232,7 +342,7 @@ impl EnrollmentWallet {
         pending: PendingEnrollment,
     ) -> Result<Arc<PendingMobileEnrollment>, EnrollmentWalletError> {
         pending
-            .check_retry_binding(&self.trusted_root, self.log_id)
+            .check_retry_binding(&self.trusted_root, self.log_id, self.audience)
             .map_err(|_| EnrollmentWalletError::IssuerResponse)?;
         Ok(Arc::new(PendingMobileEnrollment {
             response: pending,
@@ -248,8 +358,17 @@ impl EnrollmentWallet {
         if !state_directory.is_absolute() {
             return Err(EnrollmentWalletError::History);
         }
+        let status_max_age_ms = NonZeroU64::new(site.status_max_age_ms)
+            .filter(|age| age.get() <= MAX_BUCKET_VALIDITY_MS)
+            .ok_or(EnrollmentWalletError::Configuration)?;
         let issuer =
             DidUri::new(site.issuer_did).map_err(|_| EnrollmentWalletError::Configuration)?;
+        let deployment = site
+            .deployment_id
+            .try_into()
+            .map_err(|_| EnrollmentWalletError::Configuration)?;
+        let audience =
+            AdmissionAudience::new(deployment).map_err(|_| EnrollmentWalletError::Configuration)?;
         let scope = site
             .required_capability
             .parse()
@@ -260,7 +379,7 @@ impl EnrollmentWallet {
         let issuer_url =
             url::Url::parse(&site.issuer_url).map_err(|_| EnrollmentWalletError::Configuration)?;
         let issuer_root = tls_root(&site.issuer_tls_root_der)?;
-        let wallet = WalletHttps::new(issuer_url, issuer_root)
+        let wallet = WalletHttps::new(issuer_url, issuer_root, audience)
             .map_err(|_| EnrollmentWalletError::Configuration)?;
         let pin = PinnedContentLog::new(site.log_origin, site.log_verifier_key)
             .map_err(|_| EnrollmentWalletError::Configuration)?;
@@ -350,9 +469,11 @@ impl EnrollmentWallet {
             issuer,
             wallet,
             status,
+            status_max_age_ms,
             checkpoints,
             trusted_root,
             log_id,
+            audience,
             scope,
             clock,
             runtime,
@@ -430,12 +551,14 @@ mod tests {
         let site = EnrollmentSite {
             issuer_did: ISSUER.into(),
             issuer_url: "https://issuer.example/enroll/".into(),
+            deployment_id: vec![0x21; 32],
             issuer_tls_root_der: tls_root.cert.der().to_vec(),
             root_keys: issuer_signer.public_keys(),
             required_capability: "mesh.peer".into(),
             status_catalogue: catalogue.encode(),
             status_tls_root_der: tls_root.cert.der().to_vec(),
             status_history_id: STATUS_ID.to_vec(),
+            status_max_age_ms: MAX_BUCKET_VALIDITY_MS,
             log_origin: LOG.into(),
             log_verifier_key: verifier_key,
             log_tiles_url: "https://log.example/pilot/".into(),
@@ -458,6 +581,20 @@ mod tests {
         assert!(matches!(
             open(unprovisioned, NOW),
             Err(EnrollmentWalletError::History)
+        ));
+        for age in [0, MAX_BUCKET_VALIDITY_MS + 1] {
+            let mut invalid = site().0;
+            invalid.status_max_age_ms = age;
+            assert!(matches!(
+                open(invalid, NOW),
+                Err(EnrollmentWalletError::Configuration)
+            ));
+        }
+        let (mut zero_audience, _, _) = site();
+        zero_audience.deployment_id.fill(0);
+        assert!(matches!(
+            open(zero_audience, NOW),
+            Err(EnrollmentWalletError::Configuration)
         ));
         assert_eq!(directory.path().read_dir().expect("state files").count(), 0);
         StatusHistory::initialize(

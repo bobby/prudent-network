@@ -100,11 +100,13 @@ artifacts; batch construction verifies the original entry signatures and chain
 under the actual Site signing key before producing the hybrid batch. Dropping
 entry signatures during reconciliation would lose part of the audit evidence.
 
-Status mutations do not carry an issuer DID in their claim. Their COSE context
-therefore binds the expected Site DID's UTF-8 bytes. Signing selects that Site
-explicitly; verification selects both DID and full keys from authenticated Site
-state. Empty-context signatures and another Site's signatures/receipts are
-rejected even if the Sites share the same keys (L15/L25).
+Status mutations use the issuing Site and catalogue binding specified in
+[Admission §8.1](../ADMISSION.md#81-pre-distributed-status-snapshots). The same
+binding authenticates both the signature and the private commitment.
+Verification selects the Site DID and full keys from authenticated authority
+state and the catalogue from subscriber policy. A signature or receipt for a
+different Site or catalogue fails even when the signing keys are reused
+(L15/L25).
 
 ## Exit evidence
 

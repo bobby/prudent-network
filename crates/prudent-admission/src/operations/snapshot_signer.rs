@@ -31,7 +31,8 @@ use ed25519_dalek::SigningKey;
 use prudent_core::codec::cose_sign1::Ed25519Envelope;
 use prudent_core::credentials::DidUri;
 use prudent_core::status_list::{
-    BucketIndexEntry, StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT, MAX_ROUGHTIME_PROOF_LEN,
+    BucketIndexEntry, StatusCatalogueId, StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT,
+    MAX_ROUGHTIME_PROOF_LEN,
 };
 use thiserror::Error;
 
@@ -76,14 +77,14 @@ pub enum SnapshotSignerError {
 
 /// Daily snapshot signer.
 ///
-/// Holds the issuing Site's DID + Ed25519 signing key + the
-/// inter-signing interval + the timestamp of the last signed
-/// snapshot. Construct with [`SnapshotSigner::new`] or
+/// Holds the issuing Site, Ed25519 signing key, and catalogue alongside
+/// the signing interval and the most recent successful signing time. Construct with [`SnapshotSigner::new`] or
 /// [`SnapshotSigner::with_interval`]; drive via
 /// [`SnapshotSigner::maybe_sign`] from a periodic scheduler.
 #[derive(Debug)]
 pub struct SnapshotSigner {
     issuer_did: DidUri,
+    catalogue: StatusCatalogueId,
     ed25519_signing_key: SigningKey,
     interval_ms: u64,
     last_signed_at_ms: Mutex<Option<u64>>,
@@ -91,9 +92,14 @@ pub struct SnapshotSigner {
 
 impl SnapshotSigner {
     /// Construct with the default 24-hour interval.
-    pub fn new(issuer_did: DidUri, ed25519_signing_key: SigningKey) -> Self {
+    pub fn new(
+        issuer_did: DidUri,
+        catalogue: StatusCatalogueId,
+        ed25519_signing_key: SigningKey,
+    ) -> Self {
         Self::with_interval(
             issuer_did,
+            catalogue,
             ed25519_signing_key,
             DEFAULT_SNAPSHOT_INTERVAL_MS,
         )
@@ -103,11 +109,13 @@ impl SnapshotSigner {
     /// that publish more / less frequently than the §8.1 default).
     pub fn with_interval(
         issuer_did: DidUri,
+        catalogue: StatusCatalogueId,
         ed25519_signing_key: SigningKey,
         interval_ms: u64,
     ) -> Self {
         Self {
             issuer_did,
+            catalogue,
             ed25519_signing_key,
             interval_ms,
             last_signed_at_ms: Mutex::new(None),
@@ -219,7 +227,7 @@ impl SnapshotSigner {
             snapshot
                 .encode_payload()
                 .map_err(|e| SnapshotSignerError::Snapshot(e.to_string()))?,
-            prudent_core::codec::CosePurpose::StatusSnapshot,
+            self.catalogue.bind(&self.issuer_did).snapshot_context(),
             &self.ed25519_signing_key,
         )
         .map_err(|e| SnapshotSignerError::Cose(e.to_string()))
@@ -233,6 +241,10 @@ mod tests {
     use prudent_core::crypto::primitives::verify_ed25519;
     use prudent_core::identity::derive_keyset_from_seed;
     use prudent_core::status_list::{StatusSnapshot, MAX_BUCKETS_PER_SNAPSHOT};
+
+    fn catalogue() -> StatusCatalogueId {
+        StatusCatalogueId::new([0xC1; 32]).unwrap()
+    }
 
     const T0: u64 = 1_700_000_000_000;
     const ONE_HOUR_MS: u64 = 60 * 60 * 1000;
@@ -271,7 +283,7 @@ mod tests {
     #[test]
     fn first_signing_emits_envelope_and_decodes_back_to_snapshot() {
         let (did, ed_pk, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did.clone(), ed_sk);
+        let signer = SnapshotSigner::new(did.clone(), catalogue(), ed_sk);
         assert!(signer.last_signed_at_ms().is_none());
         let buckets = sample_buckets();
 
@@ -291,11 +303,9 @@ mod tests {
         assert_eq!(snapshot.buckets, buckets);
         assert_eq!(snapshot.snapshot_at, T0);
 
-        // Signature verifies over the L25 domain-separated digest.
-
-        (reparsed)
-            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
-            .expect("verify");
+        StatusSnapshot::verify(&bytes, &did, catalogue(), &ed_pk).expect("verify");
+        let other = StatusCatalogueId::new([0xC2; 32]).unwrap();
+        assert!(StatusSnapshot::verify(&bytes, &did, other, &ed_pk).is_err());
 
         // last_signed_at_ms recorded.
         assert_eq!(signer.last_signed_at_ms(), Some(T0));
@@ -304,7 +314,7 @@ mod tests {
     #[test]
     fn interval_gate_returns_none_before_24h_elapsed() {
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
             .expect("caps ok")
@@ -319,7 +329,7 @@ mod tests {
     #[test]
     fn interval_gate_allows_signing_after_24h() {
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
             .expect("caps ok")
@@ -334,7 +344,7 @@ mod tests {
     #[test]
     fn force_sign_bypasses_interval() {
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
             .expect("caps ok")
@@ -355,7 +365,7 @@ mod tests {
         let (did, _, ed_sk) = issuer_keys();
         // 1-hour interval — useful in tests + for Sites that want
         // tighter freshness guarantees.
-        let signer = SnapshotSigner::with_interval(did, ed_sk, ONE_HOUR_MS);
+        let signer = SnapshotSigner::with_interval(did, catalogue(), ed_sk, ONE_HOUR_MS);
         let _ = signer
             .maybe_sign(sample_buckets(), vec![], T0)
             .expect("caps ok")
@@ -378,7 +388,7 @@ mod tests {
         // empty-bucket snapshot. Verifiers handle this by failing
         // every lookup against the (empty) bucket index.
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let env = signer
             .maybe_sign(vec![], vec![], T0)
             .expect("caps ok")
@@ -393,7 +403,7 @@ mod tests {
         // must encode within MAX_SNAPSHOT_PAYLOAD and verify
         // through the production decoder.
         let (did, ed_pk, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let buckets: Vec<BucketIndexEntry> = (0..MAX_BUCKETS_PER_SNAPSHOT as u32)
             .map(|i| BucketIndexEntry {
                 bucket: i,
@@ -409,43 +419,43 @@ mod tests {
         let snapshot = StatusSnapshot::decode_payload(&env.payload).expect("decodes back");
         assert_eq!(snapshot.buckets.len(), MAX_BUCKETS_PER_SNAPSHOT);
 
-        (env)
-            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
-            .expect("verify");
+        StatusSnapshot::verify(
+            &env.encode().unwrap(),
+            signer.issuer_did(),
+            catalogue(),
+            &ed_pk,
+        )
+        .expect("verify");
     }
 
     #[test]
     fn bare_payload_signing_input_does_not_verify() {
-        // Sanity check that the L25 domain tag is load-bearing: a
-        // sig produced over the bare payload (no domain tag) must
-        // NOT verify against the helper-produced digest, and vice
-        // versa. Catches accidental migrations back to bare-payload
-        // signing.
         let (did, ed_pk, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk.clone());
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk.clone());
         let env = signer
             .maybe_sign(sample_buckets(), vec![], T0)
             .expect("caps ok")
             .expect("signing");
-        // The envelope sig was over the digest; verifying it
-        // against the bare payload must fail.
+        // The envelope authenticates the COSE signing structure.
         assert!(verify_ed25519(&ed_pk, &env.payload, &env.signature).is_err());
-        // Conversely, a bare-payload sig must NOT verify under the
-        // domain-separated digest.
         let bare_sig = sign_ed25519(&ed_sk, &env.payload);
         let bare_env = Ed25519Envelope {
             payload: env.payload.clone(),
             signature: bare_sig,
         };
-        assert!(bare_env
-            .verify(prudent_core::codec::CosePurpose::StatusSnapshot, &ed_pk)
-            .is_err());
+        assert!(StatusSnapshot::verify(
+            &bare_env.encode().unwrap(),
+            signer.issuer_did(),
+            catalogue(),
+            &ed_pk,
+        )
+        .is_err());
     }
 
     #[test]
     fn too_many_buckets_rejects_pre_sign() {
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let buckets: Vec<BucketIndexEntry> = (0..=MAX_SIGNER_BUCKETS as u32)
             .map(|i| BucketIndexEntry {
                 bucket: i,
@@ -473,7 +483,7 @@ mod tests {
     #[test]
     fn oversize_roughtime_proof_rejects_pre_sign() {
         let (did, _, ed_sk) = issuer_keys();
-        let signer = SnapshotSigner::new(did, ed_sk);
+        let signer = SnapshotSigner::new(did, catalogue(), ed_sk);
         let proof = vec![0xAA; MAX_SIGNER_ROUGHTIME_PROOF + 1];
         let err = signer
             .force_sign(sample_buckets(), proof, T0)
@@ -500,7 +510,7 @@ mod tests {
         use std::sync::Arc;
 
         let (did, _, ed_sk) = issuer_keys();
-        let signer = Arc::new(SnapshotSigner::new(did, ed_sk));
+        let signer = Arc::new(SnapshotSigner::new(did, catalogue(), ed_sk));
 
         const N: usize = 16;
         let mut handles = Vec::with_capacity(N);
@@ -529,12 +539,13 @@ mod tests {
             pinned.as_bytes(),
             include_bytes!("../../../../spec/vectors/status-index/root-ed25519.bin")
         );
-        let signer = SnapshotSigner::new(issuer.clone(), key);
+        let signer = SnapshotSigner::new(issuer.clone(), catalogue(), key);
         for wire in [
             include_bytes!("../../../../spec/vectors/status-index/empty.cose").as_slice(),
             include_bytes!("../../../../spec/vectors/status-index/indexed.cose").as_slice(),
         ] {
-            let verified = StatusSnapshot::verify(wire, &issuer, &pinned).expect("verify Go index");
+            let verified = StatusSnapshot::verify(wire, &issuer, catalogue(), &pinned)
+                .expect("verify Go index");
             let reproduced = signer
                 .force_sign(
                     verified.buckets,
@@ -557,7 +568,7 @@ mod tests {
             include_bytes!("../../../../spec/vectors/status-index/negative/wrong-purpose.cose")
                 .as_slice(),
         ] {
-            assert!(StatusSnapshot::verify(invalid, &issuer, &pinned).is_err());
+            assert!(StatusSnapshot::verify(invalid, &issuer, catalogue(), &pinned).is_err());
         }
         let before = signer.last_signed_at_ms();
         let buckets = sample_buckets();

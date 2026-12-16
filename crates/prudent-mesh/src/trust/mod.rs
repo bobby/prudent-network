@@ -10,7 +10,7 @@
 //! |-----------|------|-------|
 //! | [`vc_present`] | `VcPresentation` wire type + symmetric `negotiate_vc` protocol | 3A |
 //! | [`revocation`] | `RevocationMutation` frame + `RevocationCache` + `verify_and_forward` | 3B |
-//! | [`disaster`] | `DisasterModeConfig`, `CachedSnapshot`, retroactive ingestion | 3D |
+//! | [`disaster`] | `DisasterModeConfig`, `DisasterWindow`, retroactive ingestion | 3D |
 //!
 //! # Feature gate
 //!
@@ -61,7 +61,7 @@ pub use admission_snapshot::{
 };
 
 #[cfg(feature = "admission-trust")]
-use self::disaster::CachedSnapshot;
+use self::disaster::DisasterWindow;
 
 // Re-export the negotiate_vc surface under the trust namespace so callers
 // don't need to reach into the submodule.
@@ -152,18 +152,17 @@ pub enum TrustMode {
     /// **Disaster Mode.**
     ///
     /// Like `AdmissionGated`, but the verifier is pre-configured with a
-    /// cached status-list snapshot (≤ 30 days old) and accepts VCs whose
-    /// revocation check falls within the snapshot window
+    /// retained status history and accepts VCs within their signed authority
+    /// limits and the approved outage window
     /// (`ADMISSION.md §14`).
     ///
     /// Requires the `admission-trust` Cargo feature.
     #[cfg(feature = "admission-trust")]
     Disaster {
-        /// The admission verifier pre-configured with a cached snapshot.
+        /// The verifier configured for local retained evidence.
         verifier: Arc<Verifier>,
-        /// The cached status-list + Rekor-STH snapshot used in place of
-        /// live queries when the transparency log is unreachable.
-        cached_snapshot: CachedSnapshot,
+        /// The approved outage window.
+        disaster_window: DisasterWindow,
     },
 }
 
@@ -190,10 +189,10 @@ impl std::fmt::Debug for TrustMode {
                 .finish_non_exhaustive(),
             #[cfg(feature = "admission-trust")]
             TrustMode::Disaster {
-                cached_snapshot, ..
+                disaster_window, ..
             } => f
                 .debug_struct("TrustMode::Disaster")
-                .field("captured_at_ms", &cached_snapshot.captured_at_ms)
+                .field("opened_at_ms", &disaster_window.opened_at_ms)
                 .finish_non_exhaustive(),
         }
     }

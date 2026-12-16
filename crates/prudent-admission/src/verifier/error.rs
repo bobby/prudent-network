@@ -118,10 +118,7 @@ pub enum VerifierError {
     #[error("issuer DID document missing service entry: {0}")]
     MissingServiceEntry(&'static str),
 
-    /// The optional `did.json.sig` validation rejected the bytes.
-    /// Only fires when the verifier was constructed with a pinned
-    /// Site root key; without a pinned root, TLS authenticity is the
-    /// sole authentication mechanism per ADMISSION.md §9.
+    /// Offline DID companion or pinned revision validation failed.
     #[error("did.json.sig rejected: {0}")]
     DidSigInvalid(#[from] DidSigError),
 
@@ -356,7 +353,10 @@ pub enum VerifierError {
     #[error("RAC issuer mismatch: expected {expected}, got {actual}")]
     RacIssuerMismatch { expected: String, actual: String },
 
-    /// `now > rac.valid_until` — the 1-hour validity window elapsed.
+    #[error("RAC validation requires an approved deployment audience")]
+    RacDeploymentPolicy,
+
+    /// The decision reaches or exceeds the exclusive RAC expiry.
     #[error("RAC expired: now={now} > valid_until={valid_until}")]
     RacExpired { now: u64, valid_until: u64 },
 
@@ -371,6 +371,9 @@ pub enum VerifierError {
     #[cfg(feature = "durable-status")]
     #[error("recovered disaster authorization grants no local peer access")]
     DisasterPeerScope,
+
+    #[error("disaster verification requires the configured Admission audience")]
+    DisasterDeploymentMismatch,
 
     // --- Phase 1B.5: Disaster Mode (ADR-0022) ---------------------
     /// Verifying a disaster-issued credential's officer quorum failed

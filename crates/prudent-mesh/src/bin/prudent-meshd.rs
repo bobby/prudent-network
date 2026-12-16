@@ -180,9 +180,22 @@ enum Cmd {
         #[arg(long, value_name = "NEW_FILE")]
         out: PathBuf,
     },
+    /// Fingerprint the issuing Site's complete Delta set before independent transfer.
+    #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+    NebulaDeltaFingerprint {
+        #[arg(long, value_name = "LOGGED_MEMBER")]
+        member: PathBuf,
+        #[arg(long, value_name = "HEX32")]
+        deployment: String,
+        #[command(flatten)]
+        deltas: DeltaFiles,
+        /// Explicit issuer confirmation that this credential has no active Deltas.
+        #[arg(long, conflicts_with = "delta", required_unless_present = "delta")]
+        empty: bool,
+    },
     /// Project a witnessed device's verified admission into a Nebula issuance manifest.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-    ProjectNebulaEnrollment(NebulaProjection),
+    ProjectNebulaEnrollment(Box<NebulaProjection>),
     /// Check the recorded device for an authenticated withdrawal and spool its marker.
     #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
     ReconcileNebulaWithdrawal {
@@ -329,7 +342,35 @@ fn main() -> ExitCode {
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 #[derive(clap::Args, Debug)]
+struct DeltaFiles {
+    #[arg(long)]
+    delta_issued_at_ms: u64,
+    #[arg(long)]
+    delta_valid_until_ms: u64,
+    /// Logged Capability Delta. Repeat in issuing Site order.
+    #[arg(long, value_name = "FILE")]
+    delta: Vec<PathBuf>,
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+impl DeltaFiles {
+    fn into_set(self) -> prudent_mesh::daemon::trust_anchors::NebulaDeltaSet {
+        prudent_mesh::daemon::trust_anchors::NebulaDeltaSet {
+            issued_at_ms: self.delta_issued_at_ms,
+            valid_until_ms: self.delta_valid_until_ms,
+            paths: self.delta,
+        }
+    }
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+#[derive(clap::Args, Debug)]
 struct NebulaProjection {
+    #[command(flatten)]
+    deltas: DeltaFiles,
+    /// Independently authenticated current issuer fingerprint, including for an empty set.
+    #[arg(long, value_name = "SHA256", value_parser = parse_history_fingerprint)]
+    expected_delta_fingerprint: [u8; 32],
     #[arg(long, value_name = "FILE")]
     config: PathBuf,
     #[arg(long, value_name = "FILE")]
@@ -348,7 +389,7 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
-    /// Maximum age in milliseconds of a required status bucket, measured from signed issue time.
+    /// Maximum age of each required status bucket and the issuer Delta approval, from their respective issue times.
     #[arg(long, value_name = "MS", value_parser = parse_enrollment_status_age)]
     status_max_age_ms: Option<std::num::NonZeroU64>,
     /// Host-only Site DID permitted to publish a presented federation link. Repeat for each issuer.
@@ -394,6 +435,30 @@ fn parse_history_fingerprint(value: &str) -> Result<[u8; 32], &'static str> {
     Ok(digest)
 }
 
+#[cfg(feature = "admission-trust")]
+fn maintenance_time(
+    config: &prudent_mesh::daemon::DaemonConfig,
+) -> Result<prudent_core::clock::DecisionTime, DaemonError> {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(DaemonError::Runtime)?;
+        let (clock, _) =
+            runtime.block_on(prudent_mesh::daemon::configured_authority_clock(config))?;
+        Ok(clock.decision())
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        use prudent_core::clock::{DecisionTime, RegressionCheckedClock, SystemClock};
+        let _ = config;
+        Ok(DecisionTime::new(std::sync::Arc::new(
+            RegressionCheckedClock::new(std::sync::Arc::new(SystemClock)),
+        )))
+    }
+}
+
 fn dispatch(cli: Cli) -> Result<(), DaemonError> {
     match cli.cmd {
         #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
@@ -405,10 +470,8 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
         }
         #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
         Cmd::ApplySiteRootTransition { config, proof } => {
-            use prudent_core::clock::{DecisionTime, SystemClock};
-
             let config = validate_config(&config)?;
-            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let time = maintenance_time(&config)?;
             let floor = prudent_mesh::daemon::trust_anchors::apply_site_root_transition(
                 &config, &proof, time,
             )?;
@@ -446,12 +509,8 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
         }
         #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
         Cmd::StatusHistoryFingerprint { config, expected } => {
-            use prudent_core::clock::{DecisionTime, SystemClock};
-
             let config = validate_config(&config)?;
-            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
-            let digest =
-                prudent_mesh::daemon::trust_anchors::status_history_fingerprint(&config, &time)?;
+            let digest = prudent_mesh::daemon::trust_anchors::status_history_fingerprint(&config)?;
             if expected.is_some_and(|expected| expected != digest) {
                 return Err(DaemonError::StatusHistoryFingerprintMismatch);
             }
@@ -465,19 +524,15 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             bucket_url,
             bucket,
         } => {
-            use prudent_core::{
-                clock::{DecisionTime, SystemClock},
-                credentials::{DidUri, StatusListRef},
-            };
+            use prudent_core::credentials::{DidUri, StatusListRef};
 
             let config = validate_config(&config)?;
             let issuer =
                 DidUri::new(&issuer).map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
             let reference = StatusListRef::new(&bucket_url, bucket, 0)
                 .map_err(|_| DaemonError::StatusHistoryInspectionReference)?;
-            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
             let summary = prudent_mesh::daemon::trust_anchors::retained_status_summary(
-                &config, &time, &issuer, &reference,
+                &config, &issuer, &reference,
             )?;
             println!(
                 "{}",
@@ -504,15 +559,12 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             note,
             observed_at_seconds,
         } => {
-            use prudent_core::clock::{Clock, SystemClock};
             use prudent_mesh::daemon::checkpoint;
 
             let config = validate_config(&config)?;
             let history = checkpoint::configured_history(&config)?;
-            if observed_at_seconds > SystemClock.now_ms() / 1_000 {
-                return Err(DaemonError::CheckpointObservationInFuture);
-            }
-            checkpoint::initialize(history, &note, observed_at_seconds)?;
+            let time = maintenance_time(&config)?;
+            checkpoint::initialize(history, &note, observed_at_seconds, time)?;
             println!(
                 "initialized checkpoint history at {}",
                 history.path.display()
@@ -525,12 +577,11 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             note,
             proof,
         } => {
-            use prudent_core::clock::{DecisionTime, SystemClock};
             use prudent_mesh::daemon::checkpoint;
 
             let config = validate_config(&config)?;
             let history = checkpoint::configured_history(&config)?;
-            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
+            let time = maintenance_time(&config)?;
             let checkpoint = checkpoint::advance(history, &note, &proof, time)?;
             println!(
                 "checkpoint tree size {} first observed at {}",
@@ -540,7 +591,6 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
         }
         #[cfg(all(feature = "admission-trust", unix, not(madsim)))]
         Cmd::RefreshCheckpointHistory { config, log_url } => {
-            use prudent_core::clock::{DecisionTime, SystemClock};
             use prudent_mesh::daemon::checkpoint;
 
             let config = validate_config(&config)?;
@@ -550,10 +600,13 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
                 .enable_all()
                 .build()
                 .map_err(DaemonError::Runtime)?;
-            let time = DecisionTime::new(std::sync::Arc::new(SystemClock));
-            let checkpoint = runtime
-                .block_on(source.refresh(time))
-                .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))?;
+            let checkpoint = runtime.block_on(async {
+                let (clock, _) = prudent_mesh::daemon::configured_authority_clock(&config).await?;
+                source
+                    .refresh(clock.decision())
+                    .await
+                    .map_err(|source| DaemonError::CheckpointRefresh(Box::new(source)))
+            })?;
             println!(
                 "checkpoint tree size {} first observed at {}",
                 checkpoint.tree_size, checkpoint.observed_at
@@ -591,7 +644,20 @@ fn dispatch(cli: Cli) -> Result<(), DaemonError> {
             out,
         } => nebula_host_key::authorize(&deployment, &member_keys_dir, &nebula_public_key, &out),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
-        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(request),
+        Cmd::NebulaDeltaFingerprint {
+            member,
+            deployment,
+            deltas,
+            ..
+        } => {
+            let fingerprint = deltas
+                .into_set()
+                .fingerprint(nebula_deployment(&deployment)?, &member)?;
+            println!("{}", hex::encode(fingerprint));
+            Ok(())
+        }
+        #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+        Cmd::ProjectNebulaEnrollment(request) => cmd_project_nebula_enrollment(*request),
         #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
         Cmd::ReconcileNebulaWithdrawal {
             config,
@@ -691,6 +757,8 @@ fn parse_enrollment_status_age(value: &str) -> Result<std::num::NonZeroU64, &'st
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
     let NebulaProjection {
+        deltas,
+        expected_delta_fingerprint,
         config,
         presentation,
         witnessed_device,
@@ -707,16 +775,11 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         nebula::{NebulaAgent, NebulaAgentConfig},
         MemberView,
     };
-    use prudent_core::{
-        clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
-        credentials::DidUri,
-        identity::PubkeyThumbprint,
-    };
+    use prudent_core::{credentials::DidUri, identity::PubkeyThumbprint};
     use prudent_mesh::daemon::{
         nebula_reconcile,
         trust_anchors::{verify_nebula_enrollment, WitnessedNebulaHost},
     };
-    use std::sync::Arc;
 
     let invalid_site = || DaemonError::NebulaEnrollment("invalid federation publication Site");
     if federation_publication_sites.len() > prudent_admission::discovery::MAX_DISCOVERY_FETCHES {
@@ -734,12 +797,15 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
+    let config = validate_config(&config)?;
     let clock = match authority_time_socket {
         Some(path) => runtime
             .block_on(prudent_admission::local_time::load_operator_time(&path))
             .map_err(DaemonError::NebulaAuthorityTime)?,
         None => {
-            DecisionTimeSource::Point(Arc::new(RegressionCheckedClock::new(Arc::new(SystemClock))))
+            runtime
+                .block_on(prudent_mesh::daemon::configured_authority_clock(&config))?
+                .0
         }
     };
     let deployment = nebula_deployment(&deployment)?;
@@ -748,13 +814,14 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
             "manifest and withdrawal record require different paths",
         ));
     }
-    let config = validate_config(&config)?;
     let authorization = nebula_host_key::read_authorization(&host_key_authorization)?;
     let (verified, host_key) = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
         WitnessedNebulaHost {
             device: PubkeyThumbprint(device),
+            deltas: deltas.into_set(),
+            expected_delta_fingerprint,
             deployment,
             authorization,
         },
@@ -831,9 +898,7 @@ fn cmd_reconcile_nebula_withdrawal(
     spool: PathBuf,
     authority_time_socket: Option<PathBuf>,
 ) -> Result<(), DaemonError> {
-    use prudent_core::clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock};
     use prudent_mesh::daemon::nebula_reconcile::EnrollmentRoster;
-    use std::sync::Arc;
 
     let roster = check_inventory_roster
         .then(|| EnrollmentRoster::read(std::io::stdin().lock()))
@@ -843,16 +908,18 @@ fn cmd_reconcile_nebula_withdrawal(
         .enable_all()
         .build()
         .map_err(DaemonError::Runtime)?;
+    let config = validate_config(config)?;
     let clock = match authority_time_socket {
         Some(path) => runtime
             .block_on(prudent_admission::local_time::load_operator_time(&path))
             .ok(),
-        None => Some(DecisionTimeSource::Point(Arc::new(
-            RegressionCheckedClock::new(Arc::new(SystemClock)),
-        ))),
+        None => runtime
+            .block_on(prudent_mesh::daemon::configured_authority_clock(&config))
+            .ok()
+            .map(|(clock, _)| clock),
     };
     let report = runtime.block_on(prudent_mesh::daemon::nebula_reconcile::reconcile(
-        validate_config(config)?,
+        config,
         nebula_deployment(deployment)?,
         records,
         roster,

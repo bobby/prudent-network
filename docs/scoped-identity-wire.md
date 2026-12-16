@@ -188,6 +188,215 @@ time_floor_ms = 0
   between stores remains open.
 
 
+## Proposed Admission audience profile
+
+Provision an opaque, nonzero 32-byte audience independently at each issuer and
+relying verifier. A Nebula pilot deployment uses its full approved deployment
+identifier as the Admission audience. Sites that deliberately federate into that
+deployment share that audience. Separate deployments have distinct audiences
+even when both trust the same issuer keys. Native Mesh's routing GID and an
+application's correspondent identity each have their own role.
+
+For a native daemon configured with an admission snapshot, set
+`native_admission_audience` to the approved audience as 64 lowercase
+hexadecimal digits. Native peers check their received membership and
+federation evidence against this value. Configure it independently of the
+routing GID and stage freshly signed credentials and receipts before
+starting the daemon. Changing the audience requires a restart. Nebula
+projection uses its explicit deployment argument.
+
+```cddl
+admission-audience = bstr .size 32
+```
+
+For Member VCs, Cross-Site Trust Credentials, Federation Groups and Capability
+Deltas, use the raw audience bytes as the binding in the operation-selected
+COSE context. The purpose labels and CBOR payload schemas stay as registered.
+The exact external AAD is the literal `prudent-cose-v1\0`, the 8-byte
+big-endian purpose length and purpose bytes, then the 8-byte big-endian
+binding length and all 32 audience bytes. The same context enters the private
+transparency commitment for each artifact. Rust and Go check the
+[shared context vectors](../spec/vectors/cose/admission-audience.tsv).
+Status signatures and public
+checkpoint signatures stay tied to their own publishers. The verifier matches
+status and receipt evidence to the already authenticated claims.
+
+Both the issuer and the relying service derive their context from local
+deployment policy. The relying service checks the entire presented path
+against one expected audience and applies its existing trust anchors,
+capabilities, status checks and log requirements. A proof for a different
+audience, a mixture of audiences, or a proof signed with empty binding fails
+under this profile. The relying verifier does not derive its expectation from
+the signed artifact, a sender-supplied identifier or the DNS name.
+
+Roll out the profile by provisioning the audience, issuing fresh credentials
+and federation objects, and updating wallets, issuers and consumers together.
+A verifier in this profile cannot fall back to empty binding. The existing
+wire encodings remain the same shape. Old signatures and their receipts
+cannot be reused in this profile. Use separate device keys across audiences
+to avoid correlating a device by its public keys in both deployments.
+
+For federation provisioning, use `prepare_x_site_tc`, `prepare_federation_group`
+and `prepare_capability_delta` with the audience provisioned at the issuing
+Site. Submit the pending request to the configured content log and use the
+returned detached carrier. Serve the exact carrier bytes used in presentations.
+For a Site's X-Site Trust Bundle, `encode_x_site_publication` checks each
+carrier's issuer, audience, and inclusion against the Site's configured keys
+and authenticated checkpoint history before producing the bytes for the
+existing HTTPS publication endpoint. The receiving service still checks
+publication, authority, validity and status. A Site publishes only trust
+links in this bundle. Member credentials stay on their separate delivery path.
+
+Use the Site's existing `prudent-enrollmentd` config and independently
+maintained checkpoint history to stage the complete replacement bundle.
+When the Site config specifies authenticated time, the command reads it from
+the Site's private operator socket.
+
+Prepare issuance from the canonical, unsigned credential payload approved
+by the Site operator. For a cross-Site trust link, pass the approved
+issuer-side parent scopes and cite the subject Site's independently
+authenticated key snapshot in the claim. Use `federation-group` or
+`capability-delta` for the corresponding claims, with their own allocated
+status entries and approved scope. Only `x-site-trust` takes parent scopes.
+
+```sh
+prudent-enrollmentd federation-prepare \
+  --config "$site_config" --kind x-site-trust \
+  --claim "$approved_link_claim" --parent-scope mesh.peer \
+  --out "$private_pending"
+prudent-enrollmentd federation-submit \
+  --config "$site_config" --kind x-site-trust \
+  --pending "$private_pending" --out "$retained_logged_trust_link"
+```
+
+Use absolute paths in private directories for pending requests and issued
+carriers. Repeat `--parent-scope` for each approved parent scope. If
+submission fails, retry `federation-submit` with the same pending file to send
+the identical blinded request. Keep the pending file private. Update the
+independently maintained checkpoint history before staging inclusion evidence
+that it has yet to authenticate.
+
+```sh
+prudent-enrollmentd federation-bundle \
+  --config "$site_config" \
+  --checkpoint-history "$checkpoint_history" \
+  --carrier "$retained_logged_trust_link" \
+  --out "$new_bundle"
+```
+
+Repeat `--carrier` for every trust link that should remain in the
+publication. Omitting the flag stages an empty publication. The command
+writes a new output file and leaves the bundle currently served over HTTPS
+in place. Install the completed bundle through the Site's existing publisher
+at the DID service URL.
+
+This profile covers the logged membership authority set. A selected
+deployment also needs explicit issuer, wallet, federation publication and
+verifier provisioning, plus independent Rust and Go enforcement. Enrollment
+proofs, reaffirmation challenge and response, application authorization and
+offline issuance have separate entries in the inventory below.
+
+## Adding a device at one Site
+
+The current device hybrid-signs a distinct device-addition approval under the
+configured Admission audience. The approval binds the digest of its exact
+signed Member VC to the new device's full thumbprint and exact target status
+reference. Both bounds of the Site's decision time must fit within the
+approval's signed interval of at most ten minutes. The Site independently
+witnesses the new keys and verifies the approving membership against the
+current status and independently retained checkpoint history. Only direct
+membership in the same issuing Site and deployment can approve an additional
+device through this path.
+
+The requested new capabilities must be a subset of the approving membership.
+The new credential's expiry cannot exceed the approving credential's
+expiry. The Site checks that the approving device's status remains current
+and unrevoked through offer redemption and credential release, bounded by
+the original approval and authenticated membership deadlines. The exact
+unused status slot is reserved durably before releasing the offer. That slot
+provides the approval's single-use identity, including across restart. The
+stock wallet proves possession of its independently generated new keys in
+its own bound enrollment challenge.
+
+The approval and approving credential remain with the devices and private
+operator workflow. They are absent from the issued Member VC, wallet offer,
+and public log. The Site's approval gives network enrollment authority for
+that device. Application contact trust still follows the selected app's
+witnessed procedure.
+
+[Device addition CDDL](../spec/cddl/credentials/device-addition.cddl)
+
+## Planned device rotation at one Site
+
+The still-enrolled device signs a rotation approval for the exact successor
+key set and unused status reference. The signed member digest identifies
+the exact predecessor credential. Use the same canonical claim fields and
+ten-minute maximum approval interval as device addition. Use the distinct
+`device-rotation` COSE purpose and the verifier's configured Admission
+audience. Neither action's approval validates for the other action.
+
+At preparation, the Site must verify the current direct membership, exact
+target reservation, approval interval, and effective capability ceiling.
+The pending transition must retain the predecessor and successor, its
+authority deadline and ceiling across restart. Only one transition may
+reserve a successor for a device. A staged approval cannot issue a grant.
+The successor must prove possession of its own keys. The Site must verify
+authenticated withdrawal of every predecessor slot before offering successor
+authority, and it must withhold issuance while authority is uncertain.
+An expired approval requires a new approval while the predecessor can still
+authorize a rotation, or witnessed recovery after withdrawal. Keep
+transition records private and require separate correspondent reverification.
+
+Use the [Site rotation commands](site-enrollment-service.md#rotate-a-witnessed-device)
+to prepare and complete this transition. Preparation reserves one successor
+and blocks further enrollment of the prior device under this Site and
+deployment. Current credentials continue under their status policy until
+withdrawal. The protected reservation records the authority and credential
+deadlines and the digest of the approved Site root and grant scope. The Site
+checks that configuration again at cutover. Completion issues one offer and
+retains the committed reservation across restart. The same authority deadline
+applies through token exchange and credential release. The Site can cancel a
+prepared reservation even with unavailable time or status. Cancellation
+keeps the target slot and keys unavailable and clears the predecessor's
+reservation without changing its signed status. An offer may have left the
+Site once committed, so recovery requires authenticated withdrawal of the
+committed successor before witnessed replacement.
+
+## Witnessed device replacement at one Site
+
+The stock Site operator can authorize replacement of a lost device in the
+current issuer, deployment and status bucket after independently witnessing
+fresh device keys. The operator identifies the exact prior device
+thumbprint and one assigned slot. The Site checks the original audience and
+full device thumbprint against its private enrollment reservations. It
+requires one authenticated, current bucket view showing revocation of every
+slot reserved for that device in the selected audience. It allows one
+distinct successor for the device, regardless of which prior slot was named.
+Subsequent offers in that namespace and audience refuse the replaced keys.
+The new device uses the normal witnessed enrollment proof for fresh keys.
+The reservation does not reestablish application contact trust or move keys.
+
+The Site stores one [117-byte record](../spec/cddl/local/enrollment-reservation.cddl)
+per reserved index in the existing Site, status URL, and bucket namespace.
+The record contains the Admission audience, full device thumbprint,
+predecessor slot, and rotation state and limits. An all-ones predecessor
+denotes enrollment without a predecessor. The reservation consumes its index across all
+audiences served by the namespace. The private namespace lock and one
+atomic durable record prevent concurrent successor forks. The supervised
+state fingerprint includes the exact reservation contents, keyed by index
+and ordered ascending. No device identifiers, predecessor links or human
+details are added to the offer, public log entry, or Member VC.
+
+Hold the protected slot records and independent state fingerprint through
+restart and restore. A reservation can remain after unsuccessful delivery.
+Do not recycle a slot or authorize a second successor for the same device.
+The [operator procedure](site-enrollment-service.md#authorize-a-witnessed-replacement)
+reads one device's reservation list under the namespace lock and keeps the
+report private. A Site authorizes resolution using its witnessed enrollment
+process and retains the audit trail. This operator flow covers same-Site
+replacement in a single status bucket; separate application reverification
+and receiver withdrawal apply to the pilot.
+
 ## Signed scope inventory
 
 The expected binding for an operation comes from the verified request,
@@ -196,6 +405,22 @@ A verifier never learns its expected binding solely from the incoming object.
 Signed fields and external AAD may each carry context. Required values must
 agree wherever both are present. Preserve a portable issuer object only when
 its consumer checks the separate audience-bound access evidence.
+
+For witnessed enrollment in a provisioned deployment, `oid4vci-proof` uses a
+96-byte external binding. Concatenate the approved Admission audience, the
+full witnessed device thumbprint, and SHA-256 of the normalized HTTPS issuer
+base URL, including its final slash. The existing proof payload authenticates
+the issuer DID and the nonce for the current access token. The proof purpose
+and credential configuration select the issuance action. The issuer derives
+its expected binding from local policy and the witnessed keys. It verifies
+the proof before the credential request can consume the token, check current
+status, or submit an issuance to the log.
+The standalone native phone signer requires the approved deployment and
+canonical issuer-base digest. It derives the full device thumbprint from its
+local keys and produces the same proof bytes as the HTTPS wallet. The
+Rust issuer, Rust HTTPS wallet and Go conformance issuer require an explicit
+deployment audience. The issuer also binds the signed Member VC and its
+private log commitment to that audience.
 
 The inventory covers the current closed `CosePurpose` registry. A proposed
 binding is an implementation requirement for the corresponding retained path.
@@ -214,12 +439,14 @@ isolation.
 | `federation-group` | Bind the authorized federation audience and exact group under the configured authority. Check membership and capability ceilings on the receiving path. |
 | `capability-delta` | Bind to the exact audience, issuer, target credential or lineage and authorized authority epoch. Changes cannot exceed the checked parent policy. |
 | `reaffirmation` | Bind the expected Site and audience, subject device and original authenticated membership ceiling. Treat this as reaffirmation of a key for that scope. A service still checks access authority. |
-| `offline-offer` | Verify the intended issuer, audience and issuance action against the local officer/issuer policy before redemption. Keep single-use storage bound to that authorized issuer and offer identity. |
-| `meshcore-psk` | Verify the expected Site, full recipient and exact LoRa group. Apply the local group and generation checks before installing key material. |
+| `device-addition` | Verify the configured Admission audience, direct approving membership, exact successor keys and target status slot. Recheck the approving membership status through issuance. |
+| `device-rotation` | Bind the exact predecessor credential, successor keys and slot to the expected Admission audience. Require current authority at preparation and authenticated withdrawal before cutover. |
+| `offline-offer` | Use the approved audience as the COSE external binding. Authenticate the embedded logged Member VC under the same audience and issuing Site, and match the expected device before claiming redemption. |
+| `meshcore-psk` | Require the pinned Site key, exact group, full recipient and independently approved rotation ID before releasing key material. |
 | `status-bucket` | Keep publisher-scoped portability. Check the pinned issuer and exact canonical URL, bucket and index from already audience-authorized evidence. A valid bucket grants no standalone access. |
-| `status-snapshot` | Bind the pinned publisher and catalogue, and use a configured audience where the snapshot carries authorization policy. An issuer's shared snapshot may serve several authorized domains without authorizing admission to any of them. |
-| `status-mutation` | Retain the expected issuer binding. Route the mutation only through the correct authenticated publisher, reference and stream policy. Denial evidence can affect every authorized reference to that issuer object. |
-| `did-document` | Bind the configured Site DID/origin and applicable authority epoch. A document establishes issuer keys. Audience-specific admission remains a separate verifier decision. |
+| `status-snapshot` | Bind the pinned publisher and independently provisioned status catalogue. A catalogue can supply status across authorized deployments that share the same bucket namespace. |
+| `status-mutation` | Bind the pinned publisher and status catalogue in both the signature and the log commitment. Apply revocation only to an authorized reference in that catalogue, with per-catalogue sequencing. |
+| `did-document` | Bind the configured Site DID and current full root thumbprint. Offline verification requires the independently approved body revision. A verified document supplies discovery metadata under the pinned authority. |
 | `site-root-successor` | Bind the relying Site scope and sign the full canonical transition claim with the replacement keys. |
 | `site-root-predecessor` | Bind the relying Site scope and exact transition event under the still-pinned predecessor keys. |
 | `site-root-recovery` | Bind the relying Site scope and exact transition event under the independently pinned recovery quorum. |
@@ -235,9 +462,60 @@ isolation.
 | `l2-pairwise-response` | Retain configured group context under ADR-0138. Check the matching initiation and participants before accepting keys. |
 | `tls-key-delegation` | Retain explicit checks of the configured GID, expected certificate role/key, full four-key binding, derived address and validity. A valid delegation still requires live proof of possession and applicable admission. |
 
-Additional retained signatures need their own checks. Bind the raw RAC proof
-to the verified challenge, expected Site key and selected scope. Bind each raw
-officer authorization to the full deployment, round and intended subject.
+Reaffirmation requires a configured deployment and uses the full Admission audience
+in the challenge and RAC COSE external bindings. The member signs the
+authenticated challenge fields and pinned Site key, followed by the
+length-prefixed audience, under the literal `prudent-rac-proof-v3\0` tag.
+The Site keeps each challenge with its issuing Site, signing key, and
+audience and checks them before redemption. The verifier checks the RAC under the
+currently authenticated membership's policy and original authority ceiling.
+
+An offline offer for a provisioned deployment carries the complete logged
+Member VC. Use the deployment's retained authenticated status and checkpoint
+sources. Verify the offer and device binding before consuming the issuer's
+offer ID. Each Site allocates offer IDs uniquely across its deployments, so
+the issuer and offer ID remain the single-use key. Recheck the trusted
+interval and authenticated credential deadline before and after committing.
+
+### Deployment-scoped disaster issuance
+
+The operator provisions the nonzero 32-byte Admission audience, 5-byte
+network GID, Site DID, current Site key set, expected officer generation and
+active round identifier independently of presented evidence. The generation is SHA-256 of the complete
+canonical `DisasterOfficerSet` payload. The authenticated, Site-signed roster
+must match that exact generation. The 133-byte binding is the concatenation
+below. Every component has a fixed width.
+
+```text
+admission_audience[32] || network_GID[5] ||
+SHA-256(UTF-8(Site_DID))[32] || Site_root_key_set_thumbprint[32] ||
+officer_generation[32]
+```
+
+Use the full binding in the COSE external AAD of each original log entry and
+of the reconciliation batch, including its private content-log commitment.
+The round identifier, timestamps and predecessor remain in the signed entry
+payload. The raw role inputs use the literal tags
+`prudent-disaster-officer-v2\0` and `prudent-disaster-site-root-v2\0`.
+Each tag is followed by the RFC 8949 deterministic claim used by ADR-0143,
+preceded by its u64 big-endian byte length. Append the u64 big-endian binding
+length and the full binding. The signed claim covers the exact round,
+issuance, device key set, capabilities and validity. Deployment-scoped
+issuance requires exactly `mesh.peer`. The existing Site-scoped roster
+signature stays portable across rounds that explicitly pin that generation.
+
+The local SQLite schema version 2 stores the binding beside the Site root
+and round pins. The empty floor still denotes a freshly provisioned store.
+For a nonempty scoped floor, start the hash with the literal
+`prudent-disaster-log-recovery-v2\0` followed by the length-prefixed binding,
+then the original sequence of root thumbprint, round, length-prefixed Site
+DID and exact length-prefixed signed record bytes. A separately retained
+floor and authoritative local policy are required at restart. A closed
+round denies recovered peer access. SQLite schema version 1 files require
+fresh provisioning before use with this pre-release implementation.
+
+### Other retained signatures
+
 The current AEM control frames use the direct network-bound QUIC peer.
 ADR-0145 retires the unused PinSketch failure signing input. #79 tracks the inventory and conformance of raw signing inputs,
 including the remaining digest-based inputs. ADR-0143 specifies the literal

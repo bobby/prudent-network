@@ -16,7 +16,6 @@ use thiserror::Error;
 use crate::codec::{
     cbor::CodecError,
     cose_sign1::{CoseSign1Error, Ed25519Envelope},
-    CosePurpose,
 };
 use crate::credentials::{CredentialError, MAX_BUCKET_URL_LEN, MAX_DID_URI_LEN};
 
@@ -204,15 +203,16 @@ impl StatusSnapshot {
         })
     }
 
-    /// Authenticate the indexed data against the caller's pinned Site. The
+    /// Authenticate the indexed data against the pinned Site and catalogue. The
     /// caller checks the time proof, signed bucket, and applicable authority.
     pub fn verify(
         wire: &[u8],
         issuer: &crate::credentials::DidUri,
+        catalogue: super::StatusCatalogueId,
         key: &ed25519_dalek::VerifyingKey,
     ) -> Result<Self, StatusSnapshotError> {
         let envelope = Ed25519Envelope::decode_with_limit(wire, MAX_SIGNED_SNAPSHOT_BYTES)?;
-        envelope.verify(CosePurpose::StatusSnapshot, key)?;
+        envelope.verify(catalogue.bind(issuer).snapshot_context(), key)?;
         let snapshot = Self::decode_payload(&envelope.payload)?;
         if snapshot.issuer_did != *issuer {
             return Err(StatusSnapshotError::IssuerMismatch);

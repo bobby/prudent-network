@@ -13,7 +13,9 @@ Start with the same approved Site profile that the
 [Android build uses](../../android/witness-app/README.md#prepare-the-signed-app-profile).
 Use the served issuer URL and the approved TLS roots. The
 [Site issuer service](../../../../../docs/site-enrollment-service.md) supplies
-witnessed offers and the wallet endpoints.
+witnessed offers and the wallet endpoints. Use its configured
+`admission_audience` as the deployment ID below. The app uses that ID to verify
+the credential and log commitment for new enrollments and saved responses.
 
 ```sh
 export PRUDENT_IOS_DEPLOYMENT="$deployment_id"
@@ -32,8 +34,10 @@ devices and signing material through the Site's authorized Apple account.
 
 Install `PrudentEnrollment.app` through the simulator tools or install the
 provisioned build on an iPhone through Xcode's Devices and Simulators window.
-Compare the app's displayed deployment ID with the operator record before
-enrollment.
+Set `status_max_age_ms` in the shared profile to the approved
+`retained_authority_max_age_ms`. Compare the app's displayed deployment ID
+and **Maximum status age** with the operator record before enrollment and
+after restart.
 
 The hosted iOS workflow links a synthetic arm64 build against the iPhoneOS
 SDK and checks its Mach-O platform. To reproduce that check on macOS with a
@@ -63,11 +67,18 @@ provisioned build for installation.
    original Mobile Nebula setup and complete the
    [physical acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
 
-A restart preserves the identity, histories, and verified credential. Before
-export or Mobile Nebula authorization, the wallet checks the saved credential
+A restart or update for the same deployment preserves its identity, histories,
+and verified credential. A deployment change requires fresh witnessed
+enrollment. Retire the previous credential through the Site's withdrawal
+process. Before export or Mobile Nebula authorization, the wallet checks the saved credential
 against the same device keys, Site signature and log without contacting the
 Site. If only the saved credential is damaged or mismatched, ask the witness
 for a fresh offer. Missing or damaged identity or history state requires the
 Site's witnessed recovery workflow. The initial
 bundled histories are installed only before the first creation of the device
 identity.
+
+Before confirming a new or changed SimpleX contact, use
+[Recheck membership](../../../README.md#recheck-membership-for-a-witnessed-comparison)
+on both enrolled phones. Compare the codes in SimpleX and keep them on the
+endpoints.

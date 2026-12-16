@@ -44,6 +44,10 @@ deadline if a source updates during the pulls. Check live status coverage
 before contacting the log mirror or federation publishers. Directly issued
 membership needs no publication pull.
 
+[ADR-0168](ADR-0168-nebula-delta-set.md) adds the issuing Site's complete
+Delta set as an independent, time-bounded projection input. Restrict
+the verified decision to that approval deadline before writing outputs.
+
 Publish a mode-0600 manifest at a new path, then use the inventory signer's
 absolute deadline and locally approved certificate cap when issuing. Keep
 the configuration, checkpoints, presentations and manifests in

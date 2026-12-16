@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bobby/prudent-network/crates/reference-impl-go/roughtime"
 	"github.com/bobby/prudent-network/crates/reference-impl-go/transparency"
 	"golang.org/x/mod/sumdb/note"
 	"golang.org/x/mod/sumdb/tlog"
@@ -53,20 +54,34 @@ func TestSiteRootLineageCommitsAndReopens(t *testing.T) {
 	if _, err := InitializeSiteRootLineage(dir, f.authority); !errors.Is(err, os.ErrExist) {
 		t.Fatalf("lineage reprovisioning: %v", err)
 	}
-	// The claim expires between the two trusted clock samples.
-	clock := func() func() (uint64, error) {
-		times := []uint64{rootCutoverMS, rootCutoverMS + 90_000}
-		return func() (uint64, error) {
-			now := times[0]
-			times = times[1:]
-			return now, nil
+	bounds := func(earliest, latest uint64) func() (roughtime.Interval, error) {
+		return func() (roughtime.Interval, error) {
+			return roughtime.Interval{EarliestMS: earliest, LatestMS: latest}, nil
 		}
-	}()
-	if _, _, err := lineage.VerifyAndCommit(genesis, f.bundle, checkpoints, f.floor, clock); !errors.Is(err, ErrTime) {
+	}
+	for _, sample := range []struct{ earliest, latest uint64 }{
+		{rootCutoverMS - 1, rootCutoverMS + 1},
+		{rootCutoverMS + 89_999, rootCutoverMS + 90_000},
+	} {
+		if _, _, err := lineage.VerifyAndCommitWithTime(genesis, f.bundle, checkpoints, f.floor, bounds(sample.earliest, sample.latest)); !errors.Is(err, ErrTime) {
+			t.Fatalf("transition straddling a time boundary: %v", err)
+		}
+	}
+	// The claim expires between the two trusted clock samples.
+	times := []roughtime.Interval{
+		{EarliestMS: rootCutoverMS, LatestMS: rootCutoverMS + 1},
+		{EarliestMS: rootCutoverMS + 89_999, LatestMS: rootCutoverMS + 90_000},
+	}
+	clock := func() (roughtime.Interval, error) {
+		now := times[0]
+		times = times[1:]
+		return now, nil
+	}
+	if _, _, err := lineage.VerifyAndCommitWithTime(genesis, f.bundle, checkpoints, f.floor, clock); !errors.Is(err, ErrTime) {
 		t.Fatalf("expired transition: %v", err)
 	}
 	now := uint64(rootCutoverMS + 2000)
-	outcome, head, err := lineage.VerifyAndCommit(genesis, f.bundle, checkpoints, f.floor, commitTime(now))
+	outcome, head, err := lineage.VerifyAndCommitWithTime(genesis, f.bundle, checkpoints, f.floor, bounds(now, now+20))
 	if err != nil || outcome != SiteRootAccepted || head.Epoch != genesis.Epoch+1 || head.TimeFloorMS != now {
 		t.Fatalf("commit result = %v, %+v, %v", outcome, head, err)
 	}

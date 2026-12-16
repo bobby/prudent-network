@@ -120,9 +120,13 @@ Prudent's context is in COSE external AAD, not the ML-DSA context argument.
 `b"prudent-cose-v1\0" || u64_be(len(purpose)) || purpose ||
 u64_be(len(binding)) || binding`. Purpose is a closed, operation-selected
 ASCII identifier from the codec registry; binding is at most 1024 bytes and is
-supplied from the verifier's expected context. Status mutations bind the
-expected issuer DID (Admission §3.5). Public bootstrap directories bind the
-configured Site DID in their directory context (ADR-0136). Root announcements
+supplied from the verifier's expected context. Status snapshots and mutations
+bind the expected Site and status catalogue (Admission §§3.5, 8.1). Scoped
+admission binds the configured deployment. Enrollment proofs also bind the
+witnessed device and issuer base. [Admission bindings](docs/scoped-identity-wire.md#signed-scope-inventory)
+
+Public bootstrap directories bind the configured Site DID in their directory
+context (ADR-0136). Root announcements
 and peer advertisements bind the exact five bytes of the configured network
 GID (ADR-0137). L2 control frames bind the configured 16-byte group ID
 (ADR-0138). Other operations may use an empty binding. The authenticated
@@ -152,6 +156,8 @@ The purpose registry is closed:
 | Artifact | Purpose bytes (ASCII) |
 |---|---|
 | Issuance proof of possession | `oid4vci-proof` |
+| Witnessed device addition approval | `device-addition` |
+| Witnessed device rotation approval | `device-rotation` |
 | Re-affirmation challenge | `reaffirmation-challenge` |
 | Member VC | `member-vc` |
 | Cross-Site trust credential | `x-site-trust` |

@@ -42,13 +42,16 @@
 //! expected purpose/context (PROTOCOLS §3.1 / ADR-0090).
 
 use prudent_core::capability::ScopeSet;
-use prudent_core::codec::cose::HybridEnvelope44;
+use prudent_core::codec::{cose::HybridEnvelope44, CoseContext, CosePurpose};
 use prudent_core::credentials::{
-    federation_group::MAX_GROUP_MEMBERS, DidUri, FederationGroup, StatusListRef, MAX_BUCKET_URL_LEN,
+    federation_group::MAX_GROUP_MEMBERS, AdmissionAudience, DidUri, FederationGroup, StatusListRef,
+    MAX_BUCKET_URL_LEN,
 };
 use prudent_core::identity::SecretKeyBundle;
 
 use super::error::FederationGroupIssueError;
+use crate::transparency::{ContentLogError, LogId, PendingLogged44};
+use prudent_core::transparency::{AnchorEntropy, CommitmentOpening};
 
 /// Inputs to [`build_federation_group`]. Grouped into a struct to
 /// avoid positional-swap mistakes on `valid_from` / `valid_until`.
@@ -85,13 +88,13 @@ impl SignedFederationGroup {
     /// credential until PendingLogged44::submit returns a detached bundle.
     pub fn prepare_logging(
         &self,
-        log: crate::transparency::LogId,
-        opening: prudent_core::transparency::CommitmentOpening,
-        entropy: prudent_core::transparency::AnchorEntropy,
-    ) -> Result<crate::transparency::PendingLogged44, crate::transparency::ContentLogError> {
-        crate::transparency::PendingLogged44::prepare(
+        log: LogId,
+        opening: CommitmentOpening,
+        entropy: AnchorEntropy,
+    ) -> Result<PendingLogged44, ContentLogError> {
+        PendingLogged44::prepare(
             self.envelope.clone(),
-            prudent_core::codec::CosePurpose::FederationGroup,
+            CosePurpose::FederationGroup,
             &self.signer_keys,
             log,
             opening,
@@ -106,6 +109,39 @@ impl SignedFederationGroup {
 pub fn build_federation_group(
     input: FederationGroupIssuanceInput,
     admin_root_secret: &SecretKeyBundle,
+) -> Result<SignedFederationGroup, FederationGroupIssueError> {
+    sign_federation_group(
+        input,
+        admin_root_secret,
+        CoseContext::new(CosePurpose::FederationGroup),
+    )
+}
+
+/// Sign a Federation Group for the configured audience and prepare its retryable log request.
+pub fn prepare_federation_group(
+    input: FederationGroupIssuanceInput,
+    admin_root_secret: &SecretKeyBundle,
+    audience: &AdmissionAudience,
+    log: LogId,
+    opening: CommitmentOpening,
+    entropy: AnchorEntropy,
+) -> Result<PendingLogged44, FederationGroupIssueError> {
+    let context = audience.context(CosePurpose::FederationGroup);
+    let draft = sign_federation_group(input, admin_root_secret, context)?;
+    Ok(PendingLogged44::prepare(
+        draft.envelope,
+        context,
+        &draft.signer_keys,
+        log,
+        opening,
+        entropy,
+    )?)
+}
+
+fn sign_federation_group(
+    input: FederationGroupIssuanceInput,
+    admin_root_secret: &SecretKeyBundle,
+    context: CoseContext<'_>,
 ) -> Result<SignedFederationGroup, FederationGroupIssueError> {
     // 1. Positive validity window.
     if input.valid_until <= input.valid_from {
@@ -158,17 +194,13 @@ pub fn build_federation_group(
         status_list_ref: input.status_list_ref,
     };
 
-    // 6. Sign the L25 domain-separated signing input (ADR-0033).
-    let payload = group.encode_payload();
-
-    let signature = prudent_core::codec::cose::HybridEnvelope44::sign(
-        payload.to_vec(),
-        prudent_core::codec::CosePurpose::FederationGroup,
+    // 6. Sign with the purpose and binding selected by the issuer.
+    let envelope = HybridEnvelope44::sign(
+        group.encode_payload(),
+        context,
         &admin_root_secret.ed25519,
         &admin_root_secret.mldsa,
-    )?
-    .signature;
-    let envelope = HybridEnvelope44 { payload, signature };
+    )?;
 
     Ok(SignedFederationGroup {
         signer_keys: prudent_core::identity::KeySetBytes::from(&admin_root_secret.public_keys()),

@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use prudent_core::{capability::Scope, clock::DecisionTime, transparency::LoggedEnvelope44};
+use prudent_core::{
+    capability::Scope, clock::DecisionTime, credentials::AdmissionAudience,
+    transparency::LoggedEnvelope44,
+};
 use reqwest::{header, Certificate, Client, RequestBuilder, StatusCode};
 use serde::de::DeserializeOwned;
 use thiserror::Error;
@@ -31,6 +34,8 @@ pub enum WalletHttpsError {
     IssuerUrl,
     #[error("credential offer does not match the approved issuer or enrollment profile")]
     Offer,
+    #[error("wallet verifier does not match the approved deployment")]
+    Audience,
     #[error("could not configure the enrollment HTTPS client")]
     Client,
     #[error("enrollment HTTPS request failed")]
@@ -54,10 +59,15 @@ pub struct WalletHttps {
     token_url: Url,
     credential_url: Url,
     client: Client,
+    audience: AdmissionAudience,
 }
 
 impl WalletHttps {
-    pub fn new(issuer_url: Url, site_tls_root: Certificate) -> Result<Self, WalletHttpsError> {
+    pub fn new(
+        issuer_url: Url,
+        site_tls_root: Certificate,
+        audience: AdmissionAudience,
+    ) -> Result<Self, WalletHttpsError> {
         let issuer_url = issuer_base(issuer_url).ok_or(WalletHttpsError::IssuerUrl)?;
         let token_url = issuer_url
             .join("token")
@@ -80,6 +90,7 @@ impl WalletHttps {
             token_url,
             credential_url,
             client,
+            audience,
         })
     }
 
@@ -94,6 +105,9 @@ impl WalletHttps {
         required_capability: Scope,
         time: DecisionTime,
     ) -> Result<(LoggedEnvelope44, VerifiedClaim), WalletHttpsError> {
+        if verifier.admission_audience() != Some(&self.audience) {
+            return Err(WalletHttpsError::Audience);
+        }
         Ok(self
             .request_credential(enrollment, offer, pin)
             .await?
@@ -127,7 +141,11 @@ impl WalletHttps {
             return Err(WalletHttpsError::Response);
         }
 
-        let credential_request = enrollment.credential_request(&nonce)?;
+        let credential_request = enrollment.credential_request_for_deployment(
+            &nonce,
+            self.issuer_url.clone(),
+            &self.audience,
+        )?;
         let json =
             serde_json::to_vec(&credential_request).map_err(|_| WalletHttpsError::Response)?;
         let credential = send_json(

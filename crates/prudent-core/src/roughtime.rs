@@ -123,15 +123,19 @@ impl RoughtimeHoldover {
         )
     }
 
-    /// Export the original age and uncertainty only while the evidence is usable.
-    pub fn trusted_anchor(&self) -> Result<RoughtimeAnchor, DecisionTimeError> {
-        self.checked_interval()?;
-        Ok(RoughtimeAnchor {
-            received: self.received,
-            received_at_ms: self.received_at_ms,
-            oldest_at_ms: self.oldest_at_ms,
-            policy: self.policy,
-        })
+    /// Export the original age and uncertainty together with the interval sampled
+    /// to establish that the evidence is still usable.
+    pub fn trusted_anchor(&self) -> Result<(RoughtimeAnchor, TimeInterval), DecisionTimeError> {
+        let interval = self.checked_interval()?;
+        Ok((
+            RoughtimeAnchor {
+                received: self.received,
+                received_at_ms: self.received_at_ms,
+                oldest_at_ms: self.oldest_at_ms,
+                policy: self.policy,
+            },
+            interval,
+        ))
     }
 
     /// Reconstruct holdover from an authenticated local publisher using the

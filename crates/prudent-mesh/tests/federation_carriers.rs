@@ -316,7 +316,7 @@ async fn native_withdrawal(hop: Option<usize>, unavailable_member_status: bool) 
                 .unwrap()])),
             recipient_presentations: Arc::new(Default::default()),
             local_vc: Arc::new(presentation(&w, false)),
-            clock: clock.clone(),
+            clock: prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
             revocation_source: Some(RevocationSource {
                 provider: w.provider.clone(),
                 poll_interval: Duration::from_millis(20),

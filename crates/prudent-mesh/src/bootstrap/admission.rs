@@ -200,21 +200,21 @@ fn verify_bootstrap_inner(
     let list = BootstrapList::decode(&signed.envelope.payload)?;
 
     // Recheck after all source/crypto work with the original decision clock.
-    let now_ms = time
-        .now_ms()
+    let now = time
+        .interval()
         .map_err(|e| AdmissionBootstrapError::SignerVerify(e.into()))?;
     signer_claim
-        .check_time()
+        .check_interval()
         .map_err(AdmissionBootstrapError::SignerVerify)?;
-    if now_ms < list.valid_from {
+    if now.earliest_ms() < list.valid_from {
         return Err(AdmissionBootstrapError::NotYetValid {
-            now_ms,
+            now_ms: now.earliest_ms(),
             valid_from: list.valid_from,
         });
     }
-    if now_ms >= list.valid_until {
+    if now.latest_ms() >= list.valid_until {
         return Err(AdmissionBootstrapError::Expired {
-            now_ms,
+            now_ms: now.latest_ms(),
             valid_until: list.valid_until,
         });
     }
@@ -229,7 +229,7 @@ fn verify_bootstrap_inner(
 
     // 8c. L7 caps on the inner list.
     list.validate()?;
-    let validity = prudent_core::clock::DecisionValidity::new(
+    let validity = prudent_core::clock::DecisionValidity::new_interval(
         time,
         list.valid_until.min(signer_claim.valid_until()),
     )

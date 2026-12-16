@@ -3,7 +3,7 @@
 //! Monotonically-sequenced revocation events. Verifiers MAY subscribe
 //! to the feed for low-latency revocation propagation; absence falls
 //! back to periodic polling of the active bucket. Each mutation is
-//! logged to Rekor so revocation events are publicly auditable.
+//! privately committed to Rekor so authorized subscribers can audit the signed events.
 
 use alloc::vec::Vec;
 
@@ -31,7 +31,7 @@ pub enum StatusMutationError {
 /// `Ed25519Envelope`; signed by the issuing Site root.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StatusMutation {
-    /// Monotonically-increasing per-issuer sequence number.
+    /// Monotonically increasing sequence within the Site and catalogue.
     /// Verifiers use this to detect gaps + replays.
     pub seq: u64,
     /// Bucket affected.

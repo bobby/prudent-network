@@ -113,22 +113,3 @@ func (document DIDDocument) ServiceEndpoint(serviceType string) (string, bool) {
 	}
 	return "", false
 }
-
-// VerifyDIDDiscovery authenticates the exact document and binds its identity
-// to the caller's expected Site. The caller selects an acceptable revision.
-func VerifyDIDDiscovery(companion, body []byte, expectedSite string, siteKey [32]byte) (DIDDocument, error) {
-	if len(body) > maxDIDDocumentBytes {
-		return DIDDocument{}, ErrDIDDocument
-	}
-	if err := VerifyDIDDocumentSignature(companion, body, siteKey); err != nil {
-		return DIDDocument{}, err
-	}
-	document, err := DecodeDIDDocument(body)
-	if err != nil {
-		return DIDDocument{}, err
-	}
-	if document.ID != expectedSite {
-		return DIDDocument{}, ErrIssuer
-	}
-	return document, nil
-}

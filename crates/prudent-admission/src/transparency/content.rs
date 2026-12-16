@@ -183,31 +183,32 @@ fn inclusion_path(leaves: &[[u8; 32]], index: usize, path: &mut Vec<[u8; 32]>) {
 /// Verify both COSE legs and the exact private commitment against locally fresh
 /// authenticated checkpoint state. `issuer` must already be authenticated by
 /// the calling protocol; this function does not authorize an issuer or claim.
-pub fn verify_logged_hybrid44(
+pub fn verify_logged_hybrid44<'a>(
     logged: &prudent_core::transparency::LoggedEnvelope44,
-    purpose: prudent_core::codec::CosePurpose,
+    context: impl Into<prudent_core::codec::CoseContext<'a>>,
     issuer: &prudent_core::identity::KeySetBytes,
     log: LogId,
     cache: &dyn super::STHCache,
     now_secs: u64,
 ) -> Result<(), ContentLogError> {
-    logged_hybrid44_deadline(logged, purpose, issuer, log, cache, now_secs).map(|_| ())
+    logged_hybrid44_deadline(logged, context, issuer, log, cache, now_secs).map(|_| ())
 }
 
-pub(crate) fn logged_hybrid44_deadline(
+pub(crate) fn logged_hybrid44_deadline<'a>(
     logged: &prudent_core::transparency::LoggedEnvelope44,
-    purpose: prudent_core::codec::CosePurpose,
+    context: impl Into<prudent_core::codec::CoseContext<'a>>,
     issuer: &prudent_core::identity::KeySetBytes,
     log: LogId,
     cache: &dyn super::STHCache,
     now_secs: u64,
 ) -> Result<u64, ContentLogError> {
     use prudent_core::transparency::{LoggedEnvelope44, MAX_LOGGED_ENVELOPE_BYTES};
+    let context = context.into();
     let logged = LoggedEnvelope44::decode_with_limit(&logged.encode()?, MAX_LOGGED_ENVELOPE_BYTES)?;
     logged
         .envelope
-        .verify_bytes(purpose, &issuer.ed25519, &issuer.mldsa)?;
-    let leaf = logged.expected_leaf(purpose, issuer, &log.0)?;
+        .verify_bytes(context, &issuer.ed25519, &issuer.mldsa)?;
+    let leaf = logged.expected_leaf(context, issuer, &log.0)?;
     verify_receipt_at(cache, log, &leaf, &logged.receipt.inclusion, now_secs)
 }
 
@@ -221,12 +222,22 @@ pub(crate) fn verify_receipt_at(
     proof: &ContentInclusion,
     now_secs: u64,
 ) -> Result<u64, ContentLogError> {
-    let deadline = cache
-        .receipt_deadline(&log, &proof.checkpoint, now_secs)
-        .map_err(|error| match error {
-            RekorError::Proof(error) => ContentLogError::Proof(error),
-            error => ContentLogError::Rekor(error),
-        })?;
+    verify_receipt_against(
+        cache.receipt_deadline(&log, &proof.checkpoint, now_secs),
+        leaf,
+        proof,
+    )
+}
+
+pub(crate) fn verify_receipt_against(
+    deadline: Result<u64, RekorError>,
+    leaf: &[u8; 32],
+    proof: &ContentInclusion,
+) -> Result<u64, ContentLogError> {
+    let deadline = deadline.map_err(|error| match error {
+        RekorError::Proof(error) => ContentLogError::Proof(error),
+        error => ContentLogError::Rekor(error),
+    })?;
     verify_content_math(leaf, proof)?;
     Ok(deadline)
 }

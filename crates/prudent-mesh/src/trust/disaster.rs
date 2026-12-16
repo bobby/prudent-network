@@ -1,19 +1,14 @@
 //! Disaster Mode trust configuration for Prudent Mesh (Phase 3D, ADR-0062).
 //!
-//! `CachedSnapshot` is a snapshot of admission state (status-list buckets +
-//! Rekor STH) captured before the transparency log became unreachable.
-//! When `TrustMode::Disaster` is active, the verifier checks incoming VC
-//! revocation status against the snapshot rather than making live queries.
+//! Admission during a declared outage uses the retained authenticated status
+//! and checkpoint histories. The ordinary verifier keeps its freshness policy.
 //!
-//! # How disaster mode works in the mesh
-//!
-//! 1. Operator detects Rekor unreachability (> 72 h per `ADMISSION.md §14`).
-//! 2. Operator calls [`CachedSnapshot::build_verifier`] with a
-//!    pre-fetched [`CachedSnapshot`] to get a disaster-mode-enabled
-//!    `Verifier`, then passes the config to the runner via
+//! 1. The operator authorizes entry under the local outage policy.
+//! 2. The operator builds the fallback from the live verifier via
+//!    [`DisasterWindow::build_verifier`] and passes it to the runner via
 //!    [`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`].
 //! 3. The runner flips `disaster_mode_active` to `1` in `/metrics`.
-//!    New QUIC connections are accepted against the cached-snapshot verifier
+//!    New QUIC connections are accepted against the retained-evidence verifier
 //!    (by switching the `PeerEndpoint`'s trust mode — Phase 3D.1 hook).
 //! 4. On Rekor recovery, the admission layer assembles a
 //!    [`prudent_admission::disaster::build_batch`] envelope and the
@@ -25,13 +20,6 @@
 //!
 //! # Lessons applied
 //!
-//! - **L7**: `CachedSnapshot::status_buckets` capped at
-//!   [`MAX_CACHED_STATUS_BUCKETS`]. The cap is enforced at the runner's
-//!   public boundary
-//!   ([`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`])
-//!   and inside [`CachedSnapshot::build_verifier`] — a snapshot with more
-//!   buckets is rejected with [`DisasterModeError::TooManyCachedBuckets`]
-//!   rather than iterated to exhaustion.
 //! - **L11**: `enter_disaster_mode` / `exit_disaster_mode` each bump a
 //!   discriminated metric; re-entry is rejected (not silently re-stamped);
 //!   `ContentLogSubmitter::submit` errors bump
@@ -39,52 +27,37 @@
 //!   success increment).
 //! - **L26**: `now_ms` is always caller-supplied; no `SystemTime::now()`.
 
-/// L7 cap on the number of status-list buckets in a [`CachedSnapshot`].
-pub const MAX_CACHED_STATUS_BUCKETS: usize = 256;
-
-use prudent_core::status_list::StatusListBucket;
 use thiserror::Error;
 
 #[cfg(feature = "admission-trust")]
 use prudent_admission::transparency::ContentLogSubmitter;
 #[cfg(feature = "admission-trust")]
-use prudent_admission::transparency::{LogId, MemorySTHCache, STHCache, SignedCheckpoint};
+use prudent_admission::verifier::Verifier;
 #[cfg(feature = "admission-trust")]
-use prudent_admission::verifier::{InMemoryStatusProvider, TrustedRoot, Verifier};
-#[cfg(feature = "admission-trust")]
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
-/// Discriminated errors raised by the Disaster Mode entry path.
-///
-/// Each variant maps to a specific operator-visible failure: an oversized
-/// snapshot, an expired snapshot, or an attempt to re-enter disaster mode
-/// while already active. Surfacing the variant lets the operator alert on
-/// the specific cause rather than diffing two metrics (L11).
+/// ADR-0065 selects the ordinary mesh peer scope during Disaster Mode.
+#[cfg(feature = "admission-trust")]
+pub(crate) static DISASTER_REQUIRED_SCOPE: LazyLock<prudent_core::capability::Scope> =
+    LazyLock::new(|| {
+        prudent_core::capability::Scope::admission("mesh.peer")
+            .expect("mesh.peer is a valid admission scope")
+    });
+
+/// Operator-visible failures during Disaster Mode entry.
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum DisasterModeError {
-    /// The supplied [`CachedSnapshot`] carries more than
-    /// [`MAX_CACHED_STATUS_BUCKETS`] status-list buckets. L7 cap on
-    /// operator-supplied data: refuse to seed an unbounded
-    /// `InMemoryStatusProvider`.
-    #[error("cached snapshot has {count} status buckets (max {max}); refusing to seed verifier")]
-    TooManyCachedBuckets {
-        /// Buckets present in the supplied snapshot.
-        count: usize,
-        /// Configured cap ([`MAX_CACHED_STATUS_BUCKETS`]).
-        max: usize,
-    },
-
-    /// The supplied [`CachedSnapshot`] is older than
-    /// [`CachedSnapshot::MAX_AGE_MS`] at `now_ms`. The verifier must not
-    /// admit VCs against a snapshot already past its 30-day window
-    /// (`ADMISSION.md §14`).
+    /// The fallback must have a deployment and preserve the live policy.
+    #[error("disaster verifier requires the approved deployment and current authority policy")]
+    AuthorityPolicyMismatch,
+    /// The current time is outside the approved half-open outage window.
     #[error(
-        "cached snapshot is {age_ms} ms old at now_ms (max {max_age_ms} ms); refusing to enter disaster mode"
+        "disaster window age {age_ms} ms is outside its allowed range (maximum {max_age_ms} ms)"
     )]
-    SnapshotExpired {
-        /// Age of the snapshot at the supplied `now_ms`.
+    WindowExpired {
+        /// Elapsed time since opening at the supplied `now_ms`.
         age_ms: u64,
-        /// Configured maximum age ([`CachedSnapshot::MAX_AGE_MS`]).
+        /// Configured maximum age ([`DisasterWindow::MAX_AGE_MS`]).
         max_age_ms: u64,
     },
 
@@ -121,125 +94,37 @@ pub enum DisasterModeError {
     EndpointHandleChangeForbidden,
 }
 
-/// A single status-list bucket captured in a [`CachedSnapshot`].
-#[derive(Clone, Debug)]
-pub struct CachedStatusBucket {
-    /// URL identifying the bucket (matches `status_list_ref.url` in member VCs).
-    pub url: String,
-    /// The bucket data at snapshot time.
-    pub bucket: StatusListBucket,
+/// The locally approved time window for mesh Disaster Mode.
+#[derive(Clone, Copy, Debug)]
+pub struct DisasterWindow {
+    /// Inclusive opening instant in Unix milliseconds.
+    pub opened_at_ms: u64,
 }
 
-/// A cached Rekor Signed Tree Head (STH) from snapshot time.
-///
-/// Used to seed the disaster-mode verifier's STH cache so that VCs
-/// whose transparency proofs reference the snapshotted tree remain
-/// verifiable during the partition.
-#[derive(Clone, Debug)]
-pub struct CachedRekorSth {
-    /// Full 32-byte C2SP checkpoint-key ID from validated verifier configuration.
-    pub log_id: [u8; 32],
-    /// Number of leaves in the log at snapshot time.
-    pub tree_size: u64,
-    /// Merkle root of the tree at snapshot time.
-    pub root_hash: [u8; 32],
-    /// Unix milliseconds when the STH was fetched.
-    pub timestamp_ms: u64,
-}
-
-/// Cached snapshot of admission state for use during Disaster Mode.
-///
-/// Carries pre-fetched status-list buckets and a Rekor STH captured
-/// before the transparency log went unreachable. The verifier accepts
-/// VCs within the snapshot window and each consumed authority deadline
-/// (ADMISSION §8 and ADR-0147).
-#[derive(Clone, Debug)]
-pub struct CachedSnapshot {
-    /// Unix milliseconds when this snapshot was captured. The verifier
-    /// rejects snapshots older than [`Self::MAX_AGE_MS`] (30 days).
-    pub captured_at_ms: u64,
-    /// Status-list buckets cached from the issuer's status provider.
-    /// Capped at [`MAX_CACHED_STATUS_BUCKETS`] (L7).
-    pub status_buckets: Vec<CachedStatusBucket>,
-    /// Rekor STH cached at snapshot time. Without one, verification that
-    /// requires an inclusion receipt reports missing checkpoint evidence.
-    pub rekor_sth: Option<CachedRekorSth>,
-}
-
-impl CachedSnapshot {
-    /// Maximum age of a `CachedSnapshot` in milliseconds (30 days).
+impl DisasterWindow {
+    /// Maximum duration of a `DisasterWindow` in milliseconds (30 days).
     pub const MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 
-    /// Returns `true` if the snapshot is still within the 30-day window.
+    /// Returns `true` between opening and the exclusive deadline.
     pub fn is_valid_at(&self, now_ms: u64) -> bool {
-        self.captured_at_ms
+        self.opened_at_ms
             .checked_add(Self::MAX_AGE_MS)
-            .is_some_and(|end| self.captured_at_ms <= now_ms && now_ms < end)
+            .is_some_and(|end| self.opened_at_ms <= now_ms && now_ms < end)
     }
 
-    /// Returns the age of the snapshot at `now_ms` in milliseconds.
+    /// Returns the elapsed time since opening at `now_ms` in milliseconds.
     pub fn age_ms(&self, now_ms: u64) -> u64 {
-        now_ms.saturating_sub(self.captured_at_ms)
+        now_ms.saturating_sub(self.opened_at_ms)
     }
 
-    /// Build a disaster-mode `Verifier` from this snapshot.
-    ///
-    /// The returned verifier is pre-configured with:
-    /// - An [`InMemoryStatusProvider`] seeded from `status_buckets`.
-    /// - A separate [`MemorySTHCache`] seeded from `rekor_sth` with a fixed
-    ///   snapshot freshness ceiling (ADR-0147).
-    /// - The supplied `trusted_roots` and `log_id`.
-    ///
-    /// Returns [`DisasterModeError::TooManyCachedBuckets`] when the
-    /// snapshot carries more than [`MAX_CACHED_STATUS_BUCKETS`] entries
-    /// (L7). The snapshot age window is NOT checked here — callers that
-    /// also want age enforcement should validate `is_valid_at(now_ms)`
-    /// first, or enter through
-    /// [`crate::routing::runner::TreeRunner::enter_disaster_mode_with_config`]
-    /// which performs both checks at the public boundary.
+    /// Select local retained admission on the live verifier. The runner
+    /// checks that the approved window still applies before activation.
     #[cfg(feature = "admission-trust")]
-    pub fn build_verifier(
-        &self,
-        trusted_roots: Vec<TrustedRoot>,
-        log_id: LogId,
-    ) -> Result<Arc<Verifier>, DisasterModeError> {
-        if self.status_buckets.len() > MAX_CACHED_STATUS_BUCKETS {
-            return Err(DisasterModeError::TooManyCachedBuckets {
-                count: self.status_buckets.len(),
-                max: MAX_CACHED_STATUS_BUCKETS,
-            });
+    pub fn build_verifier(&self, live: &Verifier) -> Result<Arc<Verifier>, DisasterModeError> {
+        if live.admission_audience().is_none() {
+            return Err(DisasterModeError::AuthorityPolicyMismatch);
         }
-
-        let status = Arc::new(InMemoryStatusProvider::new());
-        for b in &self.status_buckets {
-            status.insert(b.url.clone(), b.bucket.clone());
-        }
-
-        let sth_cache = Arc::new(MemorySTHCache::for_disaster_snapshot());
-        if let Some(sth) = &self.rekor_sth {
-            // `advance` can only fail on a non-monotonic / same-size-root
-            // conflict against a pre-existing entry. The cache was just
-            // constructed empty, so the first advance cannot collide; the
-            // `.expect` is a regression guard, not a runtime branch.
-            sth_cache
-                .advance(
-                    &LogId(sth.log_id),
-                    SignedCheckpoint {
-                        origin: "disaster-snapshot".into(),
-                        tree_size: sth.tree_size,
-                        root_hash: sth.root_hash,
-                        note_bytes: vec![],
-                        observed_at: sth.timestamp_ms / 1_000,
-                    },
-                )
-                .expect("freshly-constructed MemorySTHCache cannot reject first advance");
-        }
-        Ok(Arc::new(Verifier::new(
-            trusted_roots,
-            status as Arc<dyn prudent_admission::verifier::StatusBucketProvider>,
-            sth_cache as Arc<dyn STHCache>,
-            log_id,
-        )))
+        Ok(Arc::new(live.for_disaster_mode()))
     }
 }
 
@@ -254,13 +139,14 @@ impl CachedSnapshot {
 #[cfg(feature = "admission-trust")]
 pub struct DisasterModeConfig {
     /// A `Verifier` pre-configured for disaster mode. Construct via
-    /// [`CachedSnapshot::build_verifier`] or supply a custom one.
+    /// [`DisasterWindow::build_verifier`] using the live verifier. A custom
+    /// verifier must preserve the live endpoint's configured authority policy.
     ///
     /// This verifier is used for new QUIC connections (via
     /// `TrustMode::Disaster`) while disaster mode is active.
     pub verifier: Arc<Verifier>,
-    /// The snapshot metadata (used for age-validation and debug output).
-    pub cached_snapshot: CachedSnapshot,
+    /// The approved outage window.
+    pub disaster_window: DisasterWindow,
     /// Batch submitter for retroactive Rekor ingestion. Stored by the runner
     /// and called on `exit_disaster_mode_with_batch`. `None` means no
     /// retroactive submission (e.g., production deployments that handle it

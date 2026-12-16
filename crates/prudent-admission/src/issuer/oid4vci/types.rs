@@ -336,7 +336,9 @@ pub struct ProofOfPossession {
     /// payload MUST equal the domain-tagged, length-prefixed
     /// `POP_PAYLOAD_TAG ‖ len(c_nonce) ‖ c_nonce ‖ len(issuer_did) ‖
     /// issuer_did` structure built by `super::issuer::proof_payload`;
-    /// signature MUST be the member's Ed25519 over those bytes.
+    /// signature MUST use the member's Ed25519 key in the expected COSE
+    /// context. A deployment issuer requires the audience, device
+    /// thumbprint and canonical issuer base digest in its external binding.
     #[serde(deserialize_with = "de_envelope_string")]
     pub cose_sign1: String,
 }

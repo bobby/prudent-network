@@ -7,6 +7,8 @@ pub enum RacError {
     DecisionTime(#[from] prudent_core::clock::DecisionTimeError),
     #[error("RAC issuer requires its own matching root as the only trust anchor")]
     IssuerPolicy,
+    #[error("RAC issuer requires an approved deployment audience")]
+    DeploymentPolicy,
     #[error("membership authentication failed: {0}")]
     Membership(#[from] crate::verifier::VerifierError),
     #[error("COSE signing rejected: {0}")]
@@ -29,6 +31,8 @@ pub enum RacError {
     MemberSignatureFailed,
     #[error("challenge not found or already redeemed")]
     ChallengeNotFound,
+    #[error("retained challenge belongs to a different Site, key, or deployment")]
+    ChallengeScopeMismatch,
     #[error("challenge changed during validation")]
     ChallengeChanged,
     #[error("clock precedes challenge issuance: now={now} < issued_at={issued_at}")]

@@ -126,20 +126,45 @@ func (store *OfflineOfferStore) Close() error {
 	return store.file.Close()
 }
 
-// Redeem authenticates the offer before committing its issuer-scoped claim.
-// The returned credential must still pass the ordinary Admission verifier.
-func (store *OfflineOfferStore) Redeem(wire []byte, issuer string, key [32]byte, nowMS uint64) (*OfflineOfferClaim, error) {
-	claim, err := VerifyOfflineOffer(wire, issuer, key[:], nowMS)
-	if err != nil {
-		return nil, err
+// RedeemForDeploymentWithTime authenticates the delivery offer, exact device
+// and logged direct membership before recording the issuer's single-use claim.
+// Configure sources from independently retained status and checkpoint history.
+func (store *OfflineOfferStore) RedeemForDeploymentWithTime(wire []byte, issuer string, device [32]byte,
+	verifier *MembershipVerifier, sources MembershipSources,
+	clock func() (roughtime.Interval, error)) (*OfflineOfferClaim, error) {
+	if verifier == nil || verifier.audience == nil {
+		return nil, ErrMembershipPolicy
 	}
-	return store.redeemClaim(claim)
+	root, ok := verifier.roots[issuer]
+	if !ok {
+		return nil, ErrMembershipPolicy
+	}
+	return store.redeemWithTime(clock, func(start roughtime.Interval) (*OfflineOfferClaim, VerifiedMembership, error) {
+		offer, err := VerifyOfflineOfferForAudience(wire, issuer, root.Ed25519[:], start.LatestMS, *verifier.audience)
+		if err != nil {
+			return nil, VerifiedMembership{}, err
+		}
+		logged, err := decodeLoggedHybrid44(offer.Credential, maxOfferCredential)
+		if err != nil {
+			return nil, VerifiedMembership{}, err
+		}
+		claim, err := DecodeMemberClaim(logged.envelope.Payload)
+		if err != nil {
+			return nil, VerifiedMembership{}, err
+		}
+		if claim.Issuer != issuer || claim.Thumbprint != device {
+			return nil, VerifiedMembership{}, ErrCredentialReference
+		}
+		member, err := verifier.verifyPresentation(Presentation{Member: offer.Credential}, nil, sources, start.EarliestMS)
+		if err != nil {
+			return nil, VerifiedMembership{}, err
+		}
+		return offer, member, nil
+	})
 }
 
-// RedeemWithTime applies the bounded outage policy. A clock failure after a
-// successful commit can withhold the credential but cannot erase the claim.
-func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [32]byte,
-	clock func() (roughtime.Interval, error)) (*OfflineOfferClaim, error) {
+func (store *OfflineOfferStore) redeemWithTime(clock func() (roughtime.Interval, error),
+	authenticate func(roughtime.Interval) (*OfflineOfferClaim, VerifiedMembership, error)) (*OfflineOfferClaim, error) {
 	if clock == nil {
 		return nil, ErrTime
 	}
@@ -150,7 +175,7 @@ func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [
 	if start.EarliestMS > start.LatestMS {
 		return nil, ErrTime
 	}
-	claim, err := VerifyOfflineOffer(wire, issuer, key[:], start.LatestMS)
+	claim, member, err := authenticate(start)
 	if err != nil {
 		return nil, err
 	}
@@ -168,7 +193,10 @@ func (store *OfflineOfferStore) RedeemWithTime(wire []byte, issuer string, key [
 			return ErrTime
 		}
 		previous = at
-		return nil
+		if err := member.CheckTime(at.EarliestMS); err != nil {
+			return err
+		}
+		return member.CheckTime(at.LatestMS)
 	}
 	if err := check(); err != nil {
 		return nil, err

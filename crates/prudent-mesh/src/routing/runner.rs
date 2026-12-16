@@ -1397,7 +1397,7 @@ impl TreeRunner {
     ) -> Result<bool, crate::trust::TrustError> {
         let mut s = self.state.lock().await;
         claim
-            .check_time()
+            .check_interval()
             .map_err(|_| crate::trust::TrustError::PeerVcInvalid)?;
         if !admit_direct_peer_under_lock(&mut s, peer_thumb, self.self_thumb, &self.metrics) {
             return Ok(false);
@@ -1729,15 +1729,11 @@ impl TreeRunner {
 
     /// Enter Disaster Mode with a full [`crate::trust::disaster::DisasterModeConfig`].
     ///
-    /// Validates the supplied snapshot at the public boundary:
-    /// - Snapshot age: rejects with
-    ///   [`DisasterModeError::SnapshotExpired`] if
-    ///   `!config.cached_snapshot.is_valid_at(now_ms)` (30-day window per
+    /// Validates the approved outage window at the public boundary:
+    /// - Window age: rejects with
+    ///   [`DisasterModeError::WindowExpired`] if
+    ///   `!config.disaster_window.is_valid_at(now_ms)` (30-day window per
     ///   `ADMISSION.md §14`).
-    /// - Bucket count: rejects with
-    ///   [`DisasterModeError::TooManyCachedBuckets`] if the snapshot
-    ///   carries more than
-    ///   [`crate::trust::disaster::MAX_CACHED_STATUS_BUCKETS`] (L7).
     /// - Re-entry: rejects with
     ///   [`DisasterModeError::AlreadyInDisasterMode`] if the runner is
     ///   already in disaster mode.
@@ -1746,13 +1742,17 @@ impl TreeRunner {
     /// [`exit_disaster_mode_with_batch`] and — if an endpoint trust-mode
     /// handle has been attached via [`attach_endpoint_trust_mode`] —
     /// atomically publishes
-    /// `TrustMode::Disaster { verifier: config.verifier, cached_snapshot: config.cached_snapshot.clone() }`
+    /// `TrustMode::Disaster { verifier: config.verifier, disaster_window: config.disaster_window }`
     /// to the endpoint (Phase 3E, ADR-0063). The next
     /// [`crate::quic::transport::PeerConnection::vc_negotiate`] call
     /// loads the disaster verifier lock-free. The prior `TrustMode` is
     /// stashed in `pre_disaster_trust_mode` so
     /// [`exit_disaster_mode_with_batch`] restores it exactly rather
     /// than blindly resetting to `TofuOpen`.
+    ///
+    /// The fallback must have a deployment audience and use retained evidence.
+    /// On an admission-gated endpoint it must retain the active authority policy and the endpoint
+    /// must already use the ordinary mesh peer scope.
     ///
     /// When no endpoint handle is attached the runner still records the
     /// disaster state machine + the metric flip, and bumps
@@ -1764,8 +1764,7 @@ impl TreeRunner {
     ///
     /// [`attach_endpoint_trust_mode`]: TreeRunner::attach_endpoint_trust_mode
     /// [`exit_disaster_mode_with_batch`]: TreeRunner::exit_disaster_mode_with_batch
-    /// [`DisasterModeError::SnapshotExpired`]: crate::trust::disaster::DisasterModeError::SnapshotExpired
-    /// [`DisasterModeError::TooManyCachedBuckets`]: crate::trust::disaster::DisasterModeError::TooManyCachedBuckets
+    /// [`DisasterModeError::WindowExpired`]: crate::trust::disaster::DisasterModeError::WindowExpired
     /// [`DisasterModeError::AlreadyInDisasterMode`]: crate::trust::disaster::DisasterModeError::AlreadyInDisasterMode
     #[cfg(feature = "admission-trust")]
     pub async fn enter_disaster_mode_with_config(
@@ -1773,42 +1772,45 @@ impl TreeRunner {
         config: crate::trust::disaster::DisasterModeConfig,
         now_ms: u64,
     ) -> Result<(), crate::trust::disaster::DisasterModeError> {
-        use crate::trust::disaster::{DisasterModeError, MAX_CACHED_STATUS_BUCKETS};
+        use crate::trust::disaster::{DisasterModeError, DISASTER_REQUIRED_SCOPE};
 
-        if !config.cached_snapshot.is_valid_at(now_ms) {
-            return Err(DisasterModeError::SnapshotExpired {
-                age_ms: config.cached_snapshot.age_ms(now_ms),
-                max_age_ms: crate::trust::disaster::CachedSnapshot::MAX_AGE_MS,
+        if !config.disaster_window.is_valid_at(now_ms) {
+            return Err(DisasterModeError::WindowExpired {
+                age_ms: config.disaster_window.age_ms(now_ms),
+                max_age_ms: crate::trust::disaster::DisasterWindow::MAX_AGE_MS,
             });
         }
-        let bucket_count = config.cached_snapshot.status_buckets.len();
-        if bucket_count > MAX_CACHED_STATUS_BUCKETS {
-            return Err(DisasterModeError::TooManyCachedBuckets {
-                count: bucket_count,
-                max: MAX_CACHED_STATUS_BUCKETS,
-            });
-        }
-
-        // Build the Disaster TrustMode value before taking the state
-        // lock so the (rare) clone work stays off the critical section.
         let disaster_mode = crate::trust::TrustMode::Disaster {
             verifier: Arc::clone(&config.verifier),
-            cached_snapshot: config.cached_snapshot.clone(),
+            disaster_window: config.disaster_window,
         };
 
         let mut s = self.state.lock().await;
         if let Some(entered_at_ms) = s.disaster_entered_at_ms {
             return Err(DisasterModeError::AlreadyInDisasterMode { entered_at_ms });
         }
+        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
+        let prior = endpoint_swap.as_ref().map(|handle| handle.load_full());
+        let prior_verifier = match prior.as_deref() {
+            Some(crate::trust::TrustMode::AdmissionGated { required_scope, .. })
+                if required_scope != &*DISASTER_REQUIRED_SCOPE =>
+            {
+                return Err(DisasterModeError::AuthorityPolicyMismatch);
+            }
+            Some(crate::trust::TrustMode::AdmissionGated { verifier, .. })
+            | Some(crate::trust::TrustMode::Disaster { verifier, .. }) => Some(verifier),
+            _ => None,
+        };
+        if config.verifier.admission_audience().is_none()
+            || !config.verifier.is_disaster_mode()
+            || prior_verifier.is_some_and(|live| !config.verifier.preserves_authority_of(live))
+        {
+            return Err(DisasterModeError::AuthorityPolicyMismatch);
+        }
+
         s.disaster_entered_at_ms = Some(now_ms);
         s.disaster_batch_submitter = config.batch_submitter;
-
-        // Phase 3E (ADR-0063): swap the endpoint's TrustMode if a
-        // handle is attached. The prior mode is captured so
-        // exit_disaster_mode_with_batch restores it exactly.
-        let endpoint_swap = s.endpoint_trust_mode.as_ref().map(Arc::clone);
-        if let Some(handle) = &endpoint_swap {
-            let prior = handle.load_full();
+        if let (Some(handle), Some(prior)) = (&endpoint_swap, prior) {
             s.pre_disaster_trust_mode = Some((*prior).clone());
             handle.store(Arc::new(disaster_mode));
         }

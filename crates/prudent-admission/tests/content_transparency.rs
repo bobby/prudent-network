@@ -9,6 +9,7 @@ use prudent_core::{
     transparency::{AnchorEntropy, AnchorRequest, CommitmentOpening, LogBinding},
 };
 use serde_json::json;
+#[cfg(not(madsim))]
 use std::sync::Arc;
 
 fn request(byte: u8) -> AnchorRequest {
@@ -185,18 +186,19 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
     use prudent_admission::issuer::status_mutation::{
         prepare_status_mutation, verify_status_mutation, MAX_MUTATION_AGE_MS,
     };
-    use prudent_core::{codec::cose_sign1::Ed25519Envelope, status_list::StatusMutation};
+    use prudent_core::{
+        codec::cose_sign1::Ed25519Envelope,
+        status_list::{StatusCatalogueId, StatusMutation},
+    };
     let (pk, sk) = derive_keyset_from_seed([0x69; 32]);
     let keys = KeySetBytes::from(&pk);
     let site = prudent_admission::verifier::TrustedRoot {
         site: prudent_core::credentials::DidUri::new("did:web:issuer.example").expect("Site"),
         root_pubkeys: keys.clone(),
     };
-    let context = prudent_core::codec::CoseContext::with_binding(
-        CosePurpose::StatusMutation,
-        site.site.as_str().as_bytes(),
-    )
-    .expect("context");
+    let catalogue = StatusCatalogueId::new([0xC1; 32]).expect("catalogue");
+    let binding = catalogue.bind(&site.site);
+    let context = binding.mutation_context();
     let origin = "rekor.example/status-mutation";
     let (signer, verifier_key) = note_key(origin);
     let pin = PinnedContentLog::new(origin.into(), verifier_key.clone()).expect("test log pin");
@@ -212,7 +214,7 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
     let pending = prepare_status_mutation(
         &mutation,
         &sk,
-        &site.site,
+        &binding,
         log.log_id(),
         CommitmentOpening::new([0x31; 32]),
         AnchorEntropy::new([0x32; 32]),
@@ -249,12 +251,14 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
         include_bytes!("../../../spec/vectors/status-mutation/checkpoint.note")
     );
     assert_eq!(
-        verify_status_mutation(&logged, &site, log.log_id(), &cache, now).expect("verify"),
+        verify_status_mutation(&logged, &site, catalogue, log.log_id(), &cache, now)
+            .expect("verify"),
         mutation
     );
     assert!(verify_status_mutation(
         &logged,
         &site,
+        catalogue,
         log.log_id(),
         &cache,
         now + MAX_MUTATION_AGE_MS + 1
@@ -264,19 +268,48 @@ async fn logged_mutation_roundtrip_rejects_freshly_signed_replacement_and_stale_
     other_site.site =
         prudent_core::credentials::DidUri::new("did:web:other.example").expect("other Site");
     assert!(
-        verify_status_mutation(&logged, &other_site, log.log_id(), &cache, now).is_err(),
+        verify_status_mutation(&logged, &other_site, catalogue, log.log_id(), &cache, now).is_err(),
         "shared keys must not allow cross-Site event replay"
     );
+    let other_catalogue = StatusCatalogueId::new([0xC2; 32]).unwrap();
+    assert!(matches!(
+        verify_status_mutation(&logged, &site, other_catalogue, log.log_id(), &cache, now),
+        Err(prudent_admission::issuer::status_mutation::MutationLogError::Sign1(_))
+    ));
+    let mut relabelled = logged.clone();
+    relabelled.envelope = Ed25519Envelope::sign(
+        mutation.encode_payload(),
+        other_catalogue.bind(&site.site).mutation_context(),
+        &sk.ed25519,
+    )
+    .expect("fresh signature for another catalogue");
+    assert!(matches!(
+        verify_status_mutation(
+            &relabelled,
+            &site,
+            other_catalogue,
+            log.log_id(),
+            &cache,
+            now
+        ),
+        Err(
+            prudent_admission::issuer::status_mutation::MutationLogError::Bundle(
+                prudent_core::transparency::BundleError::Commitment(
+                    prudent_core::transparency::CommitmentError::AnchorSignature
+                )
+            )
+        )
+    ));
     let mut replacement = mutation;
     replacement.index += 1;
     logged.envelope = Ed25519Envelope::sign(replacement.encode_payload(), context, &sk.ed25519)
         .expect("fresh authorized signature");
-    assert!(verify_status_mutation(&logged, &site, log.log_id(), &cache, now).is_err());
+    assert!(verify_status_mutation(&logged, &site, catalogue, log.log_id(), &cache, now).is_err());
     replacement.new_value = false;
     assert!(prepare_status_mutation(
         &replacement,
         &sk,
-        &site.site,
+        &binding,
         log.log_id(),
         CommitmentOpening::new([0x41; 32]),
         AnchorEntropy::new([0x42; 32]),
@@ -373,9 +406,11 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
     let issuer_keys = KeySetBytes::from(&issuer_pk);
     let (_, member_sk) = derive_keyset_from_seed([0x55; 32]);
     let did = DidUri::new("did:web:issuer.example").expect("DID");
+    let audience = prudent_core::credentials::AdmissionAudience::new([0x21; 32]).unwrap();
     let device = DeviceEnrollment::new(&did, &member_sk);
     let issuer = OID4VCIIssuerBuilder::new(
         did.clone(),
+        audience,
         issuer_sk,
         Arc::new(InMemoryPreAuthCodeStore::new()),
         Arc::new(InMemoryAccessTokenStore::new()),
@@ -407,7 +442,11 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         )
         .expect("token");
     let request = device
-        .credential_request(&token.c_nonce)
+        .credential_request_for_deployment(
+            &token.c_nonce,
+            "https://issuer.example/".parse().unwrap(),
+            &audience,
+        )
         .expect("PoP request");
     let request_json = serde_json::to_vec(&request).expect("wallet request JSON");
     let request = serde_json::from_slice(&request_json).expect("issuer request JSON");
@@ -449,7 +488,8 @@ async fn oid4vci_http_logged_credential_verifies_against_pinned_checkpoint() {
         status,
         cache.clone(),
         log_id,
-    );
+    )
+    .with_admission_audience(audience);
     let scope = || Scope::admission("mesh.peer").expect("scope");
     let clock = prudent_core::clock::FixedClock::new(now);
     let (logged, verified) = device

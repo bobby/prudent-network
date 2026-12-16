@@ -22,6 +22,14 @@ pub enum OID4VCIError {
     CredentialWindowNotStarted,
     #[error("the selected status slot is revoked")]
     StatusSlotRevoked,
+    #[error("a reserved status slot for the preceding device is still active")]
+    PredecessorNotRevoked,
+    #[error("device addition does not match the approved device, slot or issuing authority")]
+    DeviceAdditionScope,
+    #[error("the enrolled device's addition approval was rejected: {0}")]
+    DeviceAdditionProof(#[from] prudent_core::credentials::DeviceApprovalError),
+    #[error("the approving membership did not authorize adding a device: {0}")]
+    DeviceAdditionMembership(#[source] Box<crate::verifier::VerifierError>),
     #[error("the selected status bucket is frozen")]
     StatusBucketFrozen,
     #[error("current enrollment status is unavailable")]
@@ -178,7 +186,12 @@ impl OID4VCIError {
             | AccessTokenExpired
             | CredentialWindowElapsed
             | CredentialWindowNotStarted => "invalid_token",
-            StatusSlotRevoked | StatusBucketFrozen => "invalid_grant",
+            StatusSlotRevoked
+            | StatusBucketFrozen
+            | PredecessorNotRevoked
+            | DeviceAdditionScope
+            | DeviceAdditionProof(_)
+            | DeviceAdditionMembership(_) => "invalid_grant",
             Clock(_) | Store(_) | TokenExchangeUnavailable | StatusUnavailable => {
                 "temporarily_unavailable"
             }

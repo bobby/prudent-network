@@ -16,6 +16,12 @@ import (
 
 const tokenIssuer = "did:web:site-a.example"
 
+// The retained historical fixtures pin parser behavior without selecting
+// the production deployment redemption path.
+func verifyHistoricalOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64) (*OfflineOfferClaim, error) {
+	return verifyOfflineOffer(wire, issuer, edPublic, now, nil)
+}
+
 func TestCapabilityDeltaCorpus(t *testing.T) {
 	requireCredentialCount(t, "positive", "capability-delta-*.cbor", 5)
 	requireCredentialCount(t, "negative", "*delta-*.cbor", 2)
@@ -61,7 +67,7 @@ func TestSignedTokenCorpus(t *testing.T) {
 		racFile := fmt.Sprintf("rac-%03d.cbor", i+1)
 		t.Run(racFile, func(t *testing.T) {
 			wire := readCredentialFixture(t, "positive", racFile)
-			rac, err := VerifyReaffirmation(wire, tokenIssuer, keys.Ed25519[:], now)
+			rac, err := verifyUnscopedReaffirmation(wire, tokenIssuer, keys.Ed25519[:], now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,14 +82,14 @@ func TestSignedTokenCorpus(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireTokenBytes(t, wire, payload, "reaffirmation", ed)
-			if _, err := VerifyReaffirmation(wire, tokenIssuer, keys.Ed25519[:], rac.ValidUntil); !errors.Is(err, ErrTime) {
+			if _, err := verifyUnscopedReaffirmation(wire, tokenIssuer, keys.Ed25519[:], rac.ValidUntil); !errors.Is(err, ErrTime) {
 				t.Fatalf("RAC at expiry: %v", err)
 			}
 		})
 		offerFile := fmt.Sprintf("offline-offer-%03d.cbor", i+1)
 		t.Run(offerFile, func(t *testing.T) {
 			wire := readCredentialFixture(t, "positive", offerFile)
-			offer, err := VerifyOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], now)
+			offer, err := verifyHistoricalOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], now)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,10 +101,10 @@ func TestSignedTokenCorpus(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireTokenBytes(t, wire, payload, "offline-offer", ed)
-			if _, err := VerifyOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], offer.ExpiresAt); err != nil {
+			if _, err := verifyHistoricalOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], offer.ExpiresAt); err != nil {
 				t.Fatalf("offer expires after its signed timestamp: %v", err)
 			}
-			if _, err := VerifyOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], offer.ExpiresAt+1); !errors.Is(err, ErrTime) {
+			if _, err := verifyHistoricalOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], offer.ExpiresAt+1); !errors.Is(err, ErrTime) {
 				t.Fatalf("expired offer: %v", err)
 			}
 		})
@@ -157,7 +163,7 @@ func TestReaffirmationBindsAuthenticatedMember(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rac, err = VerifyReaffirmation(racWire, rac.Issuer, pins["site_ed25519"], rac.IssuedAt)
+	rac, err = verifyUnscopedReaffirmation(racWire, rac.Issuer, pins["site_ed25519"], rac.IssuedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +213,11 @@ func TestOfferRejectsUndeclaredField(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := VerifyOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], federationFixtureTime); !errors.Is(err, ErrClaim) {
+	if _, err := verifyHistoricalOfflineOffer(wire, tokenIssuer, keys.Ed25519[:], federationFixtureTime); !errors.Is(err, ErrClaim) {
 		t.Fatalf("signed undeclared field: %v", err)
 	}
+}
+
+func verifyUnscopedReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
+	return verifyReaffirmation(wire, issuer, edPublic, now, nil)
 }

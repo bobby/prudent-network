@@ -328,7 +328,7 @@ fn every_member_chain_and_group_status_expiry_is_mandatory() {
 #[test]
 fn rac_original_and_current_authority_include_status_expiry() {
     for shorter in [false, true] {
-        let world = World::new(0);
+        let world = World::scoped(0);
         change_world_bucket(&world, &world.vc.status_list_ref, 0, |b| {
             b.valid_until = NOW + 10
         });
@@ -357,7 +357,7 @@ fn rac_original_and_current_authority_include_status_expiry() {
 }
 #[test]
 fn expiry_between_rac_messages_preserves_challenge_for_a_valid_refresh() {
-    let world = World::new(0);
+    let world = World::scoped(0);
     let store = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(store.clone());
     let challenge = world.challenge(&server, NOW);

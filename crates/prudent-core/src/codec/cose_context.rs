@@ -10,6 +10,8 @@ pub const COSE_AAD_TAG: &[u8] = b"prudent-cose-v1\0";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CosePurpose {
     Oid4vciProof,
+    DeviceAddition,
+    DeviceRotation,
     ReaffirmationChallenge,
     MemberVc,
     XSiteTrust,
@@ -43,6 +45,8 @@ impl CosePurpose {
     pub const fn label(self) -> &'static [u8] {
         match self {
             Self::Oid4vciProof => b"oid4vci-proof",
+            Self::DeviceAddition => b"device-addition",
+            Self::DeviceRotation => b"device-rotation",
             Self::ReaffirmationChallenge => b"reaffirmation-challenge",
             Self::MemberVc => b"member-vc",
             Self::XSiteTrust => b"x-site-trust",
@@ -96,6 +100,25 @@ impl<'a> CoseContext<'a> {
         }
     }
     #[cfg(feature = "crypto")]
+    pub(crate) const fn for_admission_audience(
+        purpose: CosePurpose,
+        audience: &'a [u8; 32],
+    ) -> Self {
+        Self {
+            purpose,
+            binding: audience,
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_deployment_enrollment(binding: &'a [u8; 96]) -> Self {
+        Self {
+            purpose: CosePurpose::Oid4vciProof,
+            binding,
+        }
+    }
+
+    #[cfg(feature = "crypto")]
     pub(crate) const fn for_network(
         purpose: CosePurpose,
         network: &'a crate::address::NetworkGid,
@@ -111,6 +134,32 @@ impl<'a> CoseContext<'a> {
         Self {
             purpose,
             binding: group_id,
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_disaster(purpose: CosePurpose, binding: &'a [u8; 133]) -> Self {
+        Self { purpose, binding }
+    }
+
+    #[cfg(all(feature = "crypto", feature = "std"))]
+    pub(crate) const fn for_status_catalogue(purpose: CosePurpose, binding: &'a [u8; 64]) -> Self {
+        Self { purpose, binding }
+    }
+
+    /// Create the context for a fixed-width Site and root bound DID companion.
+    pub const fn for_did_document(binding: &'a [u8; 64]) -> Self {
+        Self {
+            purpose: CosePurpose::DidDocument,
+            binding,
+        }
+    }
+
+    #[cfg(feature = "crypto")]
+    pub(crate) const fn for_meshcore_psk(binding: &'a [u8; 112]) -> Self {
+        Self {
+            purpose: CosePurpose::MeshcorePsk,
+            binding,
         }
     }
 

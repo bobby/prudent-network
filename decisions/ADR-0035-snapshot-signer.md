@@ -15,6 +15,10 @@ Per `ADMISSION.md §8.1`: every Site publishes a daily snapshot of every current
 
 ### 1. L25 domain-separated signing input, day-one
 
+The signing input below records the original decision. ADR-0090 moved
+snapshots to standard COSE. The current [Admission §8.1](../ADMISSION.md#81-pre-distributed-status-snapshots)
+profile uses an independently configured Site and catalogue in external AAD.
+
 Snapshot signing uses a new
 `prudent_core::status_list::status_snapshot_signing_input(&[u8]) -> [u8; 32]`
 helper alongside a `STATUS_SNAPSHOT_DOMAIN_TAG = b"prudent-status-snapshot-v1\0"` const. Same shape as the four credential helpers from ADR-0033 (`MEMBER_VC_DOMAIN_TAG`, etc.) and the `OFFLINE_OFFER_DOMAIN_TAG` precedent from ADR-0020:
@@ -31,9 +35,9 @@ Snapshots are NEW production signing call sites (no pre-existing bare-payload si
 
 `crates/prudent-admission/src/operations/snapshot_signer.rs`:
 
-- `SnapshotSigner` struct holding `(issuer_did, ed25519_signing_key, interval_ms, last_signed_at_ms: Mutex<Option<u64>>)`
-- `SnapshotSigner::new(did, sk)` defaults `interval_ms = DEFAULT_SNAPSHOT_INTERVAL_MS = 24h` per §8.1
-- `SnapshotSigner::with_interval(did, sk, ms)` for tests + Sites with tighter freshness requirements
+- `SnapshotSigner` struct holding `(issuer_did, status_catalogue, ed25519_signing_key, interval_ms, last_signed_at_ms: Mutex<Option<u64>>)`
+- `SnapshotSigner::new(did, catalogue, sk)` defaults `interval_ms = DEFAULT_SNAPSHOT_INTERVAL_MS = 24h` per §8.1
+- `SnapshotSigner::with_interval(did, catalogue, sk, ms)` for tests + Sites with tighter freshness requirements
 - `maybe_sign(buckets, roughtime_proof, now_ms) -> Option<Ed25519Envelope>` — production entry point; gates on `now_ms - last_signed >= interval_ms`
 - `force_sign(...)  -> Ed25519Envelope` — operator override that bypasses the interval gate (e.g., manual config change). Updates `last_signed_at_ms` baseline too
 - `last_signed_at_ms() -> Option<u64>` — L11 observability

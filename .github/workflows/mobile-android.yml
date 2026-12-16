@@ -12,6 +12,11 @@ on:
       - 'crates/prudent-mobile/**'
   workflow_dispatch:
 
+# Supersede older builds of the same PR. Preserve independent manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -49,7 +54,7 @@ jobs:
           rustup target add "$RUST_TARGET"
           target_libdir=$(rustc --print target-libdir --target "$RUST_TARGET")
           compgen -G "$target_libdir/libcore-*" >/dev/null
-      - name: Prepare pinned Kotlin compiler and JNA library
+      - name: Prepare pinned Kotlin compiler, D8 and JNA library
         shell: bash
         run: |
           cd "$RUNNER_TEMP"
@@ -59,6 +64,11 @@ jobs:
           curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o kotlin.zip \
             -H 'Accept: application/octet-stream' \
             https://api.github.com/repos/JetBrains/kotlin/releases/assets/329300201
+          # build-apk.sh verifies the same digest for CI and local builds.
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o r8lib.jar \
+            https://storage.googleapis.com/r8-releases/raw/8.13.19/r8lib.jar ||
+          curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o r8lib.jar \
+            https://dl.google.com/dl/android/maven2/com/android/tools/r8/8.13.19/r8-8.13.19.jar
           echo 'Downloading the pinned Android JNA library'
           curl -fsSL --retry 2 --retry-all-errors --max-time 120 -o jna.aar \
             https://raw.githubusercontent.com/java-native-access/jna/5.18.1/dist/jna.aar ||
@@ -79,8 +89,10 @@ jobs:
         run: |
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
+          export PRUDENT_ANDROID_R8_JAR="$RUNNER_TEMP/r8lib.jar"
           export JNA_ANDROID_AAR="$RUNNER_TEMP/jna.aar"
           if [[ "$APP" == witness-app ]]; then
+            python3 -B crates/prudent-mobile/platform/test_pack_profile.py
             python3 -B crates/prudent-mobile/platform/packaging-fixture.py "$RUNNER_TEMP/android-build-fixture"
             export PRUDENT_ANDROID_WALLET_PROFILE="$RUNNER_TEMP/android-build-fixture"
             export PRUDENT_ANDROID_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222
@@ -110,3 +122,44 @@ jobs:
           path: ${{ runner.temp }}/android-apk/prudent-enrollment-runtime-test.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Exercise Android enrollment across an emulator reboot and app restart
+        if: matrix.app == 'runtime-test' && matrix.abi == 'x86_64'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          image='system-images;android-34;google_apis;x86_64'
+          sdkmanager --install "emulator" "platform-tools" "$image"
+          # Grant this ephemeral runner access to hardware acceleration.
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          emulator -accel-check
+          # Keep the SDK manager and emulator on the same per-job AVD registry.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name prudent-test --package "$image" --device pixel_6 \
+            --path "$ANDROID_AVD_HOME/prudent-test.avd"
+          test -s "$ANDROID_AVD_HOME/prudent-test.ini"
+          emulator -list-avds | grep -Fx prudent-test
+          serial=emulator-5554
+          adb start-server
+          emulator -avd prudent-test -port 5554 -accel on -no-window -no-audio \
+            -gpu swiftshader -no-boot-anim -no-snapshot -no-metrics -wipe-data \
+            >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..90}; do
+            kill -0 "$emulator_pid" 2>/dev/null || break
+            if [[ $(timeout 5 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; then
+              adb -s "$serial" shell wm dismiss-keyguard
+              crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
+                --reboot-emulator "$serial" "$RUNNER_TEMP/android-apk/prudent-enrollment-runtime-test.apk"
+              exit 0
+            fi
+            sleep 2
+          done
+          tail -80 "$RUNNER_TEMP/emulator.log" >&2
+          exit 1

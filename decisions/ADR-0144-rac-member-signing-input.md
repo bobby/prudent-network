@@ -20,3 +20,9 @@ current fields and carries a signature only over the new input. There is no
 verification fallback for previously generated digest-based proofs. Generate
 new pre-release proofs for the current challenge. Existing time, status,
 authority and single-use redemption checks still apply.
+
+The deployment-scoped profile in [Admission §7.1](../ADMISSION.md#71-credential-bound-messages)
+replaces the v2 tag with the v3 tag and appends the length-prefixed full
+Admission audience. The signed challenge and RAC authenticate the same
+audience in COSE. The v2 witness is retained for conformance and downgrade
+coverage.

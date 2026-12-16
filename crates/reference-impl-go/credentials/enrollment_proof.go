@@ -2,8 +2,10 @@ package credentials
 
 import (
 	"crypto/ed25519"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
+	"net/url"
 	"strings"
 	"unicode/utf8"
 
@@ -32,10 +34,35 @@ func enrollmentProofPayload(nonce, issuer string) ([]byte, error) {
 	return append(payload, issuer...), nil
 }
 
-// VerifyEnrollmentProof checks the strict COSE profile and the caller's
-// independently selected issuer, nonce and witnessed device signing key.
-// The issuer separately binds the four-key thumbprint and consumes the offer.
-func VerifyEnrollmentProof(wire []byte, nonce, issuer string, member ed25519.PublicKey) error {
+// VerifyDeploymentEnrollmentProof checks the proof against a provisioned
+// canonical issuer base URL, the approved audience and the witnessed device.
+func VerifyDeploymentEnrollmentProof(wire []byte, nonce, issuer, issuerBase string, audience, device [32]byte, member ed25519.PublicKey) error {
+	binding, err := deploymentEnrollmentProofBinding(issuerBase, audience, device)
+	if err != nil {
+		return err
+	}
+	return verifyEnrollmentProof(wire, nonce, issuer, binding[:], member)
+}
+
+func deploymentEnrollmentProofBinding(issuerBase string, audience, device [32]byte) ([96]byte, error) {
+	var binding [96]byte
+	if audience == ([32]byte{}) || len(issuerBase) >= 1024 {
+		return binding, ErrClaim
+	}
+	base, err := url.Parse(issuerBase)
+	if err != nil || base.Scheme != "https" || base.Hostname() == "" || base.User != nil ||
+		base.RawQuery != "" || base.ForceQuery || strings.Contains(issuerBase, "#") ||
+		!strings.HasSuffix(base.Path, "/") || base.String() != issuerBase {
+		return binding, ErrClaim
+	}
+	digest := sha256.Sum256([]byte(issuerBase))
+	copy(binding[:32], audience[:])
+	copy(binding[32:64], device[:])
+	copy(binding[64:], digest[:])
+	return binding, nil
+}
+
+func verifyEnrollmentProof(wire []byte, nonce, issuer string, binding []byte, member ed25519.PublicKey) error {
 	payload, err := enrollmentProofPayload(nonce, issuer)
 	if err != nil {
 		return err
@@ -47,5 +74,5 @@ func VerifyEnrollmentProof(wire []byte, nonce, issuer string, member ed25519.Pub
 	if subtle.ConstantTimeCompare(envelope.Payload, payload) != 1 {
 		return ErrClaim
 	}
-	return envelope.Verify(enrollmentProofPurpose, nil, member, nil)
+	return envelope.Verify(enrollmentProofPurpose, binding, member, nil)
 }

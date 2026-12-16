@@ -47,7 +47,7 @@ impl Harness {
                 .thumbprint()])),
             recipient_presentations: Arc::new(Default::default()),
             local_vc: Arc::new(presentation(vc)),
-            clock: clock.clone(),
+            clock: prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
             revocation_source: None,
             admitted_members: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };

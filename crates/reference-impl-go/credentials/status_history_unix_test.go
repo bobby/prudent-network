@@ -276,7 +276,7 @@ func TestEnrollmentIntervalRejectsStatusWithoutChangingDurableHistory(t *testing
 
 	now := roughtime.Interval{EarliestMS: enrollmentNow + 100, LatestMS: enrollmentNow + 1_000}
 	candidate := signedEnrollmentStatus(t, f.material.Ed25519, enrollmentSite, ref, 2, now.LatestMS, 0, false)
-	issuer, err := NewEnrollmentIssuerWithInterval(enrollmentSite, f.issuer.keys, f.issuer.logID, f.issuer.capacity,
+	issuer, err := NewEnrollmentIssuerWithInterval(f.issuer.authority, f.issuer.keys, f.issuer.logID, f.issuer.capacity,
 		func() (roughtime.Interval, error) { return now, nil },
 		func(site string, ref StatusReference, observed roughtime.Interval) (StatusObservation, error) {
 			next, err := history.ObserveAtInterval(floor, candidate, site, ref, observed)

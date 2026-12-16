@@ -30,7 +30,7 @@ type reaffirmationFixture struct {
 
 func newReaffirmationFixture(t *testing.T, statusDeadline uint64) reaffirmationFixture {
 	t.Helper()
-	wire, err := os.ReadFile(filepath.Join("../../../spec/vectors/reaffirmation/positive", "member.cbor"))
+	wire, err := os.ReadFile(filepath.Join("../../../spec/vectors/reaffirmation/positive", "deployment-member.cbor"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +41,8 @@ func newReaffirmationFixture(t *testing.T, statusDeadline uint64) reaffirmationF
 	siteEd, _, siteKeys := fixtureKeys(t, 0x50)
 	memberEd, _, _ := fixtureKeys(t, 0x40)
 	artifact := loggedFixtureBytes(loggedEnvelope{wire: wire, size: 1})
-	logged, pin, receipt := signedLoggedTestArtifacts(t, issuerTestTime, []loggedTestArtifact{{artifact, "member-vc", siteKeys}})
+	audience := repeatedBytes32(0x31)
+	logged, pin, receipt, _, _ := signedLoggedTestCorpusBinding(t, issuerTestTime, []loggedTestArtifact{{artifact, "member-vc", siteKeys}}, audience[:])
 	presentation, err := (Presentation{Member: loggedFixtureBytes(logged[0])}).Encode()
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +74,10 @@ func newReaffirmationFixture(t *testing.T, statusDeadline uint64) reaffirmationF
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifier, err = verifier.WithAdmissionAudience(audience)
+	if err != nil {
+		t.Fatal(err)
+	}
 	sources := NewMembershipSources(
 		func(ref transparency.CheckpointReference) (transparency.CheckpointReceipt, error) {
 			if ref != receipt.Reference() {
@@ -99,11 +104,12 @@ func (f reaffirmationFixture) issue(t *testing.T, issuer *ReaffirmationIssuer, n
 	if err != nil {
 		t.Fatal(err)
 	}
-	challenge, err := authenticateReaffirmationChallenge(signed, reaffirmationTestSite, f.sitePublic)
+	audience := repeatedBytes32(0x31)
+	challenge, err := authenticateReaffirmationChallenge(signed, reaffirmationTestSite, f.sitePublic, audience[:])
 	if err != nil {
 		t.Fatal(err)
 	}
-	proof, err := SignReaffirmationProof(signed, f.memberWire, reaffirmationTestSite, f.sitePublic, f.memberKey, now)
+	proof, err := SignReaffirmationProofForAudience(signed, f.memberWire, reaffirmationTestSite, f.sitePublic, f.memberKey, now, audience)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +121,7 @@ func TestReaffirmationIssuerConsumesOneValidProof(t *testing.T) {
 	shorter := newReaffirmationFixture(t, issuerTestTime+200_000)
 	var clock atomic.Uint64
 	clock.Store(issuerTestTime)
-	issuer, err := NewReaffirmationIssuer(reaffirmationTestSite, f.sitePublic, 1, func() (uint64, error) { return clock.Load(), nil })
+	issuer, err := NewReaffirmationIssuerForAudience(reaffirmationTestSite, f.sitePublic, 1, func() (uint64, error) { return clock.Load(), nil }, repeatedBytes32(0x31))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,7 +185,7 @@ func TestReaffirmationIssuerConsumesOneValidProof(t *testing.T) {
 	if a.err != nil || len(b.wire) != 0 || !errors.Is(b.err, ErrReaffirmationUnavailable) {
 		t.Fatalf("expected one RAC and one refusal: %v, %v", a.err, b.err)
 	}
-	claim, err := VerifyReaffirmation(a.wire, reaffirmationTestSite, f.sitePublic[:], clock.Load())
+	claim, err := VerifyReaffirmationForAudience(a.wire, reaffirmationTestSite, f.sitePublic[:], clock.Load(), repeatedBytes32(0x31))
 	if err != nil || claim.ValidUntil != shorter.statusDeadline {
 		t.Fatalf("RAC should use shorter proof-time authority: %v", err)
 	}
@@ -228,7 +234,7 @@ func TestReaffirmationIssuerChecksTimeAtConsumptionAndRelease(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			var remaining int
 			var expires uint64
-			issuer, err := NewReaffirmationIssuer(reaffirmationTestSite, f.sitePublic, 1, func() (uint64, error) {
+			issuer, err := NewReaffirmationIssuerForAudience(reaffirmationTestSite, f.sitePublic, 1, func() (uint64, error) {
 				if remaining > 0 {
 					remaining--
 					if remaining == 0 {
@@ -236,7 +242,7 @@ func TestReaffirmationIssuerChecksTimeAtConsumptionAndRelease(t *testing.T) {
 					}
 				}
 				return issuerTestTime, nil
-			})
+			}, repeatedBytes32(0x31))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -260,7 +266,7 @@ func TestReaffirmationIssuerPreservesOriginalAuthorityCeiling(t *testing.T) {
 	original := newReaffirmationFixture(t, issuerTestTime+30_000)
 	renewed := newReaffirmationFixture(t, issuerTestTime+600_000)
 	now := uint64(issuerTestTime)
-	issuer, err := NewReaffirmationIssuer(reaffirmationTestSite, original.sitePublic, 1, func() (uint64, error) { return now, nil })
+	issuer, err := NewReaffirmationIssuerForAudience(reaffirmationTestSite, original.sitePublic, 1, func() (uint64, error) { return now, nil }, repeatedBytes32(0x31))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,7 +281,7 @@ func TestReaffirmationIssuerPreservesOriginalAuthorityCeiling(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed signing consumed the challenge: %v", err)
 	}
-	claim, err := VerifyReaffirmation(wire, reaffirmationTestSite, original.sitePublic[:], now)
+	claim, err := VerifyReaffirmationForAudience(wire, reaffirmationTestSite, original.sitePublic[:], now, repeatedBytes32(0x31))
 	if err != nil || claim.ValidUntil != original.statusDeadline {
 		t.Fatalf("newer evidence extended the original challenge authority: %v", err)
 	}

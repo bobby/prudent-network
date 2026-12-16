@@ -96,6 +96,15 @@ Do not log message/attachment content, access codes, tokens, access/challenge no
 material, or human membership labels in packet diagnostics. Operational peer IDs
 remain correlatable identifiers and must not be described as anonymous.
 
+The [issuer diagnostic drill](docs/site-enrollment-service.md#check-routine-issuer-diagnostics)
+captures both service streams during synthetic issuance, status loss,
+authenticated clock recovery and restart. The running issuer reports
+source transitions and fixed failure reasons. It omits the measured clock
+bounds. Explicit status inspection returns bucket-level metadata to the
+operator. Keep these reports and the command arguments separate from
+routine telemetry. Each Site must also verify the surrounding supervisor,
+proxy and backup configuration.
+
 Per-peer incident diagnostics require explicit local opt-in, access restriction,
 a configured byte/age budget, and automatic deletion; a pilot may not enable them
 until those bounds and redaction are verified. Such diagnostics are not exported

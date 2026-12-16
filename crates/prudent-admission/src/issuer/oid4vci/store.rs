@@ -98,6 +98,7 @@ pub struct PreAuthCodeEntry {
     /// `valid_until` of the issued VC (typically `vc_valid_from +
     /// 1 year` per `ADMISSION.md §3.2`).
     pub vc_valid_until_ms: u64,
+    pub(crate) approver: Option<super::issuer::EnrollmentApprover>,
 }
 
 /// Trait the issuer uses to cache pre-authorized codes. Per

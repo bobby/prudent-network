@@ -29,14 +29,32 @@ type RecoveredDisasterPeer struct {
 // supply the full current recovered log and recheck decisions as it advances.
 func VerifyRecoveredDisasterPeer(wire, roster []byte, records [][]byte, retained RetainedDisasterRound,
 	site string, keys KeySet, now roughtime.Interval) (RecoveredDisasterPeer, error) {
-	if len(wire) == 0 || len(wire) > maxDisasterAuthorization || retained.Floor.Count == 0 {
-		return RecoveredDisasterPeer{}, ErrDisasterIssuance
+	return verifyRecoveredDisasterPeer(wire, roster, records, retained, site, keys, now, nil)
+}
+
+// VerifyRecoveredDisasterPeerScoped requires the original deployment and retained prefix.
+func VerifyRecoveredDisasterPeerScoped(wire, roster []byte, records [][]byte, retained RetainedDisasterRound,
+	site string, keys KeySet, now roughtime.Interval, deployment DisasterDeployment) (RecoveredDisasterPeer, error) {
+	if retained.Round != deployment.Round {
+		return RecoveredDisasterPeer{}, ErrDisasterRound
 	}
-	history, err := verifyDisasterRoundLogForIssuance(records, site, keys, retained.Round, wire)
+	binding, err := deployment.binding(site, keys)
 	if err != nil {
 		return RecoveredDisasterPeer{}, err
 	}
-	if _, err := checkDisasterFingerprint(records, site, keys, retained.Round, retained.Floor); err != nil {
+	return verifyRecoveredDisasterPeer(wire, roster, records, retained, site, keys, now, binding)
+}
+
+func verifyRecoveredDisasterPeer(wire, roster []byte, records [][]byte, retained RetainedDisasterRound,
+	site string, keys KeySet, now roughtime.Interval, binding []byte) (RecoveredDisasterPeer, error) {
+	if len(wire) == 0 || len(wire) > maxDisasterAuthorization || retained.Floor.Count == 0 {
+		return RecoveredDisasterPeer{}, ErrDisasterIssuance
+	}
+	history, err := verifyDisasterRoundLogForIssuance(records, site, keys, retained.Round, wire, binding)
+	if err != nil {
+		return RecoveredDisasterPeer{}, err
+	}
+	if _, err := checkDisasterFingerprint(records, site, keys, retained.Round, retained.Floor, binding); err != nil {
 		return RecoveredDisasterPeer{}, err
 	}
 	if history.closed {
@@ -45,7 +63,7 @@ func VerifyRecoveredDisasterPeer(wire, roster []byte, records [][]byte, retained
 	if !history.matched || history.matchedAt > now.EarliestMS {
 		return RecoveredDisasterPeer{}, ErrDisasterIssuance
 	}
-	auth, err := VerifyDisasterAuthorization(wire, roster, records[0], site, keys, now)
+	auth, err := verifyDisasterAuthorization(wire, roster, records[0], site, keys, now, binding)
 	if err != nil {
 		return RecoveredDisasterPeer{}, err
 	}
@@ -68,15 +86,33 @@ type DisasterLogFloor struct {
 // authorization or accepting state from a different Site or round.
 func VerifyDisasterLogPrefix(records [][]byte, site string, keys KeySet, round [8]byte,
 	floor DisasterLogFloor) (DisasterLogFloor, error) {
-	if _, err := verifyDisasterRoundLog(records, site, keys, round); err != nil {
+	return verifyDisasterLogPrefix(records, site, keys, round, floor, nil)
+}
+
+// VerifyDisasterLogPrefixScoped authenticates records in the selected deployment.
+func VerifyDisasterLogPrefixScoped(records [][]byte, site string, keys KeySet, round [8]byte,
+	floor DisasterLogFloor, deployment DisasterDeployment) (DisasterLogFloor, error) {
+	if round != deployment.Round {
+		return DisasterLogFloor{}, ErrDisasterRound
+	}
+	binding, err := deployment.binding(site, keys)
+	if err != nil {
 		return DisasterLogFloor{}, err
 	}
-	return checkDisasterFingerprint(records, site, keys, round, floor)
+	return verifyDisasterLogPrefix(records, site, keys, round, floor, binding)
+}
+
+func verifyDisasterLogPrefix(records [][]byte, site string, keys KeySet, round [8]byte,
+	floor DisasterLogFloor, binding []byte) (DisasterLogFloor, error) {
+	if _, err := verifyDisasterRoundLogForIssuance(records, site, keys, round, nil, binding); err != nil {
+		return DisasterLogFloor{}, err
+	}
+	return checkDisasterFingerprint(records, site, keys, round, floor, binding)
 }
 
 // Call only on original signed records already authenticated as a round.
 func checkDisasterFingerprint(records [][]byte, site string, keys KeySet, round [8]byte,
-	floor DisasterLogFloor) (DisasterLogFloor, error) {
+	floor DisasterLogFloor, binding []byte) (DisasterLogFloor, error) {
 	count := uint64(len(records))
 	if floor.Count > count || (floor.Count == 0 && floor != (DisasterLogFloor{})) {
 		return DisasterLogFloor{}, ErrDisasterLogFloor
@@ -86,16 +122,21 @@ func checkDisasterFingerprint(records [][]byte, site string, keys KeySet, round 
 	}
 
 	hash := sha256.New()
-	hash.Write([]byte("prudent-disaster-log-recovery-v1\x00"))
-	thumbprint := keys.Thumbprint()
-	hash.Write(thumbprint[:])
-	hash.Write(round[:])
 	writeField := func(field []byte) {
 		var length [8]byte
 		binary.BigEndian.PutUint64(length[:], uint64(len(field)))
 		hash.Write(length[:])
 		hash.Write(field)
 	}
+	if len(binding) == 0 {
+		hash.Write([]byte("prudent-disaster-log-recovery-v1\x00"))
+	} else {
+		hash.Write([]byte("prudent-disaster-log-recovery-v2\x00"))
+		writeField(binding)
+	}
+	thumbprint := keys.Thumbprint()
+	hash.Write(thumbprint[:])
+	hash.Write(round[:])
 	writeField([]byte(site))
 	for i, wire := range records {
 		writeField(wire)

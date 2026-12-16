@@ -16,7 +16,12 @@ struct EnrollmentApp: App {
 private struct EnrollmentView: View {
     @ObservedObject var model: EnrollmentModel
     @State private var confirmCreation = false
+    @State private var confirmRecheck = false
     @State private var confirmDiscard = false
+    @State private var enteringApproval = false
+    @State private var approvalAction: EnrollmentDeviceApproval = .add
+    @State private var newDevice = ""
+    @State private var newSlot = ""
 
     var body: some View {
         NavigationStack {
@@ -24,6 +29,7 @@ private struct EnrollmentView: View {
                 if !model.deployment.isEmpty {
                     Section("Approved deployment") {
                         Text(model.deployment.hexString).monospaced().textSelection(.enabled)
+                        Text("Maximum status age: \(String(model.statusMaxAgeMs)) ms")
                     }
                 }
                 Section("Device identity") {
@@ -43,6 +49,12 @@ private struct EnrollmentView: View {
                         Button("Discard pending credential", role: .destructive) { confirmDiscard = true }
                             .disabled(model.busy)
                     }
+                    Button("Recheck membership") { confirmRecheck = true }
+                        .disabled(!model.ready || !model.hasCredential || model.hasPending)
+                    Button("Approve another device") { startApproval(.add) }
+                        .disabled(!model.ready || !model.hasCredential)
+                    Button("Approve device rotation") { startApproval(.rotate) }
+                        .disabled(!model.ready || !model.hasCredential)
                     Button("Save verified member credential") { model.exportCredential() }
                         .disabled(!model.ready || !model.hasCredential)
                 }
@@ -74,12 +86,37 @@ private struct EnrollmentView: View {
             Button("Cancel", role: .cancel) { model.cancelOffer() }
             Button("Redeem") { model.redeem() }
         }
+        .alert(approvalAction == .rotate ? "Approve device rotation" : "Approve another device", isPresented: $enteringApproval) {
+            TextField("Full new device thumbprint", text: $newDevice)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            TextField("New status slot", text: $newSlot).keyboardType(.numberPad)
+            Button("Cancel", role: .cancel) {}
+            Button("Sign approval") { model.approveDevice(approvalAction, thumbprint: newDevice, slot: newSlot) }
+        } message: {
+            let instructions = "Compare the full thumbprint on the new device in person. Ask your witness for the unused status slot."
+            Text(approvalAction == .rotate
+                 ? instructions + " The Site will withdraw this device before enrolling its successor."
+                 : instructions)
+        }
+        .alert("Check this device with the Site?", isPresented: $confirmRecheck) {
+            Button("Cancel", role: .cancel) {}
+            Button("Check now") { model.recheckMembership() }
+        } message: {
+            Text("Status and log services can see the request time and network address. No contact or SimpleX code is sent.")
+        }
         .alert("Discard pending credential?", isPresented: $confirmDiscard) {
             Button("Cancel", role: .cancel) {}
             Button("Discard", role: .destructive) { model.discard() }
         } message: {
             Text("Ask your witness for a fresh offer before trying again.")
         }
+    }
+
+    private func startApproval(_ action: EnrollmentDeviceApproval) {
+        approvalAction = action
+        newDevice = ""
+        newSlot = ""
+        enteringApproval = true
     }
 }
 
@@ -88,6 +125,7 @@ private final class EnrollmentModel: ObservableObject {
     enum Input { case offer, nebula }
 
     @Published private(set) var deployment = Data()
+    @Published private(set) var statusMaxAgeMs: UInt64 = 0
     @Published private(set) var identity: String?
     @Published private(set) var status = "Open your existing identity or create one with your witness present."
     @Published private(set) var busy = false
@@ -110,9 +148,9 @@ private final class EnrollmentModel: ObservableObject {
     init() {
         do {
             let profile = try WalletProfile()
-            let deployment = try profile.approvedDeployment()
             self.profile = profile
-            self.deployment = deployment
+            self.deployment = profile.deployment.bytes
+            self.statusMaxAgeMs = profile.statusMaxAgeMs
         } catch {
             profile = nil
             status = "The approved Site profile could not be loaded. Contact your Site operator."
@@ -124,7 +162,7 @@ private final class EnrollmentModel: ObservableObject {
         identity = nil
         hasCredential = false
         run(failure: "The identity or its history could not be opened. Ask your Site operator about recovery.", work: {
-            let store = EnrollmentIdentityStore()
+            let store = EnrollmentIdentityStore(deployment: profile.deployment)
             let signer = try create ? store.create(prepareEnrollment: profile.initializeHistories) : store.open()
             let wallet = try profile.open()
             let savedCredentialMatches = profile.credentialMatches(wallet: wallet, signer: signer)
@@ -135,6 +173,8 @@ private final class EnrollmentModel: ObservableObject {
             self.hasPending = value.2
             if self.hasPending {
                 self.status = "A credential is ready for verification against the current Site status and log."
+            } else if self.hasCredential {
+                self.status = "Saved credential opened offline. Recheck membership before verifying a new or changed contact."
             } else if value.1 == false {
                 self.status = "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
             } else {
@@ -177,7 +217,7 @@ private final class EnrollmentModel: ObservableObject {
         run(failure: "The offer could not be redeemed. Check with your witness before using a new offer.", work: {
             var offer = try Self.readSelected(url, limit: 8192)
             defer { offer.resetBytes(in: offer.startIndex..<offer.endIndex) }
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             try profile.redeem(signer: signer, offer: offer, pin: suppliedPin)
         }) { _ in
@@ -189,7 +229,7 @@ private final class EnrollmentModel: ObservableObject {
     func verify() {
         guard let profile, let identity, ready, hasPending else { return }
         run(failure: "Verification did not finish. Check your Site connection and retry or ask your witness for help.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             try profile.verifyPending(signer: signer)
         }) { _ in
@@ -209,10 +249,22 @@ private final class EnrollmentModel: ObservableObject {
         }
     }
 
+    func recheckMembership() {
+        guard let profile, let identity, ready, hasCredential, !hasPending else { return }
+        run(failure: "Membership could not be confirmed. Stop the comparison and check with your witness.", work: {
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            try profile.recheckMembership(signer: signer)
+        }) { _ in
+            self.status = "This device passed the membership check. Compare the current SimpleX security codes on both witnessed devices. " +
+                "Both people must confirm in SimpleX. Repeat after a key or device change."
+        }
+    }
+
     func exportCredential() {
         guard let profile, let identity, ready, hasCredential else { return }
         run(failure: "The saved credential could not be verified or exported. Ask your witness for help.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             return try profile.readVerified(signer: signer)
         }) { data in
@@ -220,11 +272,33 @@ private final class EnrollmentModel: ObservableObject {
         }
     }
 
+    func approveDevice(_ action: EnrollmentDeviceApproval, thumbprint: String, slot: String) {
+        guard let profile, let identity, ready, hasCredential else { return }
+        guard thumbprint.utf8.count == 64,
+              thumbprint.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }),
+              slot.utf8.count <= 10, slot.utf8.allSatisfy({ (48...57).contains($0) }),
+              let index = UInt32(slot) else {
+            status = "Enter the full 64-character thumbprint and the unused status slot."
+            return
+        }
+        let hex = Array(thumbprint.utf8)
+        let device = Data(stride(from: 0, to: hex.count, by: 2).compactMap {
+            UInt8(String(decoding: hex[$0...($0 + 1)], as: UTF8.self), radix: 16)
+        })
+        run(failure: "Could not sign the approval. Check the device and status slot with your witness.", work: {
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            return try profile.approveDevice(action: action, signer: signer, device: device, slot: index)
+        }) { data in
+            self.export(data, name: action == .rotate ? "device-rotation-approval.cbor" : "device-addition-approval.cbor")
+        }
+    }
+
     private func authorizeNebula(_ url: URL) {
         guard let profile, let identity, ready, hasCredential else { return }
         let deployment = self.deployment
         run(failure: "Could not authorize the selected file. Export the original Mobile Nebula public key.", work: {
-            let signer = try EnrollmentIdentityStore().open()
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
             guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
             _ = try profile.readVerified(signer: signer)
             return try signer.authorizeNebulaHost(deployment: deployment, publicPem: Self.readSelected(url, limit: 512))
@@ -261,6 +335,8 @@ private final class EnrollmentModel: ObservableObject {
             busy = false
             switch outcome {
             case .success(let value): apply(value)
+            case .failure(let error as EnrollmentWalletError) where error == .Revoked:
+                status = "The Site revoked this device credential. Stop and contact your witness."
             case .failure: status = failure
             }
         }

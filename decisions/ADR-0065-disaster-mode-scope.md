@@ -20,7 +20,7 @@ This ADR closes the question.
 
 ## Decision
 
-**Disaster Mode QUIC admission uses `mesh.peer`, the same scope as `AdmissionGated`. Disaster-issued credentials (per `ADMISSION.md §8`) carry the same `mesh.peer` capability as regular member credentials. The cached-snapshot staleness window (`CachedSnapshot::MAX_AGE_MS = 30 days`) is the security bound; the admission scope is not.**
+**Disaster Mode QUIC admission uses `mesh.peer`, the same scope as `AdmissionGated`.** Disaster-issued credentials (per `ADMISSION.md §8`) carry the same capability. The approved outage window, signed status validity, and authenticated checkpoint freshness bound ordinary member admission during the outage. See [ADR-0147](ADR-0147-isolate-disaster-verification.md).
 
 ## Alternatives considered
 

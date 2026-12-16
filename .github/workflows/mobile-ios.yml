@@ -12,6 +12,11 @@ on:
       - 'crates/prudent-mobile/**'
   workflow_dispatch:
 
+# Supersede older builds of the same PR. Preserve independent manual runs.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -42,7 +47,7 @@ jobs:
           /usr/bin/plutil -lint "$app/Info.plist"
           xcrun vtool -show-build "$app/PrudentEnrollment" |
             awk '$1 == "platform" && $2 == "IOSSIMULATOR" { found = 1 } END { exit !found }'
-      - name: Exercise device identity and wallet files through process restarts
+      - name: Check both Keychain identities and wallets through simulator and app restarts
         run: |
           crates/prudent-mobile/platform/ios/runtime-test/run-simulator.sh \
             "$RUNNER_TEMP/ios-enrollment/PrudentEnrollmentRuntime.app"

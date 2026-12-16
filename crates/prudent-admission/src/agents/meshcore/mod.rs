@@ -1,56 +1,10 @@
-//! MeshCore / Reticulum LoRa group PSK rotation agent
-//! (Phase 1C.3 / ADR-0027).
+//! MeshCore / Reticulum LoRa group PSK rotation (ADMISSION.md §10.3).
 //!
-//! Per `ADMISSION.md §10.3`: "Each LoRa group is a single trust
-//! domain identified by a rotating group PSK. The admission-layer
-//! agent generates a new group PSK on member churn; distributes the
-//! new PSK to current members via their existing IP-overlay session,
-//! or out-of-band QR for offline members; coordinates with the LoRa
-//! gateway node."
-//!
-//! # Rotation trigger
-//!
-//! The agent tracks the previous tick's `lora.member` set and rotates
-//! ONLY when the set changes (member added OR removed). Steady-state
-//! ticks emit nothing — the operator's deploy script keeps using the
-//! previously-emitted envelopes.
-//!
-//! # KEM-then-DEM construction
-//!
-//! For each rotation:
-//!
-//! 1. Draw a fresh group PSK from the caller-supplied RNG.
-//! 2. For each admitted member, encapsulate ML-KEM-768 with fresh entropy,
-//!    derive the DEM key through HKDF, and AEAD-encrypt the PSK with a fresh nonce.
-//! 3. Sign each recipient's distribution payload with the `MeshcorePsk` COSE
-//!    purpose and write the envelope atomically under the output directory.
-//!
-//! # L25 + L26 disciplines from day one
-//!
-//! L25: both sides authenticate the standard COSE structure with the expected
-//! `MeshcorePsk` purpose. The cross-purpose replay regression lives in
-//! `tests/meshcore_e2e.rs`.
-//!
-//! - **L26 (no internal non-determinism):** all randomness is
-//!   caller-supplied. The agent holds a `Mutex<Box<dyn RngTrait + Send>>`
-//!   supplied at construction (production: `OsRng`; tests: seeded
-//!   `ChaCha20Rng`). No `getrandom`, no `SystemTime::now()`, no
-//!   internal `Instant`. The `Clock` trait from
-//!   `agents/common/clock.rs` carries the wall-clock per-tick.
-//!
-//! # Operational disciplines reinforced by the 1C.1/1C.2 review (`d9c6d6c`)
-//!
-//! - **Atomic writes:** every per-recipient envelope goes through
-//!   `agents::common::write_atomic` (tmp + fsync + rename).
-//! - **Byte-deterministic emission:** per-recipient envelopes
-//!   collected into a `BTreeMap` keyed by thumbprint hex; emit order
-//!   is stable across runs.
-//! - **Shared encoding helpers:** `hex_lower` from `agents::common`,
-//!   no local re-rolls.
-//! - **Stale-envelope cleanup on revocation:** when a member
-//!   transitions active → revoked, the agent unlinks their stale
-//!   envelope file. Same pattern as the Nebula agent's revoked
-//!   marker (ADR-0025 §5).
+//! The agent stages a freshly encrypted envelope for every authorized
+//! recipient when group membership changes. It reports the rotation ID
+//! after staging completes. Consumers provision that ID through trusted
+//! group policy before calling the recipient recovery API. Delivery and
+//! radio activation are external operations.
 
 pub mod crypto;
 pub mod error;
@@ -61,7 +15,12 @@ use std::sync::Mutex;
 
 use ::rand_core::Rng as RngTrait;
 use prudent_core::capability::Scope;
-use prudent_core::credentials::{DidUri, PskDistributionEnvelope};
+use prudent_core::clock::DecisionTime;
+use prudent_core::credentials::{
+    DidUri, MeshCorePskBinding, MeshCorePskError, PskDistributionEnvelope, MAX_PSK_VALIDITY_MS,
+};
+use prudent_core::identity::SecretKeyBundle;
+use zeroize::Zeroizing;
 
 use super::common::{hex_lower, write_atomic, Agent, AgentError, AgentState, MemberView};
 
@@ -70,7 +29,7 @@ pub use error::MeshCoreError;
 /// Default rotation envelope validity (24 hours in milliseconds).
 /// LoRa group PSKs rotate frequently on churn; the envelope itself
 /// is short-validity to bound replay if a rotation file leaks.
-pub const DEFAULT_ENVELOPE_VALIDITY_MS: u64 = 24 * 60 * 60 * 1000;
+pub const DEFAULT_ENVELOPE_VALIDITY_MS: u64 = MAX_PSK_VALIDITY_MS;
 
 /// Per-agent configuration.
 pub struct MeshCoreAgentConfig {
@@ -84,7 +43,7 @@ pub struct MeshCoreAgentConfig {
     /// agent per group.
     pub group_id: [u8; 16],
     /// Validity window for emitted envelopes in milliseconds.
-    /// Defaults to [`DEFAULT_ENVELOPE_VALIDITY_MS`].
+    /// Use a nonzero interval of at most 24 hours. Defaults to [`DEFAULT_ENVELOPE_VALIDITY_MS`].
     pub envelope_validity_ms: u64,
     /// Issuing Site's DID, baked into each envelope. Static for the
     /// agent's lifetime.
@@ -113,6 +72,9 @@ impl MeshCoreAgentConfig {
 pub struct MeshCoreOutput {
     /// True iff this tick performed a PSK rotation.
     pub did_rotate: bool,
+    /// Present after all envelope files for a new rotation have been staged.
+    /// Provision this ID through the authenticated operator control path.
+    pub rotation_id: Option<[u8; 32]>,
     /// Per-recipient thumbprints whose envelope was written this
     /// tick. Empty when `did_rotate` is false.
     pub emitted_recipients: Vec<String>,
@@ -137,8 +99,8 @@ pub struct SkipCounters {
     pub malformed_recipient_pubkey: u32,
 }
 
-/// The MeshCore agent. Holds rotation state (last membership set,
-/// last-emitted PSK) behind a Mutex, plus the caller-supplied RNG
+/// The MeshCore agent holds the last successfully staged membership set
+/// behind a mutex, plus the caller-supplied RNG
 /// for per-rotation randomness.
 pub struct MeshCoreAgent {
     config: MeshCoreAgentConfig,
@@ -188,7 +150,7 @@ impl MeshCoreAgent {
         let lora_member = lora_member_scope();
         let mut malformed = 0u32;
         for m in state.members.iter() {
-            if !m.has_scope(&lora_member) {
+            if m.valid_until <= state.now_ms || !m.has_scope(&lora_member) {
                 continue;
             }
             if !mlkem_pubkey_parseable(&m.subject_keys.mlkem) {
@@ -210,21 +172,16 @@ impl MeshCoreAgent {
         let (by_thumb, malformed) = self.scan_lora_members(state);
         let current: BTreeSet<[u8; 32]> = by_thumb.keys().copied().collect();
 
-        // Decide rotation by membership-set diff.
-        let (did_rotate, removed): (bool, BTreeSet<[u8; 32]>) = {
-            let mut st = self.state.lock().expect("rotation state poisoned");
-            let (rotate, removed_set) = match &st.previous_members {
-                None => (true, BTreeSet::new()), // first tick → rotate
-                Some(prev) => {
-                    let removed = prev.difference(&current).copied().collect::<BTreeSet<_>>();
-                    let added = current.difference(prev).copied().collect::<BTreeSet<_>>();
-                    let changed = !removed.is_empty() || !added.is_empty();
-                    (changed, removed)
-                }
-            };
-            st.previous_members = Some(current.clone());
-            (rotate, removed_set)
-        };
+        // Serialize staging and only acknowledge membership after all writes succeed.
+        let mut rotation = self.state.lock().expect("rotation state poisoned");
+        let did_rotate = rotation.previous_members.as_ref() != Some(&current);
+        if !(1..=MAX_PSK_VALIDITY_MS).contains(&self.config.envelope_validity_ms) {
+            return Err(MeshCorePskError::Validity.into());
+        }
+        let removed = rotation
+            .previous_members
+            .iter()
+            .flat_map(|previous| previous.difference(&current));
 
         let dir = self.config.output_dir.join("psk");
         std::fs::create_dir_all(&dir).map_err(|source| MeshCoreError::WriteFailed {
@@ -236,7 +193,7 @@ impl MeshCoreAgent {
         // whether a rotation happened (revocation propagates even
         // when no other members exist to receive a new PSK).
         let mut removed_recipients: Vec<String> = Vec::new();
-        for thumb in &removed {
+        for thumb in removed {
             let hex = hex_lower(thumb);
             let path = dir.join(format!("{hex}.envelope.cbor"));
             match std::fs::remove_file(&path) {
@@ -258,6 +215,7 @@ impl MeshCoreAgent {
 
         let mut out = MeshCoreOutput {
             did_rotate,
+            rotation_id: None,
             emitted_recipients: Vec::new(),
             removed_recipients,
             skipped: SkipCounters {
@@ -268,24 +226,24 @@ impl MeshCoreAgent {
             return Ok(out);
         }
 
-        // Generate the fresh PSK from caller-supplied randomness.
-        let mut psk = [0u8; 32];
-        self.rng
-            .lock()
-            .expect("agent rng poisoned")
-            .fill_bytes(&mut psk);
-
+        let mut psk = Zeroizing::new([0u8; 32]);
+        let mut rotation_id = [0; 32];
+        {
+            let mut rng = self.rng.lock().expect("agent rng poisoned");
+            rng.fill_bytes(psk.as_mut());
+            rng.fill_bytes(&mut rotation_id);
+        }
         let valid_from = state.now_ms;
         let valid_until = state
             .now_ms
             .saturating_add(self.config.envelope_validity_ms);
 
         for (thumb, member) in &by_thumb {
-            let mut m_i = [0u8; 32];
+            let mut m_i = Zeroizing::new([0u8; 32]);
             let mut nonce = [0u8; 12];
             {
                 let mut rng = self.rng.lock().expect("agent rng poisoned");
-                rng.fill_bytes(&mut m_i);
+                rng.fill_bytes(m_i.as_mut());
                 rng.fill_bytes(&mut nonce);
             }
 
@@ -315,27 +273,15 @@ impl MeshCoreAgent {
             let envelope = PskDistributionEnvelope {
                 recipient_thumbprint: *thumb,
                 group_id: self.config.group_id,
+                rotation_id,
                 kem_ciphertext: kem_ct,
                 aead_ciphertext: aead_ct,
                 aead_nonce: nonce,
                 valid_from,
-                valid_until,
+                valid_until: valid_until.min(member.valid_until),
                 site_did: self.config.site_did.clone(),
             };
-            let payload = envelope.encode_payload();
-            // Authenticate the recipient payload and PSK-distribution purpose.
-
-            let signature = prudent_core::codec::cose_sign1::Ed25519Envelope::sign(
-                payload.to_vec(),
-                prudent_core::codec::CosePurpose::MeshcorePsk,
-                &self.site_signing_key,
-            )
-            .map_err(|e| MeshCoreError::Encode(e.to_string()))?
-            .signature;
-            let signed = envelope.encode_to_envelope(signature);
-            let wire_bytes = signed
-                .encode()
-                .map_err(|e| MeshCoreError::Encode(format!("{e:?}")))?;
+            let wire_bytes = envelope.sign(&self.site_signing_key)?;
 
             let path = dir.join(format!("{thumbprint_hex}.envelope.cbor"));
             write_atomic(&path, &wire_bytes).map_err(|source| MeshCoreError::WriteFailed {
@@ -346,13 +292,43 @@ impl MeshCoreAgent {
         }
         out.emitted_recipients.sort();
 
-        // PSK is no longer needed in memory; the recipients hold the
-        // copies. Zero it out defensively (the array is on the
-        // stack; this prevents accidental capture in a future
-        // logging change).
-        psk.fill(0);
-
+        rotation.previous_members = Some(current);
+        out.rotation_id = Some(rotation_id);
         Ok(out)
+    }
+}
+
+/// Locally provisioned policy for one MeshCore key recovery decision.
+pub struct MeshCoreRecipientPolicy<'a> {
+    pub site: &'a DidUri,
+    pub site_signing_key: &'a ed25519_dalek::VerifyingKey,
+    pub group_id: [u8; 16],
+    pub rotation_id: [u8; 32],
+}
+
+impl MeshCoreRecipientPolicy<'_> {
+    /// Release the PSK for the expected rotation to its exact local recipient.
+    pub fn recover_psk(
+        &self,
+        wire: &[u8],
+        recipient: &SecretKeyBundle,
+        time: DecisionTime,
+    ) -> Result<Zeroizing<[u8; 32]>, MeshCoreError> {
+        let binding = MeshCorePskBinding::new(
+            self.site,
+            self.group_id,
+            *recipient.public_keys().thumbprint().as_bytes(),
+            self.rotation_id,
+        );
+        let claim = PskDistributionEnvelope::verify(
+            wire,
+            &binding,
+            self.site_signing_key,
+            time.interval()?,
+        )?;
+        let key = crypto::recover_psk(&claim, &recipient.mlkem)?;
+        time.check_interval_until(claim.valid_until)?;
+        Ok(key)
     }
 }
 
@@ -363,14 +339,7 @@ impl Agent for MeshCoreAgent {
         self.apply_to_dir(state).map_err(|e| match e {
             MeshCoreError::Common(inner) => inner,
             MeshCoreError::WriteFailed { path, source } => AgentError::EmitFailed { path, source },
-            MeshCoreError::Encode(msg)
-            | MeshCoreError::HkdfFailed(msg)
-            | MeshCoreError::AeadEncryptFailed(msg) => AgentError::UpstreamRejected(msg),
-            MeshCoreError::MalformedRecipientPubkey { thumbprint_hex } => {
-                AgentError::UpstreamRejected(format!(
-                    "malformed recipient pubkey: {thumbprint_hex}"
-                ))
-            }
+            error => AgentError::UpstreamRejected(error.to_string()),
         })
     }
 }
@@ -396,7 +365,7 @@ mod tests {
     use super::*;
     use ::rand_core::SeedableRng;
     use prudent_core::capability::ScopeSet;
-    use prudent_core::codec::cose_sign1::Ed25519Envelope;
+    use prudent_core::clock::TimeInterval;
     use prudent_core::credentials::{DidUri, StatusListRef};
 
     use prudent_core::identity::{derive_keyset_from_seed, KeySetBytes};
@@ -560,36 +529,31 @@ mod tests {
     }
 
     #[test]
-    fn emitted_envelope_signature_verifies_under_l25_digest() {
-        // Critical: the agent signs over the L25 digest, not the
-        // raw envelope payload. The verifier MUST recompute the
-        // digest and call verify_ed25519 against it directly.
+    fn failed_staging_leaves_the_rotation_retryable() {
         let dir = tempfile::tempdir().unwrap();
+        // Obstruct the output directory before the first publish.
+        let output = dir.path().join("psk");
+        std::fs::write(&output, []).unwrap();
         let (site_did, site_pk, site_sk) = site_keys();
-        let cfg = MeshCoreAgentConfig::new(dir.path(), [0xFF; 16], site_did);
-        let rng = Box::new(ChaCha20Rng::from_seed([0xFF; 32]));
-        let agent = MeshCoreAgent::new(cfg, site_sk, rng);
-
+        let group = [0xFF; 16];
+        let cfg = MeshCoreAgentConfig::new(dir.path(), group, site_did.clone());
+        let agent = MeshCoreAgent::new(cfg, site_sk, Box::new(ChaCha20Rng::from_seed([0xFF; 32])));
         let (a, _) = member_view([0x01; 32], 0xF1);
-        let _ = agent
-            .apply_to_dir(&state_with(vec![a.clone()], 1_700_000_000_000))
-            .unwrap();
-        let psk_dir = dir.path().join("psk");
-        let entry = std::fs::read_dir(&psk_dir)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap();
-        let bytes = std::fs::read(entry.path()).unwrap();
-        let env = Ed25519Envelope::decode(&bytes).expect("decode");
-        let typed = PskDistributionEnvelope::decode_from_envelope(&env).expect("typed decode");
-        assert_eq!(typed.recipient_thumbprint, [0xF1; 32]);
+        let state = state_with(vec![a], 1_700_000_000_000);
+        assert!(agent.apply_to_dir(&state).is_err());
+        std::fs::remove_file(&output).unwrap();
 
-        // Verify the expected COSE PSK purpose.
-
-        (env)
-            .verify(prudent_core::codec::CosePurpose::MeshcorePsk, &site_pk)
-            .expect("L25 sig verifies");
+        let rotation_id = agent.apply_to_dir(&state).unwrap().rotation_id.unwrap();
+        let envelope = output.join(format!("{}.envelope.cbor", "f1".repeat(32)));
+        let wire = std::fs::read(envelope).unwrap();
+        let binding = MeshCorePskBinding::new(&site_did, group, [0xF1; 32], rotation_id);
+        assert!(PskDistributionEnvelope::verify(
+            &wire,
+            &binding,
+            &site_pk,
+            TimeInterval::at(state.now_ms)
+        )
+        .is_ok());
     }
 
     #[test]

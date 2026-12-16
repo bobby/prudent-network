@@ -7,7 +7,10 @@ import java.io.File
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.attribute.PosixFilePermissions
+import java.security.MessageDigest
+import org.prudent.mobile.EnrollmentDeployment
 import org.prudent.mobile.EnrollmentIdentityStore
+import org.prudent.mobile.witness.DeviceApprovalFields
 import org.prudent.mobile.witness.WalletCredentialFiles
 import uniffi.prudent_mobile.EnrollmentSigner
 
@@ -23,13 +26,25 @@ class EnrollmentRuntimeTest : Instrumentation() {
     override fun onStart() {
         val report = Bundle()
         try {
-            val store = EnrollmentIdentityStore(targetContext)
-            val walletDirectory = File(targetContext.noBackupFilesDir, "synthetic-wallet").toPath()
+            val deployment = EnrollmentDeployment(ByteArray(32) { 0x31 })
+            val otherDeployment = EnrollmentDeployment(deployment.bytes().also { it[31] = 0x32 })
+            val store = EnrollmentIdentityStore(targetContext, deployment)
+            val otherStore = EnrollmentIdentityStore(targetContext, otherDeployment)
+            val walletDirectory = File(targetContext.noBackupFilesDir, deployment.walletDirectoryName).toPath()
+            val otherDirectory = File(targetContext.noBackupFilesDir, otherDeployment.walletDirectoryName).toPath()
             val credentials = WalletCredentialFiles(walletDirectory)
+            val otherCredentials = WalletCredentialFiles(otherDirectory)
             val pending = byteArrayOf(0x21, 0x31)
             val verified = byteArrayOf(0x41, 0x51)
+            val otherVerified = byteArrayOf(0x61, 0x71)
+            fun checkIdentity(identity: EnrollmentIdentityStore, argument: String) {
+                val expected = arguments.getString(argument).orEmpty()
+                check(expected.matches(Regex("[0-9a-f]{64}"))) { "Invalid expected test identifier" }
+                check(identity.open().use(::exerciseSigner) == expected) { "Restart changed the device identity" }
+            }
             when (arguments.getString("phase")) {
                 "create" -> {
+                    checkApprovalFields()
                     expectFailure<IOException> { store.open().close() }
                     val identifier = store.create().use(::exerciseSigner)
                     expectFailure<IllegalStateException> { store.create().close() }
@@ -40,14 +55,21 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     credentials.savePending(pending)
                     expectFailure<IllegalStateException> { credentials.savePending(verified) }
                     check(!credentials.hasVerified())
+                    expectFailure<IOException> { otherStore.open().close() }
+                    check(!Files.exists(otherDirectory))
+                    val otherIdentifier = otherStore.create().use(::exerciseSigner)
+                    check(otherIdentifier != identifier)
+                    Files.createDirectory(otherDirectory)
+                    otherCredentials.savePending(otherVerified)
+                    otherCredentials.publishVerified(otherVerified)
+                    check(credentials.readPending().contentEquals(pending) && !credentials.hasVerified())
                     report.putString("thumbprint", identifier)
+                    report.putString("otherThumbprint", otherIdentifier)
                 }
                 "reopen" -> {
-                    val expected = arguments.getString("thumbprint").orEmpty()
-                    check(expected.matches(Regex("[0-9a-f]{64}"))) { "Invalid expected test identifier" }
-                    check(store.open().use(::exerciseSigner) == expected) {
-                        "Restart changed the device identity"
-                    }
+                    checkIdentity(store, "thumbprint")
+                    checkIdentity(otherStore, "otherThumbprint")
+                    check(otherCredentials.readVerified().contentEquals(otherVerified) && !otherCredentials.hasPending())
                     check(credentials.readPending().contentEquals(pending))
                     check(Files.getPosixFilePermissions(walletDirectory.resolve("pending-enrollment.cbor")) ==
                         PosixFilePermissions.fromString("rw-------"))
@@ -61,8 +83,8 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     credentials.savePending(pending)
                     credentials.discardPending()
                     check(!credentials.hasPending() && credentials.readVerified().contentEquals(verified))
-                    store.open().close()
-                    val state = File(targetContext.noBackupFilesDir, "prudent-member-v1")
+                    checkIdentity(store, "thumbprint")
+                    val state = File(targetContext.noBackupFilesDir, "prudent-member-v2-${deployment.hex}")
                     state.appendBytes(byteArrayOf(0))
                     val damaged = state.readBytes()
                     expectFailure<IOException> { store.open().close() }
@@ -70,6 +92,8 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(state.readBytes().contentEquals(damaged)) {
                         "Damaged state was overwritten"
                     }
+                    checkIdentity(otherStore, "otherThumbprint")
+                    check(otherCredentials.readVerified().contentEquals(otherVerified))
                 }
                 else -> error("Expected create, reopen, or corrupt phase")
             }
@@ -82,6 +106,34 @@ class EnrollmentRuntimeTest : Instrumentation() {
         }
     }
 
+    private fun checkApprovalFields() {
+        // Exercise EditText filters as well as the parser. Propagate failures
+        // to the instrumentation report instead of crashing the main looper.
+        var result: Result<Unit>? = null
+        runOnMainSync {
+            result = runCatching {
+                val fields = DeviceApprovalFields(targetContext)
+                val hex = "aB".repeat(31) + "01"
+                fields.device.setText(hex)
+                fields.slot.setText("42")
+                val (key, index) = checkNotNull(fields.read())
+                check(key.contentEquals(ByteArray(32) { if (it == 31) 1 else 0xab.toByte() }) && index == 42u)
+                fields.device.text.append("0".repeat(64))
+                check(fields.read() == null)
+                fields.device.setText(hex + "0😀")
+                check(fields.read() == null)
+                fields.device.setText(hex)
+                for (badSlot in listOf("00000000421", "4x2", "4294967296", "+42", "")) {
+                    fields.slot.setText(badSlot)
+                    check(fields.read() == null)
+                }
+                fields.slot.setText("4294967295")
+                check(fields.read()?.second == UInt.MAX_VALUE)
+            }
+        }
+        checkNotNull(result).getOrThrow()
+    }
+
     private fun exerciseSigner(signer: EnrollmentSigner): String {
         val public = signer.publicKeys()
         check(public.ed25519.size == 32 && public.mldsa.size == 1312)
@@ -89,9 +141,13 @@ class EnrollmentRuntimeTest : Instrumentation() {
         val thumbprint = signer.thumbprint()
         check(thumbprint.size == 32)
 
-        val proof = signer.credentialProof("did:web:test-issuer.example", "synthetic-challenge")
+        val issuer = "did:web:test-issuer.example"
+        val audience = ByteArray(32) { 0x31 }
+        val issuerBase = MessageDigest.getInstance("SHA-256").digest("https://test-issuer.example/enroll/".encodeToByteArray())
+        val proof = signer.credentialProof(issuer, "synthetic-challenge", audience, issuerBase)
         check(proof.isNotEmpty())
-        check(!proof.contentEquals(signer.credentialProof("did:web:test-issuer.example", "other-challenge")))
+        check(!proof.contentEquals(signer.credentialProof(issuer, "other-challenge", audience, issuerBase)))
+        check(!proof.contentEquals(signer.credentialProof(issuer, "synthetic-challenge", ByteArray(32) { 0x33 }, issuerBase)))
         val pem = (
             "-----BEGIN NEBULA X25519 PUBLIC KEY-----\n" +
                 "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=\n" +

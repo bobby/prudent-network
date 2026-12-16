@@ -562,30 +562,23 @@ pub fn open_status_history(
 
 /// Fingerprint the exact authenticated status state with the configured issuer pins.
 #[cfg(feature = "admission-trust")]
-pub fn status_history_fingerprint(
-    cfg: &super::DaemonConfig,
-    time: &DecisionTime,
-) -> Result<[u8; 32], DaemonError> {
-    with_configured_status_history(cfg, time, |history| history.durable_fingerprint())
+pub fn status_history_fingerprint(cfg: &super::DaemonConfig) -> Result<[u8; 32], DaemonError> {
+    with_configured_status_history(cfg, |history| history.durable_fingerprint())
 }
 
 /// Read operator metadata for one retained bucket using the configured issuer pins.
 #[cfg(feature = "admission-trust")]
 pub fn retained_status_summary(
     cfg: &super::DaemonConfig,
-    time: &DecisionTime,
     issuer: &prudent_core::credentials::DidUri,
     reference: &prudent_core::credentials::StatusListRef,
 ) -> Result<Option<prudent_admission::verifier::RetainedStatusSummary>, DaemonError> {
-    with_configured_status_history(cfg, time, |history| {
-        history.retained_summary(issuer, reference)
-    })
+    with_configured_status_history(cfg, |history| history.retained_summary(issuer, reference))
 }
 
 #[cfg(feature = "admission-trust")]
 fn with_configured_status_history<T>(
     cfg: &super::DaemonConfig,
-    time: &DecisionTime,
     read: impl FnOnce(
         &prudent_admission::verifier::StatusHistory,
     ) -> Result<T, prudent_admission::verifier::StatusError>,
@@ -594,7 +587,7 @@ fn with_configured_status_history<T>(
         .status_history
         .as_ref()
         .ok_or(super::config::ConfigError::MissingStatusHistory)?;
-    let authority = load_site_authority(cfg, time)?;
+    let authority = load_site_authority_at(cfg, None)?;
     let history = open_status_history(&authority.root, Some(config))?;
     read(&history).map_err(|source| DaemonError::StatusHistory {
         path: config.path.clone(),
@@ -875,12 +868,89 @@ fn build_trust_mode(
     }
 }
 
+/// The issuing Site's bounded, ordered Delta files for one projection.
+#[cfg(feature = "nebula-enrollment")]
+pub struct NebulaDeltaSet {
+    pub issued_at_ms: u64,
+    pub valid_until_ms: u64,
+    pub paths: Vec<PathBuf>,
+}
+
+#[cfg(feature = "nebula-enrollment")]
+impl NebulaDeltaSet {
+    /// Operator provisioning fingerprint (ADR-0168). Full authorization runs at projection.
+    pub fn fingerprint(
+        &self,
+        deployment: [u8; 32],
+        member: &Path,
+    ) -> Result<[u8; 32], DaemonError> {
+        let member = load_member_vc(member)?
+            .encode()
+            .map_err(DaemonError::MemberVcEncode)?;
+        self.load(deployment, &member).map(|(digest, _)| digest)
+    }
+
+    // Hash and decode the same bounded reads. Never reopen a file after comparing its digest.
+    fn load(
+        &self,
+        deployment: [u8; 32],
+        member: &[u8],
+    ) -> Result<([u8; 32], Vec<LoggedEnvelope44>), DaemonError> {
+        use prudent_admission::verifier::{
+            MAX_MEMBERSHIP_ARTIFACT_BYTES, MAX_MEMBERSHIP_EVIDENCE_BYTES, MAX_PRESENTED_DELTAS,
+        };
+        use prudent_core::{credentials::CapabilityDelta, status_list::MAX_BUCKET_VALIDITY_MS};
+        use sha2::{Digest, Sha256};
+
+        let invalid = || DaemonError::NebulaEnrollment("invalid or unavailable issuer Delta set");
+        if deployment == [0; 32]
+            || self.paths.len() > MAX_PRESENTED_DELTAS
+            || member.len() > MAX_MEMBERSHIP_ARTIFACT_BYTES
+            || !matches!(
+                self.valid_until_ms.checked_sub(self.issued_at_ms),
+                Some(1..=MAX_BUCKET_VALIDITY_MS)
+            )
+        {
+            return Err(invalid());
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"prudent-nebula-delta-set-v1\0");
+        let mut field = |bytes: &[u8]| {
+            hash.update((bytes.len() as u32).to_be_bytes());
+            hash.update(bytes);
+        };
+        field(&deployment);
+        field(member);
+        field(&self.issued_at_ms.to_be_bytes());
+        field(&self.valid_until_ms.to_be_bytes());
+        let mut remaining = MAX_MEMBERSHIP_EVIDENCE_BYTES - member.len();
+        let mut deltas = Vec::with_capacity(self.paths.len());
+        let mut ids = std::collections::BTreeSet::new();
+        for path in &self.paths {
+            let bytes = read_presentation_bytes(path, remaining.min(MAX_MEMBERSHIP_ARTIFACT_BYTES))
+                .map_err(|_| invalid())?;
+            remaining -= bytes.len();
+            field(&bytes);
+            let logged = LoggedEnvelope44::decode(&bytes).map_err(|_| invalid())?;
+            let claim =
+                CapabilityDelta::decode_from_envelope(&logged.envelope).map_err(|_| invalid())?;
+            if !ids.insert(claim.delta_id) {
+                return Err(invalid());
+            }
+            deltas.push(logged);
+        }
+        Ok((hash.finalize().into(), deltas))
+    }
+}
+
 /// The locally witnessed device and its authorization for one Nebula deployment.
 #[cfg(feature = "nebula-enrollment")]
 pub struct WitnessedNebulaHost {
     pub device: PubkeyThumbprint,
     pub deployment: [u8; 32],
     pub authorization: Vec<u8>,
+    pub deltas: NebulaDeltaSet,
+    pub expected_delta_fingerprint: [u8; 32],
 }
 
 /// Verify the witnessed device's host-key authorization before contacting
@@ -897,43 +967,75 @@ pub async fn verify_nebula_enrollment(
 ) -> Result<(prudent_admission::verifier::VerifiedClaim, [u8; 32]), DaemonError> {
     use crate::trust::vc_present::{peer_verifier_input, MAX_VC_PRESENTATION_BYTES};
     use prudent_admission::{discovery::HttpsBundleFetcher, verifier::VerifierError};
-    use prudent_core::{credentials::MemberVC, nebula_host_key};
+    use prudent_core::{
+        credentials::{AdmissionAudience, MemberVC},
+        nebula_host_key,
+    };
 
     if config.admission_snapshot_path.is_none() {
         return Err(DaemonError::NebulaEnrollment(
             "configure an admission source",
         ));
     }
+    let audience = AdmissionAudience::new(host.deployment)
+        .map_err(|_| DaemonError::NebulaEnrollment("invalid deployment audience"))?;
     let time = clock.decision();
-    let (config, authority, presentation, host_key) = tokio::task::spawn_blocking(move || {
-        let bytes = read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
-            DaemonError::NebulaEnrollment("could not read the bounded presentation")
-        })?;
-        let presentation = VcPresentation::decode(&bytes)
-            .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
-        let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
-            .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-        let member = MemberVC::decode_from_envelope(&envelope.envelope)
-            .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
-        if member.subject_pubkey_thumbprint != host.device {
-            return Err(DaemonError::NebulaEnrollment(
-                "presentation does not match the witnessed device",
-            ));
-        }
-        // Decoding binds the full witnessed thumbprint to the presented keys.
-        // The issuer's signature and membership authority are checked below.
-        let host_key =
-            nebula_host_key::verify(&host.authorization, &host.deployment, &member.subject_keys)
-                .map_err(|_| {
-                    DaemonError::NebulaEnrollment(
-                        "host key is not authorized for this member and deployment",
-                    )
+    let enrollment_time = time.clone();
+    // The local retention limit also covers an approved empty set. A fresh
+    // status observation cannot renew the issuer's earlier completeness claim.
+    let delta_deadline = status_max_age_ms.map_or(host.deltas.valid_until_ms, |age| {
+        host.deltas
+            .valid_until_ms
+            .min(host.deltas.issued_at_ms.saturating_add(age.get()))
+    });
+    let (config, authority, presentation, host_key, deltas) =
+        tokio::task::spawn_blocking(move || {
+            let bytes =
+                read_presentation_bytes(&path, MAX_VC_PRESENTATION_BYTES).map_err(|_| {
+                    DaemonError::NebulaEnrollment("could not read the bounded presentation")
                 })?;
-        let authority = load_site_authority(&config, &time)?;
-        Ok::<_, DaemonError>((config, authority, presentation, host_key))
-    })
-    .await
-    .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
+            let presentation = VcPresentation::decode(&bytes)
+                .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
+            let envelope = LoggedEnvelope44::decode(&presentation.vc_cbor)
+                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+            let member = MemberVC::decode_from_envelope(&envelope.envelope)
+                .map_err(|_| DaemonError::NebulaEnrollment("invalid member credential"))?;
+            if member.subject_pubkey_thumbprint != host.device {
+                return Err(DaemonError::NebulaEnrollment(
+                    "presentation does not match the witnessed device",
+                ));
+            }
+            // Decoding binds the full witnessed thumbprint to the presented keys.
+            // The issuer's signature and membership authority are checked below.
+            let host_key = nebula_host_key::verify(
+                &host.authorization,
+                &host.deployment,
+                &member.subject_keys,
+            )
+            .map_err(|_| {
+                DaemonError::NebulaEnrollment(
+                    "host key is not authorized for this member and deployment",
+                )
+            })?;
+            let (actual, deltas) = host.deltas.load(host.deployment, &presentation.vc_cbor)?;
+            if actual != host.expected_delta_fingerprint {
+                return Err(DaemonError::NebulaEnrollment(
+                    "issuer Delta set fingerprint mismatch",
+                ));
+            }
+            let interval = time
+                .check_interval_until(delta_deadline)
+                .map_err(DaemonError::AuthorityTime)?;
+            if interval.earliest_ms() < host.deltas.issued_at_ms {
+                return Err(DaemonError::NebulaEnrollment(
+                    "issuer Delta set is not yet current",
+                ));
+            }
+            let authority = load_site_authority(&config, &time)?;
+            Ok::<_, DaemonError>((config, authority, presentation, host_key, deltas))
+        })
+        .await
+        .map_err(|_| DaemonError::BlockingStartup("load Nebula enrollment inputs"))??;
     if !presentation.chain_cbor.is_empty() && federation_publication_sites.is_empty() {
         return Err(DaemonError::NebulaEnrollment(
             "configure the federation publication Sites for this enrollment",
@@ -962,14 +1064,14 @@ pub async fn verify_nebula_enrollment(
             "admission verification is required",
         ));
     };
-    let input = peer_verifier_input(&presentation, &required_scope, clock.decision())
+    let mut input = peer_verifier_input(&presentation, &required_scope, enrollment_time)
         .map_err(|_| DaemonError::NebulaEnrollment("invalid presentation"))?;
-    let limited;
+    input.evidence.active_deltas = deltas;
+    let verifier = verifier.with_admission_audience(audience);
     let verifier = if let Some(age) = status_max_age_ms {
-        limited = verifier.with_status_max_age(age);
-        &limited
+        verifier.with_status_max_age(age)
     } else {
-        verifier.as_ref()
+        verifier
     };
     let observations = match startup.status_refresh {
         Some(source) => Some(
@@ -991,6 +1093,7 @@ pub async fn verify_nebula_enrollment(
             &publications,
         )
         .await
+        .and_then(|claim| claim.restrict_valid_until(delta_deadline))
         .map(|claim| (claim, host_key))
         .map_err(|error| match error {
             VerifierError::ReceiptCheckpointRefresh(_) => DaemonError::NebulaEnrollment(

@@ -90,7 +90,7 @@ pub fn verify_public_directory(
     if list.network_gid != expected_network {
         return Err(PublicDirectoryError::WrongNetwork);
     }
-    if time.check_until(list.valid_until)? < list.valid_from {
+    if time.check_interval_until(list.valid_until)?.earliest_ms() < list.valid_from {
         return Err(PublicDirectoryError::Future);
     }
     Ok(list)

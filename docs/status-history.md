@@ -20,6 +20,7 @@ It refuses overwrite and has no force/reset flag. Configure the printed ID:
 
 ```toml
 admission_snapshot_path = "/etc/prudent/admission-snapshot.cbor"
+native_admission_audience = "<64 lowercase hexadecimal digits from the deployment policy>"
 
 [status_history]
 path = "/var/lib/prudent/status-history.sqlite"
@@ -29,6 +30,8 @@ id = "<the printed 64 lowercase hexadecimal characters>"
 The ID is a public namespace identifier, not a password. Configure Site trust
 pins separately through the existing daemon trust-anchor configuration; records
 on disk never supply new trust keys. Do not reuse the example placeholder.
+The native audience must match the issuer's scope for the membership and
+federation evidence. Set it independently of the history ID and routing GID.
 The optional `prudent-admission/durable-status` feature supplies SDK persistence;
 `prudent-mesh/daemon` enables it when admission trust is enabled. TOFU-only builds
 do not acquire admission or SQLite merely by enabling the daemon.
@@ -335,8 +338,9 @@ prudent-meshd status-history-fingerprint --config /etc/prudent/config.toml \
 ```
 
 The Site enrollment service has its own recovery fingerprint. It combines
-the authenticated status history with the reservation set and binds both to
-the configured Site keys, status namespace and slot capacity. Stop the issuer
+the authenticated status history with the exact indexed reservation records.
+It binds them to the configured Site keys, Admission audience, status
+namespace and slot capacity. Stop the issuer
 and quiesce the writers before capturing or verifying a backup. Save the
 fingerprint outside the backup. The issuer holds the slot namespace lock
 while serving. A second issuer or fingerprint command using that namespace
@@ -355,7 +359,9 @@ Record a new fingerprint and backup after the issuer accepts another
 publication or reserves another slot. Keep each backup with the independent
 fingerprint for that recovery point.
 
-For the first witnessed Nebula projection after a restore, supply both
+Reconfirm the [issuing Site’s current Delta set](delta-revocation.md#witnessed-nebula-enrollment)
+through the independent operator channel after recovery. For the first
+witnessed Nebula projection after a restore, also supply both
 `--expected-status-fingerprint` and `--expected-checkpoint-fingerprint` to
 `prudent-meshd project-nebula-enrollment`. Use the matching pair kept by the
 operator outside the restored databases. Projection compares both histories

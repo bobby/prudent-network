@@ -5,9 +5,9 @@ use crate::transparency::{
     verify_content_inclusion, ContentLogError, LogId, PendingLoggedSign1, STHCache, STHLookup,
 };
 use prudent_core::{
-    codec::{cose_sign1::Ed25519Envelope, CoseContext, CosePurpose},
+    codec::cose_sign1::Ed25519Envelope,
     identity::{KeySetBytes, SecretKeyBundle},
-    status_list::{StatusMutation, StatusMutationError},
+    status_list::{StatusCatalogueBinding, StatusCatalogueId, StatusMutation, StatusMutationError},
     transparency::{AnchorEntropy, CommitmentOpening, LoggedEd25519Envelope},
 };
 use thiserror::Error;
@@ -40,15 +40,14 @@ fn validate(mutation: &StatusMutation, now_ms: u64) -> Result<(), MutationLogErr
 pub fn prepare_status_mutation(
     mutation: &StatusMutation,
     issuer: &SecretKeyBundle,
-    site: &prudent_core::credentials::DidUri,
+    catalogue: &StatusCatalogueBinding,
     log: LogId,
     opening: CommitmentOpening,
     entropy: AnchorEntropy,
     now_ms: u64,
 ) -> Result<PendingLoggedSign1, MutationLogError> {
     validate(mutation, now_ms)?;
-    let context = CoseContext::with_binding(CosePurpose::StatusMutation, site.as_str().as_bytes())
-        .map_err(|_| MutationLogError::Invalid("Site context exceeds bounds"))?;
+    let context = catalogue.mutation_context();
     let artifact = Ed25519Envelope::sign(mutation.encode_payload(), context, &issuer.ed25519)?;
     Ok(PendingLoggedSign1::prepare(
         artifact,
@@ -60,18 +59,19 @@ pub fn prepare_status_mutation(
     )?)
 }
 /// Site DID and keys must be selected from authenticated authority state, never from
-/// presenter-controlled keys. `cache` must contain authenticated checkpoints.
+/// presenter-controlled keys. The catalogue must come from local policy.
+/// `cache` must contain authenticated checkpoints.
 pub fn verify_status_mutation(
     logged: &LoggedEd25519Envelope,
     site: &crate::verifier::TrustedRoot,
+    catalogue: StatusCatalogueId,
     log: LogId,
     cache: &dyn STHCache,
     now_ms: u64,
 ) -> Result<StatusMutation, MutationLogError> {
     let issuer = &site.root_pubkeys;
-    let context =
-        CoseContext::with_binding(CosePurpose::StatusMutation, site.site.as_str().as_bytes())
-            .map_err(|_| MutationLogError::Invalid("Site context exceeds bounds"))?;
+    let binding = catalogue.bind(&site.site);
+    let context = binding.mutation_context();
     let logged = LoggedEd25519Envelope::decode(&logged.encode()?)?;
     let mutation = StatusMutation::decode_payload(&logged.envelope.payload)?;
     validate(&mutation, now_ms)?;

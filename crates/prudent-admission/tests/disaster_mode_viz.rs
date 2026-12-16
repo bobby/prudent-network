@@ -284,10 +284,7 @@ fn disaster_mode_end_to_end_viz() {
         cache.clone(),
         LogId::new([0xAA; 32]),
     );
-    assert!(
-        !cache.cache_stats().disaster_mode,
-        "cache starts in normal mode"
-    );
+    assert_eq!(cache.cache_stats().entries, 0);
 
     let officer_set_payload = officer_set.encode_payload();
 
@@ -321,10 +318,7 @@ fn disaster_mode_end_to_end_viz() {
         claim.subject_pubkey_thumbprint,
         auth.target.subject_pubkey_thumbprint
     );
-    assert!(
-        !cache.cache_stats().disaster_mode,
-        "checkpoint policy remains nominal"
-    );
+    assert_eq!(cache.cache_stats().entries, 0);
     emit_custom(
         &sink,
         8000,

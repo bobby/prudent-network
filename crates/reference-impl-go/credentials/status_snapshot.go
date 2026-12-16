@@ -119,12 +119,16 @@ func DecodeStatusSnapshot(payload []byte) (StatusSnapshot, error) {
 }
 
 // VerifyStatusSnapshot authenticates the index under the configured Site pin.
-func VerifyStatusSnapshot(wire []byte, issuer string, publicKey [32]byte) (StatusSnapshot, error) {
+func VerifyStatusSnapshot(wire []byte, issuer string, catalogue StatusCatalogueID, publicKey [32]byte) (StatusSnapshot, error) {
+	binding, err := catalogue.bind(issuer)
+	if err != nil {
+		return StatusSnapshot{}, err
+	}
 	envelope, err := cose.Decode(wire, cose.Sign1, maxSignedSnapshotBytes)
 	if err != nil {
 		return StatusSnapshot{}, err
 	}
-	if err := envelope.Verify(statusSnapshotPurpose, nil, publicKey[:], nil); err != nil {
+	if err := envelope.Verify(statusSnapshotPurpose, binding[:], publicKey[:], nil); err != nil {
 		return StatusSnapshot{}, err
 	}
 	snapshot, err := DecodeStatusSnapshot(envelope.Payload)
@@ -138,12 +142,16 @@ func VerifyStatusSnapshot(wire []byte, issuer string, publicKey [32]byte) (Statu
 }
 
 // SignStatusSnapshot produces deterministic signed conformance fixtures.
-func SignStatusSnapshot(snapshot StatusSnapshot, key ed25519.PrivateKey) ([]byte, error) {
+func SignStatusSnapshot(snapshot StatusSnapshot, catalogue StatusCatalogueID, key ed25519.PrivateKey) ([]byte, error) {
+	binding, err := catalogue.bind(snapshot.Issuer)
+	if err != nil {
+		return nil, err
+	}
 	payload, err := snapshot.Encode()
 	if err != nil {
 		return nil, err
 	}
-	envelope, err := cose.Sign(cose.Sign1, payload, statusSnapshotPurpose, nil, key, nil)
+	envelope, err := cose.Sign(cose.Sign1, payload, statusSnapshotPurpose, binding[:], key, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -75,7 +75,7 @@ impl ChallengeStore for DelayedStore {
 fn rac_never_releases_expired_results_and_redemption_rechecks_time_atomically() {
     use prudent_core::reaffirmation::DEFAULT_CHALLENGE_VALIDITY_MS;
     for stage in [1, 2, 3, 4] {
-        let w = World::new(0);
+        let w = World::scoped(0);
         let clock = FixedClock::new(NOW);
         let store = Arc::new(DelayedStore {
             inner: InMemoryChallengeStore::new(),
@@ -113,7 +113,7 @@ fn rac_never_releases_expired_results_and_redemption_rechecks_time_atomically() 
 
 #[test]
 fn regressed_clock_at_redemption_preserves_challenge_for_a_valid_retry() {
-    let w = World::new(0);
+    let w = World::scoped(0);
     let clock = FixedClock::new(NOW);
     let store = Arc::new(DelayedStore {
         inner: InMemoryChallengeStore::new(),
@@ -153,7 +153,7 @@ fn regressed_clock_at_redemption_preserves_challenge_for_a_valid_retry() {
 
 #[test]
 fn request_store_delay_cannot_release_a_challenge_past_its_original_authority() {
-    let mut w = World::new(0);
+    let mut w = World::scoped(0);
     w.vc.valid_until = NOW + 20;
     w.publish(NOW);
     let clock = FixedClock::new(NOW);

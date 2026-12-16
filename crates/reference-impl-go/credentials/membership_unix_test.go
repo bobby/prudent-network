@@ -7,6 +7,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"fmt"
 	"net/http"
@@ -38,7 +39,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 	}
 	aEd, aML, aKeys := fixtureKeys(t, 0x91)
 	bEd, bML, bKeys := fixtureKeys(t, 0x92)
-	cEd, _, cKeys := fixtureKeys(t, 0x93)
+	cEd, cML, cKeys := fixtureKeys(t, 0x93)
 	dEd, dML, dKeys := fixtureKeys(t, 0x96)
 	newArtifact := func(c *cose.Envelope) []byte {
 		t.Helper()
@@ -151,9 +152,11 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 		revokedIndex                                        int
 		replaceLink, disconnect, omitStatus, wrongStatusKey bool
 		direct, directWithChain, reorderDeltas              bool
+		scoped                                              bool
 		want                                                error
 	}{
 		{name: "complete multihop", groups: []loggedTestArtifact{narrow}},
+		{name: "same issuer keys across different audiences", groups: []loggedTestArtifact{narrow}, scoped: true},
 		{name: "signed delta order and both scope ceilings", groups: []loggedTestArtifact{narrow}, reorderDeltas: true},
 		{name: "direct trust", direct: true},
 		{name: "direct trust rejects an unused chain", direct: true, directWithChain: true, want: ErrMembershipChain},
@@ -189,7 +192,34 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			}
 			groupStart := len(entries)
 			entries = append(entries, c.groups...)
-			logged, log, receipt := signedLoggedTestArtifacts(t, now, entries)
+			audience := repeatedBytes32(0x31)
+			var binding []byte
+			if c.scoped {
+				binding = audience[:]
+				type fixtureSigner struct {
+					ed ed25519.PrivateKey
+					ml *mldsa.PrivateKey
+				}
+				signers := map[[32]byte]fixtureSigner{
+					aKeys.Ed25519: {aEd, aML},
+					bKeys.Ed25519: {bEd, bML},
+					cKeys.Ed25519: {cEd, cML},
+					dKeys.Ed25519: {dEd, dML},
+				}
+				for i, entry := range entries {
+					logged, err := decodeLoggedHybrid44(entry.wire, maxCarrierCredential)
+					if err != nil {
+						t.Fatal(err)
+					}
+					signer := signers[entry.issuer.Ed25519]
+					signed, err := cose.Sign(cose.Hybrid44, logged.envelope.Payload, entry.purpose, binding, signer.ed, signer.ml)
+					if err != nil {
+						t.Fatal(err)
+					}
+					entries[i].wire = newArtifact(signed)
+				}
+			}
+			logged, log, receipt, _, _ := signedLoggedTestCorpusBinding(t, now, entries, binding)
 			presentation := Presentation{Member: loggedFixtureBytes(logged[0])}
 			if !c.direct || c.directWithChain {
 				for _, link := range logged[1:4] {
@@ -269,6 +299,24 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				deltas = nil
 				wantScopes = []string{"mesh.bootstrap", "mesh.peer"}
 			}
+			if c.scoped {
+				if _, err := verifier.Verify(wire, deltas, sources, now); err == nil {
+					t.Fatal("accepted scoped authority with an empty expected binding")
+				}
+				other := audience
+				other[31] ^= 1
+				wrong, err := verifier.WithAdmissionAudience(other)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := wrong.Verify(wire, deltas, sources, now); err == nil {
+					t.Fatal("accepted authority from another deployment with the same roots")
+				}
+				verifier, err = verifier.WithAdmissionAudience(audience)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
 			result, err := verifier.Verify(wire, deltas, sources, now)
 			if c.name == "complete multihop" {
 				livePublicationRoundTrip(t, verifier, wire, deltas, presentation, sources, now)
@@ -300,7 +348,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				env, err := cose.Sign(cose.Sign1, payload, "reaffirmation-challenge", nil, aEd, nil)
+				env, err := cose.Sign(cose.Sign1, payload, "reaffirmation-challenge", binding, aEd, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -311,21 +359,66 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				return signed
 			}
 			signed := signChallenge(challenge)
-			proof, err := SignReaffirmationProof(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now)
-			if err != nil {
-				t.Fatal(err)
+			if !c.scoped {
+				if err := VerifyReaffirmationProof(nil, signed, anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("unscoped response proved membership: %v", err)
+				}
 			}
-			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, result, now); err != nil {
-				t.Fatal(err)
-			}
-			changed := challenge
-			changed.Nonce[0] ^= 1
-			if err := VerifyReaffirmationProof(proof, signChallenge(changed), anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrReaffirmationProof) {
-				t.Fatalf("proof transferred to a different signed challenge: %v", err)
-			}
-			forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
-			if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrTime) {
-				t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+			if c.scoped {
+				proof, err := SignReaffirmationProofForAudience(signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, audience)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, result, now); err != nil {
+					t.Fatal(err)
+				}
+				changed := challenge
+				changed.Nonce[0] ^= 1
+				if err := VerifyReaffirmationProof(proof, signChallenge(changed), anchor, aKeys.Ed25519, result, now); !errors.Is(err, ErrReaffirmationProof) {
+					t.Fatalf("proof transferred to a different signed challenge: %v", err)
+				}
+				forged := VerifiedMembership{Member: result.Member, ValidUntilMS: result.ValidUntilMS}
+				if err := VerifyReaffirmationProof(proof, signed, anchor, aKeys.Ed25519, forged, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("accepted caller-constructed membership as verified: %v", err)
+				}
+				reaffirmationIssuer, err := NewReaffirmationIssuerForAudience(anchor, aKeys.Ed25519, 8,
+					func() (uint64, error) { return now, nil }, audience)
+				if err != nil {
+					t.Fatal(err)
+				}
+				request, err := BuildReaffirmationRequest(logged[0].wire, anchor, now)
+				if err != nil {
+					t.Fatal(err)
+				}
+				verify := func(at uint64) (VerifiedMembership, error) { return verifier.Verify(wire, deltas, sources, at) }
+				signed, err := reaffirmationIssuer.IssueChallenge(request,
+					ReaffirmationNonce{ID: [16]byte{3}, Nonce: [16]byte{4}}, aEd, verify)
+				if err != nil {
+					t.Fatal(err)
+				}
+				other := audience
+				other[31] ^= 1
+				if _, err := SignReaffirmationProofForAudience(
+					signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, other,
+				); err == nil {
+					t.Fatal("signed a challenge scoped to another deployment")
+				}
+				reply, err := SignReaffirmationProofForAudience(
+					signed, logged[0].wire, anchor, aKeys.Ed25519, memberKey, now, audience,
+				)
+				if err != nil {
+					t.Fatal(err)
+				}
+				issued, err := reaffirmationIssuer.RedeemProof(reply, [16]byte{5}, aEd, verify)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := VerifyReaffirmationForAudience(issued, anchor, aKeys.Ed25519[:], now, other); err == nil {
+					t.Fatal("reaffirmation verified in another deployment")
+				}
+				if _, err := verifier.VerifyReaffirmationLiveness(issued, result, anchor, status, floor, now); err != nil {
+					t.Fatal(err)
+				}
 			}
 			bootstrap := SignedBootstrap{Signer: presentation.Member, Chain: presentation.Chain, Groups: presentation.Groups}
 			network := [5]byte{0x12, 0x34, 0x56, 0x78, 0x90}
@@ -377,7 +470,13 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 			}
 			rac := ReaffirmationClaim{MemberID: result.Member.ID, CredentialDigest: challenge.Digest,
 				Issuer: anchor, IssuedAt: now, ValidUntil: now + 20_000}
-			token := signMembershipRAC(t, rac, aEd)
+			token := signMembershipRAC(t, rac, aEd, binding)
+			if !c.scoped {
+				if _, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); !errors.Is(err, ErrMembershipPolicy) {
+					t.Fatalf("unscoped approval established liveness: %v", err)
+				}
+				return
+			}
 			if live, err := verifier.VerifyReaffirmationLiveness(token, result, anchor, status, floor, now); err != nil || live.ValidUntilMS != now+10_000 {
 				t.Fatalf("cached liveness inherited the wrong authority deadline: %v", err)
 			}
@@ -394,7 +493,7 @@ func TestGoMembershipFederationPolicy(t *testing.T) {
 				t.Fatalf("cached membership accepted another store namespace: %v", err)
 			}
 			rac.CredentialDigest[0] ^= 1
-			if _, err := verifier.VerifyReaffirmationLiveness(signMembershipRAC(t, rac, aEd), result, anchor, status, floor, now); !errors.Is(err, ErrCredentialReference) {
+			if _, err := verifier.VerifyReaffirmationLiveness(signMembershipRAC(t, rac, aEd, binding), result, anchor, status, floor, now); !errors.Is(err, ErrCredentialReference) {
 				t.Fatalf("cached membership accepted a different signed RAC digest: %v", err)
 			}
 			refresh := StatusBucketClaim{Issuer: siteB, URL: "https://b.example/status/0.cbor", Size: 8,
@@ -461,13 +560,13 @@ func publishMembershipStatus(t *testing.T, store *StatusHistory, floor StatusHis
 	return next
 }
 
-func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.PrivateKey) []byte {
+func signMembershipRAC(t *testing.T, claim ReaffirmationClaim, key ed25519.PrivateKey, binding []byte) []byte {
 	t.Helper()
 	payload, err := claim.Encode()
 	if err != nil {
 		t.Fatal(err)
 	}
-	env, err := cose.Sign(cose.Sign1, payload, "reaffirmation", nil, key, nil)
+	env, err := cose.Sign(cose.Sign1, payload, "reaffirmation", binding, key, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -33,9 +33,11 @@ else:
 """
 
 
-def provision(directory, daemon, authority, start_ms, gateways, https, scheduled_refresh):
+def provision(directory, daemon, authority, start_ms, gateways, https, scheduled_refresh, expiry_check):
     mode = "gateways" if gateways else "initial"
     status_flag = ("--https",) if https else ()
+    if expiry_check:
+        status_flag = ("--expiring", "--https")
     pin = json.loads(run(authority, mode, directory, str(start_ms), *status_flag))
     slots = {index: directory / f"node-{index}" for index in (1, 2, 3)}
     identities = {
@@ -66,6 +68,7 @@ member_vc_paths = [{json.dumps(str(slot / "member.cbor"))}]
 stats_socket = {json.dumps(str(slot / "stats.sock"))}
 credential_recipients = {json.dumps([identities[peer]["thumbprint"] for peer in others])}
 admission_snapshot_path = {json.dumps(str(directory / "snapshot.cbor"))}
+native_admission_audience = {json.dumps(pin["audience"])}
 [status_history]
 path = {json.dumps(str(status))}
 id = "{history_id}"
@@ -77,7 +80,7 @@ verifier_key = {json.dumps(pin["verifier_key"])}
         run(daemon, "check-config", config)
         run(daemon, "init-checkpoint-history", "--config", config,
             "--note", directory / "checkpoint.note", "--observed-at-seconds", str(start_ms // 1000))
-    return slots, identities
+    return slots, identities, pin["status_valid_until_ms"]
 
 
 def start_daemon(stack, node, daemon, slot, suffix, source, scheduled_refresh):
@@ -98,6 +101,42 @@ def start_daemon(stack, node, daemon, slot, suffix, source, scheduled_refresh):
 
 def tcp_probe(node, host, port):
     return run(*namespace(node, sys.executable, "-c", CONNECT, host, str(port)))
+
+
+def check_admission_audience(stack, nodes, endpoints, daemon, slots, daemons,
+                             source, scheduled_refresh, gateways):
+    slot = slots[2]
+    config = slot / "mesh.toml"
+    original = config.read_text()
+    audience_line = r'^native_admission_audience = "[0-9a-f]{64}"$'
+    foreign = re.sub(audience_line, "native_admission_audience = " + json.dumps("54" * 32),
+                     original, flags=re.MULTILINE)
+    simplex.require(foreign != original, "lab did not change the configured admission audience")
+    stop(daemons[2])
+    config.write_text(re.sub(audience_line, "", original, flags=re.MULTILINE))
+    missing = subprocess.run(namespace(nodes[2], daemon, "run", "--config", config),
+                             capture_output=True, text=True, timeout=8)
+    simplex.require(missing.returncode != 0 and "native admission requires" in missing.stderr,
+                    "stock native daemon did not require an audience")
+    config.write_text(foreign)
+    foreign_daemon = start_daemon(stack, nodes[2], daemon, slot, "foreign-audience",
+                                  source, scheduled_refresh)
+    eventually(lambda: int(run(daemon, "stats", "--socket", slot / "stats.sock",
+                               "get production_vc_negotiation_peer_vc_invalid_total")) > 0,
+               "native peer did not reject the foreign-audience credential", seconds=25)
+    simplex.require(tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
+                    "foreign audience reached the relay")
+    simplex.require(tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
+                    "in-scope control lost access during the audience check")
+    stop(foreign_daemon)
+    config.write_text(original)
+    daemons[2] = start_daemon(stack, nodes[2], daemon, slot, "restored-audience",
+                              source, scheduled_refresh)
+    if gateways:
+        add_gateway_routes(nodes)
+    # Both peers may need the next bootstrap sweep, which runs every 60 ± 10 seconds.
+    eventually(lambda: tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "connected",
+               "native admission did not recover with the approved audience", seconds=85)
 
 
 def check_withdrawal(nodes, clients, phase):
@@ -174,6 +213,68 @@ def check_partition(nodes, endpoints, clients, daemons):
     }
 
 
+def check_status_expiry(stack, directory, daemon, authority, source, start_ms, cutoff_ms,
+                        slots, daemons, nodes, endpoints, clients, gateways):
+    alice, bob, _ = clients
+    catalogue = (directory / "snapshot.cbor").read_bytes()
+    failures = source.count_responses(503, node=2)
+    source.unavailable()
+    eventually(lambda: source.count_responses(503, node=2) > failures,
+               "publisher outage was not observed before expiry", seconds=22)
+    simplex.exchange(bob, alice, "Alice", "synthetic-current-during-outage")
+    remaining = cutoff_ms / 1000 - time.time()
+    simplex.require(remaining > 0, "status expired before the warm outage measurement")
+    time.sleep(remaining + 0.1)
+    for index in (2, 3):
+        for port in (SMP_PORT, XFTP_PORT):
+            simplex.require(tcp_probe(endpoints[index], RELAY_NAME, port) == "denied",
+                            "expired status still allowed fresh relay access")
+    pending = "synthetic-native-expired-status"
+    accepted = bob.command(f"@Alice {pending}")
+    simplex.require(accepted["type"] == "newChatItems" and simplex.has_message(accepted, pending),
+                    "sender did not queue the synthetic text")
+
+    def matches(event):
+        return simplex.has_message(event, pending)
+
+    simplex.require(alice.observe("newChatItems", matches, seconds=OBSERVATION_SECONDS) is None,
+                    "an established conversation delivered text after expiry")
+    simplex.require(all(process.poll() is None for process in daemons.values()),
+                    "a daemon exited instead of enforcing expiry")
+
+    # Reopen the same history and offer the unchanged, now expired signed bytes.
+    stop(daemons[2])
+    successes = source.count_responses(200, node=2)
+    source.available()
+    daemons[2] = start_daemon(stack, nodes[2], daemon, slots[2], "expired", source, False)
+    if gateways:
+        add_gateway_routes(nodes)
+    eventually(lambda: source.count_responses(200, node=2) > successes,
+               "expired status was not served again", seconds=22)
+    for port in (SMP_PORT, XFTP_PORT):
+        simplex.require(tcp_probe(endpoints[2], RELAY_NAME, port) == "denied",
+                        "refetching expired status after restart restored access")
+    simplex.require(alice.observe("newChatItems", matches, seconds=OBSERVATION_SECONDS) is None,
+                    "queued text arrived before fresh signed status")
+    run(authority, "recover", directory, str(start_ms), str(round(time.time() * 1000)), "--https")
+    simplex.require((directory / "snapshot.cbor").read_bytes() == catalogue,
+                    "recovery changed the configured catalogue")
+    for index in (2, 3):
+        for port in (SMP_PORT, XFTP_PORT):
+            eventually(lambda: tcp_probe(endpoints[index], RELAY_NAME, port) == "connected",
+                       "fresh signed status did not restore relay access", seconds=100)
+    simplex.require(alice.observe("newChatItems", matches, seconds=90) is not None,
+                    "queued text did not arrive after status recovery")
+    simplex.exchange(alice, bob, "Bob", "synthetic-recovered-status-reply")
+    return {
+        "current_status_during_outage": "delivered",
+        "expired_fresh_smp_and_xftp": "denied",
+        "expired_refetch_after_restart": "denied",
+        "pending_delivery_before_recovery": "not_observed",
+        "queued_text_and_reply_after_recovery": "delivered",
+    }
+
+
 def check_checkpoint_growth(source, daemon, nodes, slots, start_ms):
     env = os.environ | {"SSL_CERT_FILE": str(source.ca)}
 
@@ -246,10 +347,12 @@ def check_scheduled_growth(source, slots):
 
 
 def conduct(directory, daemon, authority, assets, gateways, group_check, partition_check,
-            https, checkpoint_check, scheduled_refresh):
+            https, checkpoint_check, scheduled_refresh, expiry_check):
     chat, smp_binary, xftp_binary = assets
     start_ms = round(time.time() * 1000)
-    slots, identities = provision(directory, daemon, authority, start_ms, gateways, https, scheduled_refresh)
+    slots, identities, cutoff_ms = provision(
+        directory, daemon, authority, start_ms, gateways, https, scheduled_refresh, expiry_check,
+    )
     relay_ip = LAN_PREFIXES[1] + "2" if gateways else identities[1]["address"]
     hosts = directory / "hosts"
     hosts.write_text(f"127.0.0.1 localhost\n::1 localhost\n{relay_ip} {RELAY_NAME}\n")
@@ -318,6 +421,10 @@ table inet prudent_lab {{
         simplex.exchange(bob, alice, "Alice", "synthetic-native-before-beta")
         simplex.exchange(carol, alice, "Alice", "synthetic-native-retained-before")
         size, _ = simplex.verify_transfer(directory, alice, bob, "Bob")
+        expiry = None
+        if expiry_check:
+            expiry = check_status_expiry(stack, directory, daemon, authority, source, start_ms, cutoff_ms,
+                                         slots, daemons, nodes, endpoints, clients, gateways)
         relay_integrity = (
             simplex.verify_remote_relay_integrity(directory, bob, carol, "Bob", "Carol") if gateways else None
         )
@@ -325,6 +432,9 @@ table inet prudent_lab {{
         partition = check_partition(nodes, endpoints, clients, daemons) if partition_check else None
         checkpoint = check_checkpoint_growth(source, daemon, nodes, slots, start_ms) if checkpoint_check else None
         scheduled = check_scheduled_growth(source, slots) if scheduled_refresh else None
+        check_admission_audience(stack, nodes, endpoints, daemon, slots, daemons,
+                                 source, scheduled_refresh, gateways)
+        simplex.exchange(bob, alice, "Alice", "synthetic-native-audience-restored")
 
         if source is not None:
             already_failed = source.count_responses(503)
@@ -356,8 +466,14 @@ table inet prudent_lab {{
             daemons[index] = start_daemon(stack, nodes[index], daemon, slots[index], "restart", source, scheduled_refresh)
         if gateways:
             add_gateway_routes(nodes)
-        eventually(lambda: tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected",
-                   "retained device could not reach the relay after the restart", seconds=20)
+        # Allow a bootstrap retry (60 ± 10 seconds) after a rolling restart.
+        # Check withdrawn access throughout that wait, including the first attempt.
+        def retained_ready():
+            simplex.require(tcp_probe(endpoints[2], RELAY_NAME, SMP_PORT) == "denied",
+                            "withdrawn device regained access during restart recovery")
+            return tcp_probe(endpoints[3], RELAY_NAME, SMP_PORT) == "connected"
+
+        eventually(retained_ready, "retained device could not reach the relay after the restart", seconds=85)
         check_withdrawal(endpoints, clients, "after-restart")
         if source is not None:
             simplex.require(source.count_responses(503) > already_failed,
@@ -370,6 +486,7 @@ table inet prudent_lab {{
         "bootstrap": "operator_provisioned",
         "application_endpoints": "behind_gateways" if gateways else "direct_mesh_members",
         "member_checks": "signed_credentials_and_status_with_signed_model_checkpoint",
+        "admission_audience": "foreign_denied_and_approved_restored",
         "internet_route": "absent_ipv4_and_ipv6",
         "direct_chat_code": "matched_and_verified",
         "pre_withdrawal_xftp_bytes_verified": size,
@@ -379,6 +496,8 @@ table inet prudent_lab {{
         "retained_messages_after_withdrawal_and_restart": "delivered_both_directions",
         "underlay_app_ports": "denied",
     }
+    if expiry is not None:
+        report["status_expiry"] = expiry
     if relay_integrity is not None:
         report["remote_relay_integrity"] = relay_integrity
     if group is not None:
@@ -412,11 +531,12 @@ def main():
     parser.add_argument("--partition-check", action="store_true")
     parser.add_argument("--https-status", action="store_true")
     checkpoint_modes = parser.add_mutually_exclusive_group()
+    checkpoint_modes.add_argument("--status-expiry-check", action="store_true")
     checkpoint_modes.add_argument("--checkpoint-check", action="store_true")
     checkpoint_modes.add_argument("--scheduled-checkpoint-check", action="store_true")
     parser.add_argument("--parent-namespaces", nargs=2, type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.checkpoint_check or args.scheduled_checkpoint_check:
+    if args.checkpoint_check or args.scheduled_checkpoint_check or args.status_expiry_check:
         args.https_status = True
     if args.partition_check and not args.behind_gateways:
         parser.error("--partition-check requires --behind-gateways")
@@ -437,6 +557,8 @@ def main():
             command += ("--partition-check",)
         if args.https_status:
             command += ("--https-status",)
+        if args.status_expiry_check:
+            command += ("--status-expiry-check",)
         if args.checkpoint_check:
             command += ("--checkpoint-check",)
         if args.scheduled_checkpoint_check:
@@ -454,7 +576,7 @@ def main():
             result = conduct(directory, args.daemon, args.authority,
                              simplex.checked_assets(args.bin_dir), args.behind_gateways, args.group_check,
                              args.partition_check, args.https_status, args.checkpoint_check,
-                             args.scheduled_checkpoint_check)
+                             args.scheduled_checkpoint_check, args.status_expiry_check)
         except Exception:
             for log in sorted(directory.glob("node-*/daemon-*.log")):
                 print(f"{log.relative_to(directory)}:\n{log.read_text()[-3000:]}", file=sys.stderr)

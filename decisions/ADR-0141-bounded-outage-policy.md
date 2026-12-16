@@ -18,10 +18,16 @@ a new decision, and known retained revocations can terminate native sessions
 even after the publication expires. An installed session keeps its original
 deadline. Signed status validity is at most 24 hours in the stock profile and
 may be shorter. Operation clocks detect regression within a decision, and
-certain stores retain their own accepted-time floors. The daemon uses the host
-wall clock. These mechanisms do not establish an authenticated current-time
-interval or authorize an emergency Site round. The library disaster issuer and
-programmatic mesh mode exist separately from this daemon configuration.
+certain stores retain their own accepted-time floors. A Linux daemon with
+`[authenticated_time]` configured uses bounded intervals from the pinned
+Roughtime sources, including during holdover. A refresh must overlap usable
+holdover and must preserve both time bounds already published by the process,
+including after holdover expiry. A regressing refresh leaves the existing
+observation in place. These clock bounds last for the process lifetime.
+Persistent authority stores retain their own floors across restart. Other
+configurations use the host wall clock. Emergency Site rounds require separate
+authorization. The library disaster issuer and programmatic mesh mode exist
+separately from this daemon configuration.
 
 ## Proposed deployment policy
 

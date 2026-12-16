@@ -31,9 +31,10 @@ var (
 // Use the same independently retained checkpoint and status floors throughout
 // each decision.
 type MembershipSources struct {
-	receipt       func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
-	status        func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
-	statusStoreID [32]byte
+	receipt        func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
+	status         func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
+	statusStoreID  [32]byte
+	maxStatusAgeMS uint64
 }
 
 // NewMembershipSources provides caller-supplied authenticated sources for a
@@ -52,6 +53,7 @@ type MembershipVerifier struct {
 	roots     map[string]KeySet
 	log       CredentialLogPin
 	checkRoot func(uint64) error
+	audience  *[32]byte
 }
 
 func NewMembershipVerifier(roots map[string]KeySet, log CredentialLogPin) (*MembershipVerifier, error) {
@@ -64,6 +66,23 @@ func NewMembershipVerifier(roots map[string]KeySet, log CredentialLogPin) (*Memb
 		}
 	}
 	return &MembershipVerifier{roots: maps.Clone(roots), log: log}, nil
+}
+
+// WithAdmissionAudience selects the relying service's expected audience.
+func (v *MembershipVerifier) WithAdmissionAudience(audience [32]byte) (*MembershipVerifier, error) {
+	if v == nil || audience == [32]byte{} {
+		return nil, ErrMembershipPolicy
+	}
+	scoped := *v
+	scoped.audience = &audience
+	return &scoped, nil
+}
+
+func (v *MembershipVerifier) audienceBinding() []byte {
+	if v.audience == nil {
+		return nil
+	}
+	return v.audience[:]
 }
 
 // VerifiedMembership describes credential authority at the supplied decision
@@ -278,7 +297,7 @@ func (v *MembershipVerifier) verifyPresentation(presentation Presentation, delta
 		return VerifiedMembership{}, err
 	}
 	keys := authority.keys
-	if err := verifyClaim(logged.envelope, "member-vc", authority.issuer, claim.Issuer,
+	if err := verifyClaimContext(logged.envelope, "member-vc", v.audienceBinding(), authority.issuer, claim.Issuer,
 		keys.Ed25519[:], keys.MLDSA[:], claim.ValidFrom, claim.ValidUntil, nowMS); err != nil {
 		return VerifiedMembership{}, err
 	}
@@ -329,7 +348,7 @@ func (d *membershipDecision) check(logged loggedEnvelope, purpose, issuer string
 	if err != nil {
 		return err
 	}
-	if err := logged.verifyReceipt(purpose, nil, keys, d.verifier.log, receipt, d.now); err != nil {
+	if err := logged.verifyReceipt(purpose, d.verifier.audienceBinding(), keys, d.verifier.log, receipt, d.now); err != nil {
 		return err
 	}
 	if head := receipt.HeadFloor(); d.haveHead && head != d.head {
@@ -352,6 +371,10 @@ func (d *membershipDecision) check(logged loggedEnvelope, purpose, issuer string
 		return ErrMembershipRevoked
 	}
 	deadline := min(expires, status.claim.ValidUntilMS, receipt.ExpiresAtMS())
+	if age := d.sources.maxStatusAgeMS; age != 0 && age < status.claim.ValidUntilMS-status.claim.IssuedAtMS {
+		// A shorter local interval ends before signed expiry, so addition cannot overflow.
+		deadline = min(deadline, status.claim.IssuedAtMS+age)
+	}
 	if d.now >= deadline {
 		return ErrTime
 	}
@@ -399,7 +422,7 @@ func (d *membershipDecision) walk(issuer string, chain [][]byte) (membershipAuth
 		if link.Issuer != authority.issuer {
 			return membershipAuthority{}, fmt.Errorf("link %d: %w", hop, ErrMembershipChain)
 		}
-		if err := verifyClaim(logged.envelope, "x-site-trust", authority.issuer, link.Issuer,
+		if err := verifyClaimContext(logged.envelope, "x-site-trust", d.verifier.audienceBinding(), authority.issuer, link.Issuer,
 			keys.Ed25519[:], keys.MLDSA[:], link.ValidFrom, link.ValidUntil, d.now); err != nil {
 			return membershipAuthority{}, fmt.Errorf("link %d: %w", hop, err)
 		}
@@ -423,7 +446,7 @@ func (d *membershipDecision) applyDeltas(member *MemberClaim, keys KeySet, delta
 		if err != nil {
 			return nil, fmt.Errorf("delta %d: %w", i, err)
 		}
-		claim, err := verifyCapabilityDeltaEnvelope(logged.envelope, member.Issuer, keys.Ed25519[:], keys.MLDSA[:], member.ID, d.now)
+		claim, err := verifyCapabilityDeltaEnvelope(logged.envelope, d.verifier.audienceBinding(), member.Issuer, keys.Ed25519[:], keys.MLDSA[:], member.ID, d.now)
 		if err != nil {
 			return nil, fmt.Errorf("delta %d: %w", i, err)
 		}
@@ -467,7 +490,7 @@ func (d *membershipDecision) applyGroups(path []string, issuer string, scopes []
 		if !trusted {
 			return nil, fmt.Errorf("group %d: %w", i, ErrMembershipGroup)
 		}
-		if err := verifyClaim(logged.envelope, "federation-group", group.Issuer, group.Issuer,
+		if err := verifyClaimContext(logged.envelope, "federation-group", d.verifier.audienceBinding(), group.Issuer, group.Issuer,
 			keys.Ed25519[:], keys.MLDSA[:], group.ValidFrom, group.ValidUntil, d.now); err != nil {
 			return nil, fmt.Errorf("group %d: %w", i, err)
 		}

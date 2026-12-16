@@ -85,9 +85,15 @@ func (claim *ReaffirmationClaim) Encode() ([]byte, error) {
 	return appendBytes(appendText(wire, "credential_digest"), claim.CredentialDigest[:]), nil
 }
 
-// VerifyReaffirmation authenticates the token's signed claim. Using it as
-// liveness evidence also requires a prior authenticated membership decision.
-func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64) (*ReaffirmationClaim, error) {
+// VerifyReaffirmationForAudience authenticates a RAC for the selected deployment.
+func VerifyReaffirmationForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*ReaffirmationClaim, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
+	return verifyReaffirmation(wire, issuer, edPublic, now, audience[:])
+}
+
+func verifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64, binding []byte) (*ReaffirmationClaim, error) {
 	env, err := cose.Decode(wire, cose.Sign1, maxReaffirmationMessage)
 	if err != nil {
 		return nil, err
@@ -96,7 +102,7 @@ func VerifyReaffirmation(wire []byte, issuer string, edPublic []byte, now uint64
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyClaim(env, "reaffirmation", issuer, claim.Issuer, edPublic, nil, claim.IssuedAt, claim.ValidUntil, now); err != nil {
+	if err := verifyClaimContext(env, "reaffirmation", binding, issuer, claim.Issuer, edPublic, nil, claim.IssuedAt, claim.ValidUntil, now); err != nil {
 		return nil, err
 	}
 	return claim, nil
@@ -181,9 +187,23 @@ func (claim *OfflineOfferClaim) Encode() ([]byte, error) {
 	return appendText(appendText(wire, "issuer_did"), claim.Issuer), nil
 }
 
-// VerifyOfflineOffer checks the signed delivery claim. Redemption still
-// requires a replay check and separate validation of the embedded credential.
-func VerifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64) (*OfflineOfferClaim, error) {
+// VerifyOfflineOfferForAudience checks the delivery signature against a
+// provisioned deployment. The credential and redemption require separate checks.
+func VerifyOfflineOfferForAudience(wire []byte, issuer string, edPublic []byte, now uint64, audience [32]byte) (*OfflineOfferClaim, error) {
+	if audience == ([32]byte{}) {
+		return nil, ErrMembershipPolicy
+	}
+	claim, err := verifyOfflineOffer(wire, issuer, edPublic, now, audience[:])
+	if err != nil {
+		return nil, err
+	}
+	if now >= claim.ExpiresAt {
+		return nil, ErrTime
+	}
+	return claim, nil
+}
+
+func verifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64, binding []byte) (*OfflineOfferClaim, error) {
 	env, err := cose.Decode(wire, cose.Sign1, maxOfferEnvelope)
 	if err != nil {
 		return nil, err
@@ -195,7 +215,7 @@ func VerifyOfflineOffer(wire []byte, issuer string, edPublic []byte, now uint64)
 	if claim.Issuer != issuer {
 		return nil, ErrIssuer
 	}
-	if err := env.Verify("offline-offer", nil, edPublic, nil); err != nil {
+	if err := env.Verify("offline-offer", binding, edPublic, nil); err != nil {
 		return nil, err
 	}
 	if now > claim.ExpiresAt {

@@ -1,20 +1,28 @@
 # purpose	profile	binding	scope	artifact evidence
-oid4vci-proof	sign1	empty	admission	spec/vectors/oid4vci-proof
-reaffirmation-challenge	sign1	empty	admission	spec/vectors/reaffirmation/positive/challenge.cbor
+oid4vci-proof	sign1	enrollment-audience-device-issuer	admission	spec/vectors/oid4vci-proof
+device-addition	hybrid44	deployment	admission	spec/vectors/device-addition/approval.cbor
+device-rotation	hybrid44	deployment	admission	spec/vectors/device-addition/rotation.cbor
+reaffirmation-challenge	sign1	deployment	admission	spec/vectors/reaffirmation/positive/challenge.cbor
 member-vc	hybrid44	empty	admission	spec/vectors/credentials
+member-vc	hybrid44	deployment	admission	crates/prudent-admission/tests/enrollment_service.rs
 x-site-trust	hybrid44	empty	admission	spec/vectors/federation-publication
+x-site-trust	hybrid44	deployment	admission	crates/prudent-admission/tests/enrollment_service.rs
 federation-group	hybrid44	empty	admission	spec/vectors/credentials
+federation-group	hybrid44	deployment	admission	crates/prudent-admission/tests/federation_revocation_e2e.rs
 capability-delta	hybrid44	empty	admission	spec/vectors/credentials
-reaffirmation	sign1	empty	admission	spec/vectors/reaffirmation/positive/rac.cbor
-offline-offer	sign1	empty	admission	spec/vectors/credentials
-meshcore-psk	sign1	empty	other consumers	crates/prudent-admission/tests/meshcore_e2e.rs
+capability-delta	hybrid44	deployment	admission	crates/prudent-admission/tests/federation_revocation_e2e.rs
+reaffirmation	sign1	deployment	admission	spec/vectors/reaffirmation/positive/rac.cbor
+offline-offer	sign1	deployment	admission	crates/prudent-admission/tests/offline_offer_e2e.rs
+meshcore-psk	sign1	meshcore-site-group-device-rotation	other consumers	spec/vectors/meshcore-psk/scoped.cbor
 status-bucket	sign1	empty	admission	spec/vectors/status-list
-status-snapshot	sign1	empty	admission	spec/vectors/status-index
-status-mutation	sign1	site-did	admission	spec/vectors/status-mutation
-did-document	sign1	empty	admission	spec/vectors/did-document-signature
+status-snapshot	sign1	status-catalogue	admission	spec/vectors/status-index
+status-mutation	sign1	status-catalogue	admission	spec/vectors/status-mutation
+did-document	sign1	did-site-root	admission	spec/vectors/did-document-signature
 disaster-officer-set	sign1	empty	admission	spec/vectors/disaster-authorization/roster.cbor
 disaster-log-entry	sign1	empty	admission	spec/vectors/disaster-batch
+disaster-log-entry	sign1	disaster-deployment	admission	crates/prudent-admission/tests/disaster_e2e.rs
 disaster-batch	hybrid44	empty	admission	spec/vectors/disaster-batch
+disaster-batch	hybrid44	disaster-deployment	admission	crates/prudent-admission/tests/disaster_e2e.rs
 root-announcement	hybrid44	network-gid	native mesh	spec/vectors/routing
 peer-advertisement	hybrid44	network-gid	native mesh	spec/vectors/routing
 bootstrap-list	hybrid44	empty	native mesh	spec/vectors/bootstrap

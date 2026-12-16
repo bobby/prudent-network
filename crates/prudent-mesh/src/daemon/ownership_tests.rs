@@ -236,7 +236,9 @@ async fn unlisted_tls_peer_receives_no_presentation_bytes() {
             federation_groups_cbor: vec![],
         }),
         credential_recipients: Arc::new(std::collections::HashSet::from([configured])),
-        clock: Arc::new(prudent_core::clock::FixedClock::new(1_750_000_000_000)),
+        clock: prudent_core::clock::DecisionTimeSource::Point(Arc::new(
+            prudent_core::clock::FixedClock::new(1_750_000_000_000),
+        )),
         revocation_source: None,
         admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
@@ -302,7 +304,9 @@ async fn listed_tls_devices_receive_only_their_selected_presentation() {
             second_thumb,
         ])),
         recipient_presentations: Arc::new(HashMap::from([(first_thumb, selected)])),
-        clock: Arc::new(prudent_core::clock::FixedClock::new(1_750_000_000_000)),
+        clock: prudent_core::clock::DecisionTimeSource::Point(Arc::new(
+            prudent_core::clock::FixedClock::new(1_750_000_000_000),
+        )),
         revocation_source: None,
         admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
@@ -533,7 +537,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         credential_recipients: Arc::new(std::collections::HashSet::from([b.typed.thumbprint()])),
         recipient_presentations: Arc::new(Default::default()),
         local_vc: Arc::new(presentation(&avc)),
-        clock: clock.clone(),
+        clock: prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
         revocation_source: None,
         admitted_members: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     };
@@ -630,7 +634,7 @@ async fn replacement_keeps_its_verified_roles_member_record_and_revocation_refer
         context.admitted_members.clone(),
         peers.clone(),
         status.clone(),
-        clock.clone(),
+        prudent_core::clock::DecisionTimeSource::Point(clock.clone()),
         Duration::from_millis(10),
         metrics.clone(),
         shutdown_rx,

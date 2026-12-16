@@ -65,7 +65,7 @@ pub enum StatusError {
     #[error("status observation history reached its count or byte cap")]
     HistoryFull,
 
-    #[error("status observation history lock poisoned")]
+    #[error("status observation history unavailable")]
     HistoryUnavailable,
     /// The provider has no bucket at the requested URL.
     #[error("status bucket not found for URL: {0}")]
@@ -159,6 +159,18 @@ pub trait StatusBucketProvider: Send + Sync {
         Ok(bucket)
     }
 
+    /// Resolve a current authenticated bucket from retained history without
+    /// source I/O. Missing history, expired evidence and clock rollback fail
+    /// admission. Providers opt in explicitly to this offline read path.
+    fn fetch_retained_at_interval(
+        &self,
+        _issuer: &DidUri,
+        _reference: &StatusListRef,
+        _now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
+        Err(StatusError::HistoryUnavailable)
+    }
+
     /// Read previously authenticated revocation bits for this precise
     /// bucket, including after the signed interval expires. A clear bit
     /// carries no positive authority. This lookup performs no source I/O.
@@ -198,6 +210,7 @@ pub(crate) struct StatusChecks<'a> {
     buckets: HashMap<String, CheckedStatusBucket>,
     time: DecisionTime,
     max_age_ms: u64,
+    retained_only: bool,
     valid_until: u64,
     known_refs: Vec<KnownStatusRef>,
 }
@@ -225,14 +238,17 @@ impl CheckedStatusBucket {
         reference: &StatusListRef,
         time: &DecisionTime,
         now: TimeInterval,
+        retained_only: bool,
     ) -> Result<Self, StatusCheckError> {
-        let bucket =
-            provider
-                .fetch_at_interval(issuer, reference, now)
-                .map_err(|error| match error {
-                    StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
-                    other => StatusCheckError::Fetch(other),
-                })?;
+        let read = if retained_only {
+            provider.fetch_retained_at_interval(issuer, reference, now)
+        } else {
+            provider.fetch_at_interval(issuer, reference, now)
+        };
+        let bucket = read.map_err(|error| match error {
+            StatusError::InvalidBucket(error) => StatusCheckError::Bucket(error),
+            other => StatusCheckError::Fetch(other),
+        })?;
         bind_bucket(&bucket, issuer, reference).map_err(StatusCheckError::Fetch)?;
         let interval = time.interval().map_err(StatusCheckError::Time)?;
         bucket
@@ -282,6 +298,7 @@ impl<'a> StatusChecks<'a> {
             buckets: HashMap::new(),
             time,
             max_age_ms: u64::MAX,
+            retained_only: false,
             valid_until: u64::MAX,
             known_refs: Vec::new(),
         }
@@ -289,6 +306,11 @@ impl<'a> StatusChecks<'a> {
 
     pub(crate) fn with_max_age(mut self, max_age_ms: u64) -> Self {
         self.max_age_ms = max_age_ms;
+        self
+    }
+
+    pub(crate) fn retained_only(mut self, retained_only: bool) -> Self {
+        self.retained_only = retained_only;
         self
     }
 
@@ -344,8 +366,14 @@ impl<'a> StatusChecks<'a> {
         let bucket = match self.buckets.entry(reference.bucket_url.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
-                let bucket =
-                    CheckedStatusBucket::fetch(self.provider, issuer, reference, &self.time, now)?;
+                let bucket = CheckedStatusBucket::fetch(
+                    self.provider,
+                    issuer,
+                    reference,
+                    &self.time,
+                    now,
+                    self.retained_only,
+                )?;
                 self.valid_until = self
                     .valid_until
                     .min(bucket.deadline_with_max_age(self.max_age_ms));
@@ -444,6 +472,15 @@ impl StatusBucketProvider for InMemoryStatusProvider {
             deadline = deadline.min(bucket.valid_until);
         }
         Ok(KnownStatusCeiling::new(deadline))
+    }
+
+    fn fetch_retained_at_interval(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
+        self.fetch_at_interval(issuer, reference, now)
     }
 
     fn fetch(
@@ -569,6 +606,15 @@ impl<R: RawStatusBucketProvider> StatusBucketProvider for SignedStatusProvider<R
         now_ms: u64,
     ) -> Result<KnownStatusCeiling, StatusError> {
         self.history.check_known(references, now_ms)
+    }
+
+    fn fetch_retained_at_interval(
+        &self,
+        issuer: &DidUri,
+        reference: &StatusListRef,
+        now: TimeInterval,
+    ) -> Result<StatusListBucket, StatusError> {
+        self.history.read_current(issuer, reference, now)
     }
 
     fn fetch(

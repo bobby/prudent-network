@@ -160,6 +160,7 @@ func TestRustWalletUsesGoEnrollmentHTTPS(t *testing.T) {
 		}
 		routes.ServeHTTP(w, r)
 	}))
+	f.issuer.authority.IssuerBase = "https://" + server.Listener.Addr().String() + "/"
 	key := fixtureEnrollmentTLS(t, server.Listener.Addr().(*net.TCPAddr).IP)
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{key}}
 	server.StartTLS()

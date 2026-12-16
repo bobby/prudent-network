@@ -109,15 +109,21 @@ fn officer_sigs_two_of_three(
     auth: &DisasterAuthorization,
     officer_signing: &[ed25519_dalek::SigningKey],
 ) -> Vec<OfficerSig> {
-    let signing_input = officer_signing_input(auth);
+    sign_officer_input(&officer_signing_input(auth), officer_signing)
+}
+
+fn sign_officer_input(
+    signing_input: &[u8],
+    officer_signing: &[ed25519_dalek::SigningKey],
+) -> Vec<OfficerSig> {
     vec![
         OfficerSig {
             officer_id: "alice".to_string(),
-            ed25519_sig: sign_ed25519(&officer_signing[0], &signing_input),
+            ed25519_sig: sign_ed25519(&officer_signing[0], signing_input),
         },
         OfficerSig {
             officer_id: "bob".to_string(),
-            ed25519_sig: sign_ed25519(&officer_signing[1], &signing_input),
+            ed25519_sig: sign_ed25519(&officer_signing[1], signing_input),
         },
     ]
 }
@@ -275,8 +281,7 @@ fn happy_path_round_issuance_batch_and_verify() {
         log_id,
     );
 
-    // Cache starts in normal mode.
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 
     let officer_set_env = sign_officer_set_envelope(&officer_set, &site_secrets.ed25519);
     let round_open_env = round_open_envelope(&*log);
@@ -294,7 +299,7 @@ fn happy_path_round_issuance_batch_and_verify() {
     );
     assert_eq!(claim.issuer, site_did);
 
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 
     // Chain verifies end-to-end too — defensive cross-check that the
     // issuer signed every entry correctly.
@@ -1244,7 +1249,7 @@ fn verifier_rejects_officer_set_envelope_signed_by_wrong_key() {
         matches!(err, VerifierError::DisasterOfficerSetSigFailed(_)),
         "expected officer-set sig failure; got {err:?}"
     );
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
@@ -1309,7 +1314,7 @@ fn verifier_rejects_round_open_with_wrong_round_id() {
         err,
         VerifierError::DisasterRoundOpenInvalid { .. }
     ));
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
@@ -1363,7 +1368,7 @@ fn verifier_rejects_authorization_missing_inline_site_root_sig() {
         matches!(err, VerifierError::DisasterSiteRootSigFailed(_)),
         "expected site_root_sig failure; got {err:?}"
     );
-    assert!(!cache.cache_stats().disaster_mode);
+    assert_eq!(cache.cache_stats().entries, 0);
 }
 
 #[test]
@@ -1870,4 +1875,417 @@ fn recovered_disaster_peer_is_retired_by_authenticated_partition_heal() {
             decision_at(NOW_MS + 101),
         ))
         .is_err());
+}
+
+#[cfg(all(feature = "durable-status", unix))]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn deployment_bound_disaster_round_survives_restart_and_reconciles_only_locally() {
+    use prudent_admission::disaster::{
+        build_batch_scoped, reconcile_logged_batch_scoped, DisasterLogFloor, RetainedDisasterRound,
+        SqliteDisasterLog,
+    };
+    use prudent_admission::transparency::SignedCheckpoint;
+    use prudent_core::address::NetworkGid;
+    use prudent_core::codec::CosePurpose;
+    use prudent_core::credentials::AdmissionAudience;
+    use prudent_core::disaster::{officer_signing_input_scoped, DisasterDeployment};
+
+    let site = site_setup();
+    let keys = site.site_secrets.public_keys();
+    let root = TrustedRoot {
+        site: site.site_did.clone(),
+        root_pubkeys: (&keys).into(),
+    };
+    let configured = DisasterDeployment {
+        audience: AdmissionAudience::new([0xA1; 32]).unwrap(),
+        network: NetworkGid::new([0xB1; 5]),
+        officer_generation: site.officer_set.generation().unwrap(),
+        round: [0xAA; 8],
+    };
+    let foreign = DisasterDeployment {
+        audience: AdmissionAudience::new([0xA2; 32]).unwrap(),
+        ..configured
+    };
+    let other_network = DisasterDeployment {
+        network: NetworkGid::new([0xB2; 5]),
+        ..configured
+    };
+    let mut older_roster = site.officer_set.clone();
+    older_roster.issued_at -= 1;
+    let older_generation = DisasterDeployment {
+        officer_generation: older_roster.generation().unwrap(),
+        ..configured
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("round.sqlite");
+    let round_id = [0xAA; 8];
+    SqliteDisasterLog::initialize_scoped(&path, root.clone(), round_id, configured).unwrap();
+    let reopen = |floor, deployment| {
+        SqliteDisasterLog::open_existing_scoped(&path, root.clone(), round_id, floor, deployment)
+    };
+    // Even the empty file is pinned to the deployment.
+    assert!(reopen(DisasterLogFloor::EMPTY, foreign).is_err());
+    let log = Arc::new(reopen(DisasterLogFloor::EMPTY, configured).unwrap());
+    let issuer = DisasterIssuer::new_scoped(
+        site.site_did.clone(),
+        site.site_secrets.clone(),
+        site.officer_set.clone(),
+        log.clone(),
+        configured,
+    )
+    .unwrap();
+    issuer.open_round(round_id, NOW_MS - 10, vec![]).unwrap();
+
+    let placeholder = DisasterAuthorization {
+        issuance_id: [0x55; 16],
+        target: build_target(NOW_MS),
+        site_did: site.site_did.clone(),
+        round_id,
+        officer_signatures: vec![],
+        site_root_sig: None,
+    };
+    let signatures = |auth: &DisasterAuthorization, deployment: DisasterDeployment| {
+        let binding = deployment.bind(&site.site_did, keys.thumbprint());
+        sign_officer_input(
+            &officer_signing_input_scoped(auth, &binding),
+            &site.officer_signing,
+        )
+    };
+    let record = |auth: &DisasterAuthorization, signatures| {
+        issuer.record_issuance(
+            auth.issuance_id,
+            auth.target.clone(),
+            signatures,
+            vec![],
+            decision_at(NOW_MS),
+        )
+    };
+    for policy in [foreign, other_network, older_generation] {
+        assert!(matches!(
+            record(&placeholder, signatures(&placeholder, policy)),
+            Err(DisasterIssuerError::QuorumInvalid(
+                DisasterError::OfficerSignatureFailed { .. }
+            ))
+        ));
+    }
+    let mut privileged = placeholder.clone();
+    privileged.target.capabilities = ScopeSet::from_strings(["mesh.peer", "admin.site"]).unwrap();
+    assert!(matches!(
+        record(&privileged, signatures(&privileged, configured)),
+        Err(DisasterIssuerError::QuorumInvalid(
+            DisasterError::DeploymentPeerScope
+        ))
+    ));
+    let (auth, seq) = record(&placeholder, signatures(&placeholder, configured)).unwrap();
+    assert_eq!(seq, 1);
+    assert!(auth.verify_site_root_sig(&root.root_pubkeys).is_err());
+
+    let roster = sign_officer_set_envelope(&site.officer_set, &site.site_secrets.ed25519);
+    let stale_roster = sign_officer_set_envelope(&older_roster, &site.site_secrets.ed25519);
+    let opening = round_open_envelope(&*log);
+    let publisher = MemoryContentLog::new(LogId::new([0xBA; 32]));
+    let cache = Arc::new(MemorySTHCache::new());
+    let verifier = Verifier::new(
+        vec![root.clone()],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        publisher.log_id(),
+    )
+    .with_admission_audience(configured.audience);
+    let verify = |policy, roster: &Ed25519Envelope| {
+        verifier.verify_disaster_issued_scoped(&auth, roster, &opening, decision_at(NOW_MS), policy)
+    };
+    assert!(verify(configured, &roster).is_ok());
+    let mut successor = root.clone();
+    successor.root_pubkeys.x25519[31] ^= 1;
+    let successor_verifier = Verifier::new(
+        vec![successor],
+        Arc::new(InMemoryStatusProvider::new()),
+        cache.clone(),
+        publisher.log_id(),
+    )
+    .with_admission_audience(configured.audience);
+    assert!(matches!(
+        successor_verifier.verify_disaster_issued_scoped(
+            &auth,
+            &roster,
+            &opening,
+            decision_at(NOW_MS),
+            configured
+        ),
+        Err(VerifierError::DisasterRoundOpenInvalid { .. })
+    ));
+    let old_round = DisasterDeployment {
+        round: [0xAB; 8],
+        ..configured
+    };
+    assert!(matches!(
+        verify(old_round, &roster),
+        Err(VerifierError::DisasterQuorumFailed(
+            DisasterError::DeploymentRoundMismatch
+        ))
+    ));
+    assert!(matches!(
+        verify(configured, &stale_roster),
+        Err(VerifierError::DisasterQuorumFailed(
+            DisasterError::OfficerGenerationMismatch
+        ))
+    ));
+    assert!(matches!(
+        verify(other_network, &roster),
+        Err(VerifierError::DisasterRoundOpenInvalid { .. })
+    ));
+    assert!(matches!(
+        verify(foreign, &roster),
+        Err(VerifierError::DisasterDeploymentMismatch)
+    ));
+    let foreign_verifier = verifier.with_admission_audience(foreign.audience);
+    assert!(matches!(
+        foreign_verifier.verify_disaster_issued_scoped(
+            &auth,
+            &roster,
+            &opening,
+            decision_at(NOW_MS),
+            foreign
+        ),
+        Err(VerifierError::DisasterRoundOpenInvalid { .. })
+    ));
+    assert!(matches!(
+        verifier.verify_disaster_issued(&auth, &roster, &opening, decision_at(NOW_MS)),
+        Err(VerifierError::DisasterDeploymentMismatch)
+    ));
+
+    let floor = log.recovery_floor().unwrap();
+    drop(issuer);
+    drop(log);
+    let recovered = Arc::new(reopen(floor, configured).unwrap());
+    assert!(reopen(floor, foreign).is_err());
+    let wire = auth.encode_payload();
+    let recover = |policy, at| {
+        verifier.verify_recovered_disaster_peer_scoped(
+            &wire,
+            &roster,
+            &recovered,
+            decision_at(at),
+            policy,
+        )
+    };
+    assert_eq!(
+        recover(configured, NOW_MS)
+            .unwrap()
+            .subject_pubkey_thumbprint,
+        auth.target.subject_pubkey_thumbprint
+    );
+    assert!(recover(other_network, NOW_MS).is_err());
+
+    let issuer = DisasterIssuer::new_scoped(
+        site.site_did.clone(),
+        site.site_secrets.clone(),
+        site.officer_set.clone(),
+        recovered.clone(),
+        configured,
+    )
+    .unwrap();
+    issuer.close_round(NOW_MS + 10, vec![]).unwrap();
+    let (_, batch) = build_batch_scoped(
+        &*recovered,
+        site.site_did.clone(),
+        &site.site_secrets,
+        configured,
+    )
+    .unwrap();
+    assert!(build_batch_scoped(
+        &*recovered,
+        site.site_did.clone(),
+        &site.site_secrets,
+        foreign
+    )
+    .is_err());
+    let binding = configured.bind(&root.site, keys.thumbprint());
+    let now_secs = NOW_MS / 1_000;
+    let logged = PendingLogged44::prepare(
+        batch,
+        binding.context(CosePurpose::DisasterBatch),
+        &root.root_pubkeys,
+        publisher.log_id(),
+        CommitmentOpening::new([0xB3; 32]),
+        AnchorEntropy::new([0xB4; 32]),
+    )
+    .unwrap()
+    .submit(&publisher, now_secs)
+    .await
+    .unwrap();
+    let checkpoint = &logged.receipt.inclusion.checkpoint;
+    cache
+        .advance(
+            &publisher.log_id(),
+            SignedCheckpoint {
+                origin: "explicit model trust".into(),
+                tree_size: checkpoint.tree_size,
+                root_hash: checkpoint.root_hash,
+                note_bytes: vec![],
+                observed_at: now_secs,
+            },
+        )
+        .unwrap();
+    let reconcile = |policy| {
+        reconcile_logged_batch_scoped(
+            &logged,
+            &root,
+            RetainedDisasterRound { round_id, floor },
+            publisher.log_id(),
+            cache.as_ref(),
+            decision_at(NOW_MS + 10),
+            policy,
+        )
+    };
+    let (_, reconciled_floor) = reconcile(configured).unwrap();
+    assert_eq!(reconciled_floor, recovered.recovery_floor().unwrap());
+    for policy in [foreign, other_network, older_generation] {
+        assert!(reconcile(policy).is_err());
+    }
+    assert!(matches!(
+        recover(configured, NOW_MS + 10),
+        Err(VerifierError::DisasterRoundLog(
+            DisasterIssuerError::RoundAlreadyClosed
+        ))
+    ));
+}
+
+// ADR-0141, #63. Only the status transport is partitioned. The log cache
+// remains an explicit model trust anchor. Reopen the real signed history
+// between decisions so a process-local cache cannot satisfy the assertions.
+#[cfg(all(feature = "durable-status", unix))]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn partition_heal_preserves_remote_withdrawal_across_restart() {
+    use prudent_admission::verifier::{
+        InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider,
+        StatusBucketProvider, StatusError, StatusHistory, StatusHistoryId, StatusRollback,
+        VerifierInput,
+    };
+    use prudent_core::{capability::Scope, credentials::StatusListRef};
+    use std::num::NonZeroU64;
+
+    let w = support::World::scoped(0);
+    let site = &w.sites[0];
+    let reference = &w.vc.status_list_ref;
+    let url = &reference.bucket_url;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("status.sqlite");
+    let id = StatusHistoryId::new([0x51; 32]).unwrap();
+    StatusHistory::initialize(&path, id).unwrap();
+    let local = InMemoryRawStatusProvider::new();
+    let status = || {
+        let pins = [(site.did.clone(), site.secret.ed25519.verifying_key())].into();
+        let history = StatusHistory::open_existing(&path, id, pins).unwrap();
+        SignedStatusProvider::new(local.clone(), history)
+    };
+    let reopen = || {
+        Verifier::new(
+            vec![site.root()],
+            Arc::new(status()),
+            w.cache.clone(),
+            support::LOG,
+        )
+        .with_admission_audience(support::rac_audience())
+        .with_status_max_age(NonZeroU64::new(1000).unwrap())
+    };
+    let clock = FixedClock::new(support::NOW);
+    let input = || {
+        VerifierInput::new(
+            w.evidence.envelope.clone(),
+            Scope::admission("mesh.peer").unwrap(),
+            clock.decision(),
+        )
+    };
+    let original = w.raw.fetch_envelope(url).unwrap();
+    local.insert(url, original.clone());
+    let claim = reopen().verify_async(input()).await.unwrap();
+    let deadline = support::NOW + 1000;
+    assert_eq!(claim.valid_until(), deadline);
+
+    local.remove(url).unwrap();
+    w.publish_status(
+        reference,
+        0,
+        Some(reference.bucket_index),
+        support::NOW + 100,
+    );
+    // The publisher has already revoked the member, but the transport
+    // cannot deliver the signed replacement until this partition heals.
+    let (heal, connected) = tokio::sync::oneshot::channel();
+    let receiver = local.clone();
+    let withdrawn = w.raw.fetch_envelope(url).unwrap();
+    let destination = url.clone();
+    let delivery = tokio::spawn(async move {
+        connected.await.unwrap();
+        receiver.insert(destination, withdrawn);
+    });
+    clock.set(deadline - 1);
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::NotFound(_)))
+    ));
+    // A second publication under the same issuer stays reachable.
+    let control = StatusListRef::new("https://site0.example/control", 0, 1).unwrap();
+    w.publish_status(&control, 0, None, deadline - 1);
+    local.insert(
+        &control.bucket_url,
+        w.raw.fetch_envelope(&control.bucket_url).unwrap(),
+    );
+    status().fetch(&site.did, &control, deadline - 1).unwrap();
+    let offline = reopen()
+        .for_disaster_mode()
+        .verify_async(input())
+        .await
+        .unwrap();
+    assert_eq!(offline.valid_until(), deadline);
+    clock.set(deadline);
+    for lease in [claim, offline] {
+        assert!(matches!(
+            lease.check_time(),
+            Err(VerifierError::DecisionTime(
+                DecisionTimeError::Expired { .. }
+            ))
+        ));
+    }
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::DecisionTime(
+            DecisionTimeError::Expired { .. }
+        ))
+    ));
+
+    // Heal, then regress the local clock and replay the previously valid
+    // generation. Neither action may erase a learned withdrawal.
+    heal.send(()).unwrap();
+    delivery.await.unwrap();
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::Revoked { .. })
+    ));
+    clock.set(deadline - 1);
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::Rollback(
+            StatusRollback::ObservationTime
+        )))
+    ));
+    clock.set(deadline + 1);
+    local.insert(url, original);
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::Rollback(
+            StatusRollback::Generation
+        )))
+    ));
+    local.remove(url).unwrap();
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::Revoked { .. })
+    ));
+    status().fetch(&site.did, &control, deadline + 1).unwrap();
 }

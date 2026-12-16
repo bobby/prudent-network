@@ -82,7 +82,7 @@ Enable `wallet-https` in both the host library used for binding generation and
 the target library. Use the generated `EnrollmentWallet` on a worker thread.
 Its `EnrollmentSite` configuration comes from the signed app build. It carries
 the approved issuer URL and TLS root, Site DID and root keys, required
-capability, signed status catalogue with its TLS root, and independent
+capability, status age limit, signed status catalogue with its TLS root, and independent
 checkpoint log pin, HTTPS tiles prefix and TLS root. Credential offers select
 none of those inputs.
 
@@ -93,7 +93,18 @@ The configuration carries the status history's full store ID. Provision the
 checkpoint database with the actual observation time of its signed note. A
 missing, damaged, or mismatched history fails closed. Keep the histories across
 updates and normal restarts. The app uses the device clock and checks it
-against retained observation times.
+against retained observation times. This check cannot establish an
+independent source of trusted time.
+
+Set `status_max_age_ms` in the signed profile to the pilot's approved
+`retained_authority_max_age_ms`. Both apps show it next to the deployment
+ID. Verify both values before creating an identity. The verifier measures
+age from the signed bucket issue time. At the age limit or signed expiry,
+whichever comes first, an unchanged clear bucket cannot establish current
+membership. This applies both to pending enrollment and to later membership
+checks, including after restart. Wait for a fresh signed publication and
+retry. Offline export still checks only the saved binding. Rebuild older
+profiles and both native bindings together before installing the update.
 
 Call `redeemOffer` with the opened device signer and the witnessed offer.
 Retain the opaque returned object while calling `verifyPending`. On a refresh
@@ -107,3 +118,40 @@ sends no credential bytes, receipt root, or entry index to the mirror.
 
 The two phone apps provision these histories from their signed bundles.
 Physical acceptance is tracked in [#263](https://github.com/bobby/prudent-network/issues/263).
+
+## Recheck membership for a witnessed comparison
+
+On each participating phone, open the witnessed identity. Finish or discard
+any pending enrollment first. Choose **Recheck membership** and review the
+network disclosure before selecting **Check now**. The app checks the saved
+credential against the signer, deployment, Site and log before contacting the
+approved status and checkpoint services. Those services can observe timing,
+network addresses, bucket URLs and log tile requests. The app makes no
+contact lookup and sends no correspondent identifier or security code.
+
+The result covers this device at the time of the check. Opening a credential
+offline checks its binding only. If a fresh check fails, defer the new
+comparison and consult the witness. Only an explicit member revocation from
+the verifier displays “The Site revoked this device credential.” An outage
+or inability to verify membership cannot establish revocation.
+The check leaves the saved credential in
+place and uses no new offer. Existing conversations remain subject to the
+[approved outage policy](../../decisions/ADR-0141-bounded-outage-policy.md).
+
+For a lost device, revoke its original status slot. Enroll the replacement
+with its own signer, a different slot and new local histories. Issue a
+separate offer for the replacement's witnessed thumbprint. Keep the retired
+slot revoked when publishing the replacement's status. Check the replacement
+again after restart. If the original device is under witness control during
+a drill, repeat its check independently. A wallet with an older checkpoint
+may need a consistency proof even while a wallet with the latest checkpoint
+can complete its check. Restore the proof service and retry before recording
+an explicit revocation. Never copy an enrollment key or wallet state between
+devices.
+
+Have the witness confirm the person and the full device thumbprint. On those
+same devices, compare the current SimpleX security codes in person or over
+an independently verified channel. Both participants confirm in SimpleX.
+Repeat for a changed key, new profile or replacement phone. Prudent has no
+access to SimpleX contact state and cannot detect changes on its own.
+[Field procedure](../../docs/pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
