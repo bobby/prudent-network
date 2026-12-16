@@ -82,6 +82,11 @@ internal class WalletProfile(context: Context) {
 
     fun discardPending() = synchronized(enrollmentLock) { credentials.discardPending() }
 
+    fun recheckMembership(signer: EnrollmentSigner) = synchronized(enrollmentLock) {
+        check(!credentials.hasPending())
+        open().use { wallet -> wallet.recheckMembership(signer, credentials.readVerified()) }
+    }
+
     fun readCredential(signer: EnrollmentSigner): ByteArray = open().use { wallet ->
         checkedCredential(wallet, signer)
     }

@@ -16,6 +16,7 @@ struct EnrollmentApp: App {
 private struct EnrollmentView: View {
     @ObservedObject var model: EnrollmentModel
     @State private var confirmCreation = false
+    @State private var confirmRecheck = false
     @State private var confirmDiscard = false
     @State private var enteringApproval = false
     @State private var approvalAction: EnrollmentDeviceApproval = .add
@@ -47,6 +48,8 @@ private struct EnrollmentView: View {
                         Button("Discard pending credential", role: .destructive) { confirmDiscard = true }
                             .disabled(model.busy)
                     }
+                    Button("Recheck membership") { confirmRecheck = true }
+                        .disabled(!model.ready || !model.hasCredential || model.hasPending)
                     Button("Approve another device") { startApproval(.add) }
                         .disabled(!model.ready || !model.hasCredential)
                     Button("Approve device rotation") { startApproval(.rotate) }
@@ -93,6 +96,12 @@ private struct EnrollmentView: View {
             Text(approvalAction == .rotate
                  ? instructions + " The Site will withdraw this device before enrolling its successor."
                  : instructions)
+        }
+        .alert("Check this device with the Site?", isPresented: $confirmRecheck) {
+            Button("Cancel", role: .cancel) {}
+            Button("Check now") { model.recheckMembership() }
+        } message: {
+            Text("Status and log services can see the request time and network address. No contact or SimpleX code is sent.")
         }
         .alert("Discard pending credential?", isPresented: $confirmDiscard) {
             Button("Cancel", role: .cancel) {}
@@ -161,6 +170,8 @@ private final class EnrollmentModel: ObservableObject {
             self.hasPending = value.2
             if self.hasPending {
                 self.status = "A credential is ready for verification against the current Site status and log."
+            } else if self.hasCredential {
+                self.status = "Saved credential opened offline. Recheck membership before verifying a new or changed contact."
             } else if value.1 == false {
                 self.status = "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
             } else {
@@ -232,6 +243,18 @@ private final class EnrollmentModel: ObservableObject {
         }) { _ in
             self.hasPending = false
             self.status = "Pending credential discarded."
+        }
+    }
+
+    func recheckMembership() {
+        guard let profile, let identity, ready, hasCredential, !hasPending else { return }
+        run(failure: "Membership could not be confirmed. Stop the comparison and check with your witness.", work: {
+            let signer = try EnrollmentIdentityStore(deployment: profile.deployment).open()
+            guard signer.thumbprint().hexString == identity else { throw WalletProfile.Failure.invalidIdentifier }
+            try profile.recheckMembership(signer: signer)
+        }) { _ in
+            self.status = "This device passed the membership check. Compare the current SimpleX security codes on both witnessed devices. " +
+                "Both people must confirm in SimpleX. Repeat after a key or device change."
         }
     }
 

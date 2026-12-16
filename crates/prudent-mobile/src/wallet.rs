@@ -202,6 +202,19 @@ impl EnrollmentWallet {
         self.restore_pending(signer, credential).map(|_| ())
     }
 
+    /// Check this device's saved membership before a witnessed comparison.
+    /// Refresh status and checkpoint evidence only after local binding succeeds.
+    /// A successful result applies to this check alone. No correspondent data
+    /// enters the wallet, and the caller keeps the original saved credential.
+    pub fn recheck_membership(
+        &self,
+        signer: Arc<EnrollmentSigner>,
+        credential: Vec<u8>,
+    ) -> Result<(), EnrollmentWalletError> {
+        let pending = self.restore_pending(signer, credential)?;
+        self.verify_pending(pending).map(|_| ())
+    }
+
     /// Sign the selected device approval with the existing device keys.
     /// The target slot belongs to the same status bucket as the saved member.
     /// This operation is local. The issuing Site checks current authorization.

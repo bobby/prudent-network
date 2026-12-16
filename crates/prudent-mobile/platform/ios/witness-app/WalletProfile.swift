@@ -99,6 +99,13 @@ struct WalletProfile: Sendable {
         try Self.enrollmentLock.withLock { try files.discardPending() }
     }
 
+    func recheckMembership(signer: EnrollmentSigner) throws {
+        try Self.enrollmentLock.withLock {
+            guard !files.hasPending else { throw Failure.history }
+            try open().recheckMembership(signer: signer, credential: files.readVerified())
+        }
+    }
+
     func readVerified(signer: EnrollmentSigner) throws -> Data {
         try checkedCredential(wallet: open(), signer: signer)
     }

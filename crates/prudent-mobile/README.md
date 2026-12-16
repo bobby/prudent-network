@@ -107,3 +107,26 @@ sends no credential bytes, receipt root, or entry index to the mirror.
 
 The two phone apps provision these histories from their signed bundles.
 Physical acceptance is tracked in [#263](https://github.com/bobby/prudent-network/issues/263).
+
+## Recheck membership for a witnessed comparison
+
+On each participating phone, open the witnessed identity. Finish or discard
+any pending enrollment first. Choose **Recheck membership** and review the
+network disclosure before selecting **Check now**. The app checks the saved
+credential against the signer, deployment, Site and log before contacting the
+approved status and checkpoint services. Those services can observe timing,
+network addresses, bucket URLs and log tile requests. The app makes no
+contact lookup and sends no correspondent identifier or security code.
+
+The result covers this device at the time of the check. Opening a credential
+offline checks its binding only. If a fresh check fails, defer the new
+comparison and consult the witness. The check leaves the saved credential in
+place and uses no new offer. Existing conversations remain subject to the
+[approved outage policy](../../decisions/ADR-0141-bounded-outage-policy.md).
+
+Have the witness confirm the person and the full device thumbprint. On those
+same devices, compare the current SimpleX security codes in person or over
+an independently verified channel. Both participants confirm in SimpleX.
+Repeat for a changed key, new profile or replacement phone. Prudent has no
+access to SimpleX contact state and cannot detect changes on its own.
+[Field procedure](../../docs/pilot-field-acceptance.md#verify-the-correspondent-at-the-device)

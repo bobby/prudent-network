@@ -100,3 +100,8 @@ current membership during normal Nebula issuance. A lost phone's identity and ex
 withdrawal and a witnessed replacement. Record the actual installation,
 traffic, denial, and recovery outcomes in the
 [physical field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
+
+Before confirming a new or changed SimpleX contact, use
+[Recheck membership](../../../README.md#recheck-membership-for-a-witnessed-comparison)
+on both enrolled phones. Compare the codes in SimpleX and keep them on the
+endpoints.

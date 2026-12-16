@@ -30,6 +30,7 @@ class WitnessActivity : Activity() {
     private lateinit var importOffer: Button
     private lateinit var verifyOffer: Button
     private lateinit var discardOffer: Button
+    private lateinit var recheck: Button
     private lateinit var exportCredential: Button
     private lateinit var approveDevice: Button
     private lateinit var rotateDevice: Button
@@ -90,6 +91,14 @@ class WitnessActivity : Activity() {
                 }
                 .show()
         }
+        recheck = content.button("Recheck membership") {
+            AlertDialog.Builder(this)
+                .setTitle("Check this device with the Site?")
+                .setMessage("Status and log services can see the request time and network address. No contact or SimpleX code is sent.")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Check now") { _, _ -> recheckMembership() }
+                .show()
+        }
         exportCredential = content.button("Save verified member credential") {
             launchPicker(Intent.ACTION_CREATE_DOCUMENT, SAVE_CREDENTIAL)
         }
@@ -120,6 +129,8 @@ class WitnessActivity : Activity() {
             identity.text = "Device identity to compare in person\n$device"
             status.text = if (profile.hasPending()) {
                 "A credential is ready for verification against the current Site status and log."
+            } else if (hasCredential) {
+                "Saved credential opened offline. Recheck membership before verifying a new or changed contact."
             } else if (savedCredentialMatches == false) {
                 "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
             } else {
@@ -233,6 +244,20 @@ class WitnessActivity : Activity() {
         }
     }
 
+    private fun recheckMembership() {
+        val expected = thumbprint ?: return
+        if (!hasCredential || profile.hasPending()) return
+        runOperation("Membership could not be confirmed. Stop the comparison and check with your witness.", {
+            store.open().use { signer ->
+                check(signer.thumbprint().hex() == expected)
+                profile.recheckMembership(signer)
+            }
+        }) {
+            status.text = "This device passed the membership check. Compare the current SimpleX security codes on both witnessed devices. " +
+                "Both people must confirm in SimpleX. Repeat after a key or device change."
+        }
+    }
+
     private fun enterApproval(action: EnrollmentDeviceApproval) {
         val expected = thumbprint ?: return
         if (!hasCredential) return
@@ -326,6 +351,7 @@ class WitnessActivity : Activity() {
         importOffer.isEnabled = ready && !pending
         verifyOffer.isEnabled = ready && pending
         discardOffer.isEnabled = ready && pending
+        recheck.isEnabled = ready && hasCredential && !pending
         exportCredential.isEnabled = ready && hasCredential
         importKey.isEnabled = ready && hasCredential
         approveDevice.isEnabled = ready && hasCredential

@@ -75,3 +75,8 @@ for a fresh offer. Missing or damaged identity or history state requires the
 Site's witnessed recovery workflow. The initial
 bundled histories are installed only before the first creation of the device
 identity.
+
+Before confirming a new or changed SimpleX contact, use
+[Recheck membership](../../../README.md#recheck-membership-for-a-witnessed-comparison)
+on both enrolled phones. Compare the codes in SimpleX and keep them on the
+endpoints.
