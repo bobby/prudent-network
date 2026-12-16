@@ -1285,16 +1285,33 @@ configuration approved at both Sites and record its `observed_policy_sha256`.
 Use the approved pair of physical endpoints and their verified SimpleX
 correspondent. Send fresh synthetic text and a file in each direction.
 
+Record the connection used for each transfer in that direction's row. The
+earlier within-Site comparisons cover different contacts. Mark
+`verified_connection` true only if **both** participants independently
+compared the current SimpleX code against the witnessed devices and both
+confirmed that connection during the transfer. Repeat verification after
+a device or app key changes. Keep the comparison at the endpoints.
+
+In `endpoint_states`, use `first` for Site A and `second` for Site B in
+both rows, even when B sends the file. Record each endpoint's `send` and
+`receive` states as `on`, `off` or `unreported`. If either Site approved
+`require-pq` for direct contacts, all four states must be `on` in each
+row. Two `observe` policies permit a recorded mixed, classical or
+unreported state. Verification is required in every case.
+
 For `a-to-b` and `b-to-a`, record the measured `delayed_packets`,
 `dropped_packets` and `reordered_packets` on the selected path during the
 same transfer window. Record `active_through_delivery` only when the
-impairment was active during sending and receipt. Verify it was the intended
-route and that traffic did not bypass it through an alternate link. A
-configured impairment alone does not establish that it affected any packets.
+impairment was active during sending and receipt. Mark `approved_route_only`
+true only when the route observations show that the text and file both
+crossed the intended link without an alternate path. A configured impairment
+alone does not establish that it affected any packets.
 
 Record `text_matches`, elapsed monotonic `text_ms` and `file_ms`, and the
 `sent_sha256` and `received_sha256` of the synthetic file. Record the
-restricted source evidence in `network_evidence` and `delivery_evidence`.
+restricted route and impairment evidence in `network_evidence`. Use
+`delivery_evidence` for the participants' confirmation, ratchet observations
+and transfer outcomes.
 Keep the full configuration, traces and content private. The shared report
 contains counts and whether the observed policy matched.
 

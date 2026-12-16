@@ -944,6 +944,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for row in impairment["directions"].values():
             self.assertTrue(all(value is None for value in row.values()))
             row.update(delayed_packets=8, dropped_packets=1, reordered_packets=2, active_through_delivery=True,
+                       approved_route_only=True, verified_connection=True,
+                       endpoint_states={peer: {"send": "on", "receive": "on"} for peer in ("first", "second")},
                        text_matches=True, text_ms=3_000, file_ms=8_000, sent_sha256="13" * 32,
                        received_sha256="13" * 32, network_evidence="ev-9606", delivery_evidence="ev-9607")
         self.write_simplex()
@@ -1880,6 +1882,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             (dict.fromkeys(reverse), "missing"),
             ({"reordered_packets": 0}, "impairment-unobserved"),
             ({"active_through_delivery": False}, "impairment-unobserved"),
+            ({"approved_route_only": False}, "route-failed"),
+            ({"verified_connection": False}, "connection-failed"),
             ({"received_sha256": "14" * 32}, "delivery-failed"),
             ({"file_ms": 8_001}, "late"),
         ):
@@ -1890,11 +1894,56 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertFalse(report["review_checks_pass"])
-                self.assertTrue(report["simplex"]["simplex_profile_checks_pass"])
+                self.assertEqual(report["simplex"]["simplex_profile_checks_pass"],
+                                 reason not in ("missing", "connection-failed"))
                 self.assertEqual(report["simplex"]["impairment"][reason], 1)
                 self.assertEqual(report["simplex"]["impairment"]["pass"], 1)
                 for private in ("ev-9606", "ev-9607", "b-ios-01", "delayed_packets", "13" * 32):
                     self.assertNotIn(private, result.stdout + result.stderr)
+
+    def test_impaired_contact_honors_either_sites_direct_policy(self):
+        self.candidate["simplex_profiles"]["a"]["direct"] = "observe"
+        self.write_candidate()
+        options, _, _ = self.prepare_review()
+        row = self.simplex["impairment"]["directions"]["a-to-b"]
+        row["endpoint_states"]["first"]["send"] = "off"
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        summary = json.loads(result.stdout)["simplex"]
+        self.assertFalse(summary["simplex_profile_checks_pass"])
+        counts = summary["impairment"]
+        self.assertEqual((counts["pq-gap"], counts["ratchets"]["mixed"]), (1, 1))
+        self.assertFalse(counts["impairment_checks_pass"])
+        self.assertNotIn("endpoint_states", result.stdout)
+
+        for field, invalid in (("verified_connection", 1), ("approved_route_only", None),
+                               ("endpoint_states", {"first": {"send": "on", "receive": "on"}})):
+            with self.subTest(field=field):
+                original = row[field]
+                row[field] = invalid
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                row[field] = original
+
+    def test_impaired_contact_observation_still_requires_verified_endpoints(self):
+        for profile in self.candidate["simplex_profiles"].values():
+            profile["direct"] = "observe"
+        self.write_candidate()
+        options, _, _ = self.prepare_review()
+        row = self.simplex["impairment"]["directions"]["b-to-a"]
+        row["endpoint_states"]["second"]["receive"] = "unreported"
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        counts = json.loads(result.stdout)["simplex"]["impairment"]
+        self.assertEqual(counts["ratchets"]["unreported"], 1)
+        row["verified_connection"] = False
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["simplex"]["impairment"]["connection-failed"], 1)
 
     def test_review_rejects_impairment_policy_drift_and_wrong_endpoint(self):
         options, _, _ = self.prepare_review()

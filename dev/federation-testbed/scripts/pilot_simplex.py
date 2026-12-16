@@ -36,7 +36,8 @@ ATTRIBUTION_EXPECTED = {
 GROUP_CASES = ("uninvited", "removed-online", "after-reconnect", "after-restart")
 DIRECTIONS = ("a-to-b", "b-to-a")
 IMPAIRMENT_COUNTS = ("delayed_packets", "dropped_packets", "reordered_packets")
-IMPAIRMENT_FIELDS = (*IMPAIRMENT_COUNTS, "active_through_delivery", "text_matches", "text_ms",
+IMPAIRMENT_FLAGS = ("active_through_delivery", "approved_route_only", "verified_connection", "text_matches")
+IMPAIRMENT_FIELDS = (*IMPAIRMENT_COUNTS, *IMPAIRMENT_FLAGS, "endpoint_states", "text_ms",
                      "file_ms", "sent_sha256", "received_sha256", "network_evidence", "delivery_evidence")
 
 
@@ -145,9 +146,12 @@ def ratchet_state(row, expected):
         raise InputError("SimpleX ratchet endpoints differ from the approved roster")
     if type(row["verified_connection"]) is not bool:
         raise InputError("invalid SimpleX verified connection observation")
-    states = row["endpoint_states"]
     if not text_pattern(row["evidence"], EVIDENCE):
         raise InputError("invalid SimpleX observation evidence reference")
+    return paired_state(row["endpoint_states"])
+
+
+def paired_state(states):
     object_fields(states, set(PEERS), "SimpleX endpoint states")
     directions = []
     for endpoint in states.values():
@@ -213,7 +217,7 @@ def check_group_access(observed, approved):
     return {"expected": expected, **counts, "group_access_checks_pass": counts["pass"] == expected}
 
 
-def check_impairment(observed, approved):
+def check_impairment(observed, approved, profiles):
     object_fields(observed, {"endpoints", "observed_policy_sha256", "directions"}, "SimpleX impairment observation")
     if observed["endpoints"] != approved["endpoints"]:
         raise InputError("observed SimpleX impairment endpoints differ from the approved roster")
@@ -224,7 +228,10 @@ def check_impairment(observed, approved):
 
     directions = observed["directions"]
     object_fields(directions, set(DIRECTIONS), "SimpleX impairment directions")
-    counts = dict.fromkeys(("pass", "missing", "impairment-unobserved", "delivery-failed", "late"), 0)
+    require_pq = any(profile["direct"] == "require-pq" for profile in profiles.values())
+    ratchets = dict.fromkeys(("active", "mixed", "classical", "unreported"), 0)
+    counts = dict.fromkeys(("pass", "missing", "connection-failed", "pq-gap", "route-failed",
+                            "impairment-unobserved", "delivery-failed", "late"), 0)
     deadlines = approved["deadlines_ms"]
     for row in directions.values():
         object_fields(row, set(IMPAIRMENT_FIELDS), "SimpleX impairment direction")
@@ -232,12 +239,20 @@ def check_impairment(observed, approved):
             counts["missing"] += 1
             continue
         if (any(type(row[key]) is not int or not 0 <= row[key] < 2**32 for key in IMPAIRMENT_COUNTS)
-                or any(type(row[key]) is not bool for key in ("active_through_delivery", "text_matches"))
+                or any(type(row[key]) is not bool for key in IMPAIRMENT_FLAGS)
                 or any(not duration(row[key]) for key in ("text_ms", "file_ms"))
                 or any(not text_pattern(row[key], SHA256) for key in ("sent_sha256", "received_sha256"))
                 or any(not text_pattern(row[key], EVIDENCE) for key in ("network_evidence", "delivery_evidence"))):
             raise InputError("invalid SimpleX impairment or delivery measurement")
-        if not row["active_through_delivery"] or not all(row[key] for key in IMPAIRMENT_COUNTS):
+        state = paired_state(row["endpoint_states"])
+        ratchets[state] += 1
+        if not row["verified_connection"]:
+            counts["connection-failed"] += 1
+        elif require_pq and state != "active":
+            counts["pq-gap"] += 1
+        elif not row["approved_route_only"]:
+            counts["route-failed"] += 1
+        elif not row["active_through_delivery"] or not all(row[key] for key in IMPAIRMENT_COUNTS):
             counts["impairment-unobserved"] += 1
         elif not row["text_matches"] or row["sent_sha256"] != row["received_sha256"]:
             counts["delivery-failed"] += 1
@@ -245,7 +260,7 @@ def check_impairment(observed, approved):
             counts["late"] += 1
         else:
             counts["pass"] += 1
-    return counts | {"policy_matches": policy_matches,
+    return counts | {"policy_matches": policy_matches, "ratchets": ratchets,
                      "impairment_checks_pass": policy_matches and counts["pass"] == len(DIRECTIONS)}
 
 
@@ -281,11 +296,12 @@ def summarize(path, approval, profiles, pairs, groups, impairment):
         group = groups[site]["endpoints"]
         expected = {"first": group["owner"], "second": group["retained"]}
         count_ratchets(surfaces["private-group"], expected, profiles[site]["private-group"], totals["private-group"])
+    link = check_impairment(results["impairment"], impairment, profiles)
     return {
         "surfaces": totals,
         "correspondents": check_correspondents(results["correspondents"], pairs),
         "private_groups": check_group_access(results["private_groups"], groups),
-        "impairment": check_impairment(results["impairment"], impairment),
+        "impairment": link,
         "simplex_profile_checks_pass": all(not (counts["missing"] or counts["pq-gap"] or counts["connection-failed"])
-                                           for counts in totals.values()),
+                                           for counts in (*totals.values(), link)),
     }
