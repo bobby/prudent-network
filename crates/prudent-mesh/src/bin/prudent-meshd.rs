@@ -348,6 +348,12 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
+    /// Maximum age in milliseconds of a required status bucket, measured from signed issue time.
+    #[arg(long, value_name = "MS", value_parser = parse_enrollment_status_age)]
+    status_max_age_ms: Option<std::num::NonZeroU64>,
+    /// Host-only Site DID permitted to publish a presented federation link. Repeat for each issuer.
+    #[arg(long = "federation-publication-site", value_name = "DID")]
+    federation_publication_sites: Vec<String>,
     #[command(flatten)]
     recovery: RecoveryFingerprints,
 }
@@ -674,6 +680,15 @@ fn cmd_build_credential_presentation(
 }
 
 #[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
+fn parse_enrollment_status_age(value: &str) -> Result<std::num::NonZeroU64, &'static str> {
+    value
+        .parse::<std::num::NonZeroU64>()
+        .ok()
+        .filter(|age| age.get() <= prudent_core::status_list::MAX_BUCKET_VALIDITY_MS)
+        .ok_or("status age must be between 1 and 86400000 milliseconds")
+}
+
+#[cfg(all(feature = "nebula-enrollment", unix, not(madsim)))]
 fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), DaemonError> {
     let NebulaProjection {
         config,
@@ -684,6 +699,8 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         host_key_authorization,
         out,
         authority_time_socket,
+        status_max_age_ms,
+        federation_publication_sites,
         recovery,
     } = request;
     use prudent_admission::agents::{
@@ -692,11 +709,23 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
     };
     use prudent_core::{
         clock::{DecisionTimeSource, RegressionCheckedClock, SystemClock},
+        credentials::DidUri,
         identity::PubkeyThumbprint,
     };
-    use prudent_mesh::daemon::{nebula_reconcile, trust_anchors::verify_nebula_enrollment};
+    use prudent_mesh::daemon::{
+        nebula_reconcile,
+        trust_anchors::{verify_nebula_enrollment, WitnessedNebulaHost},
+    };
     use std::sync::Arc;
 
+    let invalid_site = || DaemonError::NebulaEnrollment("invalid federation publication Site");
+    if federation_publication_sites.len() > prudent_admission::discovery::MAX_DISCOVERY_FETCHES {
+        return Err(invalid_site());
+    }
+    let sites = federation_publication_sites
+        .into_iter()
+        .map(|site| DidUri::new(site).map_err(|_| invalid_site()))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut device = [0u8; 32];
     hex::decode_to_slice(&witnessed_device, &mut device).map_err(|_| {
         DaemonError::NebulaEnrollment("expected a full hexadecimal device thumbprint")
@@ -720,18 +749,20 @@ fn cmd_project_nebula_enrollment(request: NebulaProjection) -> Result<(), Daemon
         ));
     }
     let config = validate_config(&config)?;
-    let verified = runtime.block_on(verify_nebula_enrollment(
+    let authorization = nebula_host_key::read_authorization(&host_key_authorization)?;
+    let (verified, host_key) = runtime.block_on(verify_nebula_enrollment(
         config.clone(),
         presentation,
-        PubkeyThumbprint(device),
+        WitnessedNebulaHost {
+            device: PubkeyThumbprint(device),
+            deployment,
+            authorization,
+        },
         clock,
         recovery.expected(),
+        &sites,
+        status_max_age_ms,
     ))?;
-    let host_key = nebula_host_key::verify(
-        &host_key_authorization,
-        &deployment,
-        &verified.claim.subject_keys,
-    )?;
     let now = verified
         .check_interval()
         .map_err(|_| DaemonError::NebulaEnrollment("admission expired before projection"))?;

@@ -82,7 +82,7 @@ pub use status_history::{
     RetainedStatusSummary, StatusHistory, StatusHistoryError, StatusHistoryId,
 };
 #[cfg(not(madsim))]
-pub use status_https::{HttpsStatusProvider, StatusRefreshSummary};
+pub use status_https::{HttpsStatusProvider, ObservedStatusBuckets, StatusRefreshSummary};
 
 pub use admission_snapshot::{
     build_file_status_provider, AdmissionSnapshot, AdmissionSnapshotError, SnapshotBucket,

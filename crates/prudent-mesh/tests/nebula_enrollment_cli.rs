@@ -74,7 +74,15 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         command
     };
     let now = SystemClock.now_ms() - 1_000;
-    let status_deadline = now + 180_000;
+    // Keep the live certificates valid through observer setup and withdrawal
+    // on a loaded host, so certificate expiry cannot explain traffic denial.
+    let status_deadline = now + if online { 600_000 } else { 180_000 };
+    let online_status_max_age = 480_000;
+    let projection_deadline = if online {
+        now + online_status_max_age
+    } else {
+        status_deadline
+    };
     fs::write(
         root.join("root.cbor"),
         SiteRootPubkey::new(issuer.clone(), (&issuer_keys).into()).encode(),
@@ -146,6 +154,13 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         let mut member_note = signed_note::Note::new(member_note_body.as_bytes(), &[]).unwrap();
         member_note.add_sigs(&[&signer]).unwrap();
         fs::write(root.join("member-checkpoint.note"), member_note.to_bytes()).unwrap();
+        CheckpointHistory::initialize(
+            &root.join("older-checkpoint.sqlite"),
+            &pin,
+            &member_note.to_bytes(),
+            now / 1000,
+        )
+        .unwrap();
     }
     CheckpointHistory::initialize(
         &root.join("checkpoint.sqlite"),
@@ -234,6 +249,11 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     };
     write_status(1, now, 0);
     if let Some(source) = &https {
+        fs::write(
+            root.join("status-max-age-ms"),
+            online_status_max_age.to_string(),
+        )
+        .unwrap();
         fs::copy(
             source.directory.join("status.cose"),
             root.join("initial-status.cose"),
@@ -296,43 +316,60 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .success());
     assert!(!rejected_auth.exists());
 
-    let projection_command =
-        |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
-            let mut command = mesh_command();
+    let projection_command = |candidate_config: &Path,
+                              device,
+                              deployment_id: &str,
+                              retained: &Path,
+                              proof: &Path,
+                              manifest_path: &Path| {
+        let mut command = mesh_command();
+        command
+            .args(["project-nebula-enrollment", "--config"])
+            .arg(candidate_config)
+            .arg("--presentation")
+            .arg(&presentation)
+            .arg("--witnessed-device")
+            .arg(hex::encode(device))
+            .args(["--deployment", deployment_id])
+            .arg("--withdrawal-record")
+            .arg(retained)
+            .arg("--host-key-authorization")
+            .arg(proof)
+            .arg("--out")
+            .arg(manifest_path);
+        if online {
             command
-                .args(["project-nebula-enrollment", "--config"])
-                .arg(&config)
-                .arg("--presentation")
-                .arg(&presentation)
-                .arg("--witnessed-device")
-                .arg(hex::encode(device))
-                .args(["--deployment", deployment_id])
-                .arg("--withdrawal-record")
-                .arg(retained)
-                .arg("--host-key-authorization")
-                .arg(proof)
-                .arg("--out")
-                .arg(manifest_path);
-            command
-        };
+                .arg("--status-max-age-ms")
+                .arg(online_status_max_age.to_string());
+        }
+        command
+    };
     let project =
         |device, deployment_id: &str, retained: &Path, proof: &Path, manifest_path: &Path| {
-            projection_command(device, deployment_id, retained, proof, manifest_path)
-                .output()
-                .unwrap()
+            projection_command(
+                &config,
+                device,
+                deployment_id,
+                retained,
+                proof,
+                manifest_path,
+            )
+            .output()
+            .unwrap()
         };
     let invoke = |device| project(device, &deployment, &record, &host_authorization, &output);
-    let history_fingerprint = |operation| {
+    let fingerprint_at = |operation, candidate_config: &Path| {
         let digest = checked(
             mesh_command()
                 .arg(operation)
                 .arg("--config")
-                .arg(&config)
+                .arg(candidate_config)
                 .output()
                 .unwrap(),
         );
         String::from_utf8(digest).unwrap().trim().to_owned()
     };
+    let history_fingerprint = |operation| fingerprint_at(operation, &config);
     let older_status = history_fingerprint("status-history-fingerprint");
     let mut other_device = member_keys.thumbprint().0;
     other_device[31] ^= 1;
@@ -342,6 +379,52 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         String::from_utf8_lossy(&mismatch.stderr).contains("does not match the witnessed device")
     );
 
+    let requests_before = https.as_ref().map(HttpsAuthority::request_log);
+    for sites in [
+        &["did:web:example.test:alternate"][..],
+        &["did:web:example.test", "did:web:example.test"][..],
+    ] {
+        let mut command = projection_command(
+            &config,
+            member_keys.thumbprint().0,
+            &deployment,
+            &record,
+            &host_authorization,
+            &output,
+        );
+        for site in sites {
+            command.args(["--federation-publication-site", site]);
+        }
+        let rejected = command.output().unwrap();
+        assert!(!rejected.status.success() && !output.exists() && !record.exists());
+        let failure = String::from_utf8_lossy(&rejected.stderr);
+        assert!(failure.contains("invalid federation publication configuration"));
+        assert!(!failure.contains("example.test"));
+    }
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before
+    );
+
+    let original_presentation = fs::read(&presentation).unwrap();
+    let mut wrong_signature =
+        prudent_mesh::trust::VcPresentation::decode(&original_presentation).unwrap();
+    let mut wrong_member = logged.clone();
+    wrong_member.envelope.signature.ed25519[0] ^= 1;
+    wrong_signature.vc_cbor = wrong_member.encode().unwrap();
+    fs::write(&presentation, wrong_signature.encode().unwrap()).unwrap();
+    let unauthenticated = invoke(member_keys.thumbprint().0);
+    assert!(!unauthenticated.status.success() && !output.exists() && !record.exists());
+    assert!(
+        String::from_utf8_lossy(&unauthenticated.stderr).contains("membership was not authorized")
+    );
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before,
+        "a matching device and host key do not allow an unauthenticated membership to trigger refresh"
+    );
+    fs::write(&presentation, original_presentation).unwrap();
+
     if let Some(source) = &https {
         for (flag, expected_request) in [
             ("checkpoint-offline", "/log/checkpoint 503"),
@@ -349,12 +432,23 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         ] {
             let path = source.directory.join(flag);
             fs::write(&path, []).unwrap();
+            if flag == "checkpoint-offline" {
+                write_status(0, now, 0);
+            }
             let unavailable = invoke(member_keys.thumbprint().0);
             assert!(!unavailable.status.success() && !output.exists() && !record.exists());
             assert!(source
                 .request_log()
                 .lines()
                 .any(|line| line == expected_request));
+            if flag == "checkpoint-offline" {
+                assert_ne!(
+                    history_fingerprint("status-history-fingerprint"),
+                    older_status
+                );
+                fs::copy(root.join("status.sqlite"), root.join("older-status.sqlite")).unwrap();
+                write_status(1, now, 0);
+            }
             fs::remove_file(path).unwrap();
         }
     }
@@ -365,6 +459,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         let timed_out = root.join("timed-manifest.yaml");
         let run_with_time = || {
             projection_command(
+                &config,
                 member_keys.thumbprint().0,
                 &deployment,
                 &record,
@@ -381,6 +476,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         assert!(
             String::from_utf8_lossy(&rejected.stderr).contains("private, absolute operator socket")
         );
+        // Prior point-clock checks recorded a durable observation floor.
+        // Let the next synthetic interval's lower bound reach that floor.
+        sleep(Duration::from_millis(SYNTHETIC_TIME_HALF_WIDTH_MS + 50));
         let operator = synthetic_time_endpoint(&socket, 0);
         checked(run_with_time());
         operator.join().unwrap();
@@ -388,6 +486,35 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             serde_json::from_slice(&fs::read(timed_out).unwrap()).unwrap();
         let expiry = timed["not_after_ms"].as_u64().unwrap();
         assert!((status_deadline - 999..=status_deadline).contains(&expiry));
+    }
+
+    if !online {
+        let capped_record = records.join("capped.json");
+        let capped_manifest = root.join("capped-manifest.json");
+        let project_with_age = |age: &str| {
+            projection_command(
+                &config,
+                member_keys.thumbprint().0,
+                &deployment,
+                &capped_record,
+                &host_authorization,
+                &capped_manifest,
+            )
+            .args(["--status-max-age-ms", age])
+            .output()
+            .unwrap()
+        };
+        for age in ["0", "86400001", "1"] {
+            let rejected = project_with_age(age);
+            assert!(!rejected.status.success());
+            assert!(!capped_record.exists() && !capped_manifest.exists());
+        }
+        checked(project_with_age("90000"));
+        let capped: serde_json::Value =
+            serde_json::from_slice(&fs::read(&capped_manifest).unwrap()).unwrap();
+        let deadline = capped["not_after_ms"].as_u64().unwrap();
+        assert!((now + 90_000 - 999..=now + 90_000).contains(&deadline));
+        fs::remove_file(capped_record).unwrap();
     }
 
     let result = invoke(member_keys.thumbprint().0);
@@ -418,8 +545,9 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert_ne!(older_status, approved_status);
     let recovery_record = records.join("recovery.json");
     let recovery_manifest = root.join("recovery-manifest.yaml");
-    let project_after_restore = |status: &str, checkpoint: &str| {
+    let project_after_restore = |candidate_config: &Path, status: &str, checkpoint: &str| {
         projection_command(
+            candidate_config,
             member_keys.thumbprint().0,
             &deployment,
             &recovery_record,
@@ -435,15 +563,52 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         .output()
         .unwrap()
     };
-    let earlier_status = project_after_restore(&older_status, &approved_checkpoint);
+    let earlier_status = project_after_restore(&config, &older_status, &approved_checkpoint);
     assert!(!earlier_status.status.success());
     assert!(String::from_utf8_lossy(&earlier_status.stderr).contains("status history differs"));
-    let incorrect_checkpoint = project_after_restore(&approved_status, &"00".repeat(32));
+    let incorrect_checkpoint = project_after_restore(&config, &approved_status, &"00".repeat(32));
     assert!(!incorrect_checkpoint.status.success());
     assert!(String::from_utf8_lossy(&incorrect_checkpoint.stderr)
         .contains("checkpoint history differs"));
     assert!(!recovery_record.exists() && !recovery_manifest.exists());
+    if let Some(source) = &https {
+        let current_config = fs::read_to_string(&config).unwrap();
+        let restored_config = root.join("restore-candidate.toml");
+        let requests = source.request_log();
+        for (store, command, approved, error) in [
+            (
+                "status",
+                "status-history-fingerprint",
+                &approved_status,
+                "status history differs",
+            ),
+            (
+                "checkpoint",
+                "checkpoint-history-fingerprint",
+                &approved_checkpoint,
+                "checkpoint history differs",
+            ),
+        ] {
+            let older = current_config.replace(
+                &format!("/{store}.sqlite"),
+                &format!("/older-{store}.sqlite"),
+            );
+            fs::write(&restored_config, older).unwrap();
+            // The candidate is a readable authentic image under the current
+            // pins. It must still fail the independently retained comparison.
+            let old = fingerprint_at(command, &restored_config);
+            assert_ne!(&old, approved);
+            let rejected =
+                project_after_restore(&restored_config, &approved_status, &approved_checkpoint);
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains(error));
+            assert!(!recovery_record.exists() && !recovery_manifest.exists());
+            assert_eq!(source.request_log(), requests);
+            assert_eq!(fingerprint_at(command, &restored_config), old);
+        }
+    }
     checked(project_after_restore(
+        &config,
         &approved_status,
         &approved_checkpoint,
     ));
@@ -498,6 +663,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let other_record = root.join("other-record.json");
     let other_deployment = "22".repeat(32);
     let device = member_keys.thumbprint().0;
+    let requests_before = https.as_ref().map(HttpsAuthority::request_log);
     let wrong_deployment = project(
         device,
         &other_deployment,
@@ -508,6 +674,26 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     assert!(!wrong_deployment.status.success() && !other_out.exists() && !other_record.exists());
     assert!(
         String::from_utf8_lossy(&wrong_deployment.stderr).contains("host key is not authorized")
+    );
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before,
+        "a host key proof for a different deployment must be rejected before authority refresh"
+    );
+    let malformed_authorization = root.join("malformed-host-authorization.cbor");
+    fs::write(&malformed_authorization, b"invalid host authorization").unwrap();
+    let malformed = project(
+        device,
+        &deployment,
+        &other_record,
+        &malformed_authorization,
+        &other_out,
+    );
+    assert!(!malformed.status.success() && !other_out.exists() && !other_record.exists());
+    assert!(String::from_utf8_lossy(&malformed.stderr).contains("host key is not authorized"));
+    assert_eq!(
+        https.as_ref().map(HttpsAuthority::request_log),
+        requests_before
     );
     let other_host = root.join("other-host.pub");
     let (other_keys, _) = derive_keyset_from_seed([0x58; 32]);
@@ -538,7 +724,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
         hex::encode(claim.subject_keys.x25519)
     );
     let deadline = manifest["not_after_ms"].as_u64().unwrap();
-    assert!((status_deadline - 999..=status_deadline).contains(&deadline));
+    assert!((projection_deadline - 999..=projection_deadline).contains(&deadline));
     assert_eq!(
         fs::metadata(&output).unwrap().permissions().mode() & 0o777,
         0o600
@@ -612,7 +798,7 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     }
 
     let confirm = || {
-        let original_catalogue = if online {
+        let original_catalogue = if let Some(source) = &https {
             let bytes = fs::read(&catalogue).unwrap();
             write_partial_catalogue(&catalogue, &bytes);
             let offered = root.join("blocked-manifest.yaml");
@@ -630,9 +816,60 @@ fn exercise_enrollment(with_upstream_signer: bool) {
                 url: sibling.bucket_url.clone(),
                 envelope_bytes: encode_status(&sibling),
             };
+            seed.buckets.push(sibling.clone());
+            fs::write(&catalogue, seed.encode()).unwrap();
+            let unrelated_out = root.join("isolated-bucket-manifest.yaml");
+            let unrelated_record = root.join("isolated-bucket-withdrawal.json");
+            let before = source.request_log().len();
+            checked(project(
+                device,
+                &deployment,
+                &unrelated_record,
+                &host_authorization,
+                &unrelated_out,
+            ));
+            assert!(unrelated_record.exists() && unrelated_out.exists());
+            let requests = source.request_log();
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/0.cbor 200"));
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/1.cbor 503"));
+
+            let served = source.directory.join("sibling-status.cose");
+            let primary = source.directory.join("status.cose");
+            let offline = source.directory.join("held-status.cose");
+            fs::write(&served, &sibling.envelope_bytes).unwrap();
+            fs::rename(&primary, &offline).unwrap();
+            let required_out = root.join("required-bucket-offline.yaml");
+            let required_record = root.join("required-bucket-offline.json");
+            let before = source.request_log().len();
+            let refused = project(
+                device,
+                &deployment,
+                &required_record,
+                &host_authorization,
+                &required_out,
+            );
+            assert!(
+                !refused.status.success() && !required_out.exists() && !required_record.exists()
+            );
+            assert!(String::from_utf8_lossy(&refused.stderr)
+                .contains("live status refresh did not cover enrollment authority"));
+            let requests = source.request_log();
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/0.cbor 503"));
+            assert!(requests[before..]
+                .lines()
+                .any(|line| line == "/status/1.cbor 200"));
+            assert!(!requests[before..].contains("/log/"));
+            fs::rename(offline, primary).unwrap();
+            fs::remove_file(served).unwrap();
+
             partial.buckets.push(sibling.clone());
             fs::write(&catalogue, partial.encode()).unwrap();
-            seed.buckets.push(sibling.clone());
             Some((bytes, seed, sibling))
         } else {
             None
@@ -822,6 +1059,9 @@ impl Drop for HttpsAuthority {
 const SIGNER_TIME_MAX_WIDTH_MS: u64 = if cfg!(target_os = "linux") { 1_000 } else { 0 };
 
 #[cfg(target_os = "linux")]
+const SYNTHETIC_TIME_HALF_WIDTH_MS: u64 = 250;
+
+#[cfg(target_os = "linux")]
 fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::JoinHandle<()> {
     use std::{io::Read, num::NonZeroU64, os::unix::net::UnixListener};
 
@@ -847,7 +1087,11 @@ fn synthetic_time_endpoint(path: &Path, utc_offset_ms: i64) -> std::thread::Join
             .checked_add_signed(utc_offset_ms)
             .unwrap();
         let anchor = LocalTimeObservation::from_anchor(RoughtimeAnchor {
-            received: TimeInterval::new(utc - 250, utc + 250).unwrap(),
+            received: TimeInterval::new(
+                utc - SYNTHETIC_TIME_HALF_WIDTH_MS,
+                utc + SYNTHETIC_TIME_HALF_WIDTH_MS,
+            )
+            .unwrap(),
             received_at_ms: at,
             oldest_at_ms: at,
             policy: HoldoverPolicy {

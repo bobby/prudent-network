@@ -156,7 +156,26 @@ fn publish_status(
     bits: u8,
     frozen: bool,
 ) {
-    let issued_at = SystemClock.now_ms();
+    publish_status_at(
+        path,
+        issuer,
+        key,
+        generation,
+        bits,
+        frozen,
+        SystemClock.now_ms(),
+    );
+}
+
+fn publish_status_at(
+    path: &Path,
+    issuer: &DidUri,
+    key: &ed25519_dalek::SigningKey,
+    generation: u64,
+    bits: u8,
+    frozen: bool,
+    issued_at: u64,
+) {
     let envelope = sign_status(STATUS_URL, issuer, key, generation, bits, frozen, issued_at);
     let snapshot = AdmissionSnapshot {
         version: ADMISSION_SNAPSHOT_VERSION,
@@ -346,6 +365,7 @@ member_validity_hours = 24
 status_url = "https://site.example/status/0.cbor"
 status_bucket = 0
 status_capacity = 8
+status_max_age_ms = 180000
 status_snapshot = "{root}/status.cbor"
 status_history = "{root}/status.sqlite"
 status_history_id = "{history_id}"
@@ -453,6 +473,26 @@ log_verifier_key = "{key}"
     let rejected = run_offer(root, &device_hex, 8, "out-of-range.json");
     assert!(!rejected.status.success());
     assert!(!root.join("private/out-of-range.json").exists());
+    publish_status_at(
+        &status_path,
+        &did,
+        &issuer_keys.ed25519,
+        0,
+        0b0010_0000,
+        false,
+        SystemClock.now_ms() - 240_000,
+    );
+    let aged_offer = run_offer(root, &device_hex, 3, "aged-status.json");
+    assert!(!aged_offer.status.success());
+    assert!(String::from_utf8_lossy(&aged_offer.stderr).contains("HTTP 503"));
+    assert!(!root.join("private/aged-status.json").exists());
+    let aged = inspect();
+    assert_eq!(
+        aged["generation"], 0,
+        "the old status authenticated successfully"
+    );
+    assert!(aged["valid_until_ms"].as_u64().unwrap() > SystemClock.now_ms());
+    fs::write(&status_path, &initial_snapshot).expect("restore fresh signed status");
     let revoked_offer = run_offer(root, &device_hex, 2, "revoked.json");
     assert!(!revoked_offer.status.success());
     assert!(String::from_utf8_lossy(&revoked_offer.stderr).contains("HTTP 409"));
@@ -1058,6 +1098,9 @@ log_verifier_key = "{log_pin}"
         );
     }
 
+    // The authenticated clock can place the earliest possible time more
+    // than one second before the wall sample. Leave room below that bound.
+    let issued_at = SystemClock.now_ms() - if use_authenticated_time { 3_000 } else { 0 };
     *body.lock().expect("fixture response") = Some(sign_status(
         &status_url,
         &issuer,
@@ -1065,9 +1108,12 @@ log_verifier_key = "{log_pin}"
         1,
         0b0001_0000, // Slot 3, with bit 0 at the most significant position.
         false,
-        SystemClock.now_ms(),
+        issued_at,
     ));
-    let offer = tokio::time::timeout(Duration::from_secs(20), async {
+    // An authenticated-time refresh can race a status observation. Allow
+    // two scheduled attempts after the cold start, which has no trusted time.
+    let refresh_wait = if use_authenticated_time { 35 } else { 20 };
+    let offer = tokio::time::timeout(Duration::from_secs(refresh_wait), async {
         loop {
             let response = submit(1).await.expect("offer after refresh");
             if response.status() == StatusCode::OK {
@@ -1079,7 +1125,18 @@ log_verifier_key = "{log_pin}"
         }
     })
     .await
-    .expect("background refresh enables the unused slot");
+    .unwrap_or_else(|_| {
+        let retained = Command::new(BIN)
+            .args(["status-history-inspect", "--config"])
+            .arg(root.join("config.toml"))
+            .output()
+            .expect("inspect synthetic status history");
+        panic!(
+            "background refresh did not enable the unused slot after {} requests, retained status {}",
+            requests.load(Ordering::SeqCst),
+            String::from_utf8_lossy(&retained.stdout).trim(),
+        );
+    });
     assert_eq!(
         submit(3).await.expect("revoked slot").status(),
         StatusCode::CONFLICT

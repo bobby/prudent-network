@@ -98,6 +98,12 @@ pub enum DiscoveryError {
     #[error("federation publication cache is unavailable")]
     PublicationCacheUnavailable,
 
+    #[error("configure a bounded set of distinct host-only federation Site DIDs")]
+    BundleSitesInvalid,
+
+    #[error("could not initialize the Site publication resolver")]
+    BundleResolverSetup(#[source] ResolverError),
+
     /// The operator did not provision this Site for direct discovery.
     #[error("Site {did} is not configured for X-Site HTTPS discovery")]
     BundleSiteUnconfigured { did: DidUri },
