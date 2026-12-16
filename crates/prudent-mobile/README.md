@@ -82,7 +82,7 @@ Enable `wallet-https` in both the host library used for binding generation and
 the target library. Use the generated `EnrollmentWallet` on a worker thread.
 Its `EnrollmentSite` configuration comes from the signed app build. It carries
 the approved issuer URL and TLS root, Site DID and root keys, required
-capability, signed status catalogue with its TLS root, and independent
+capability, status age limit, signed status catalogue with its TLS root, and independent
 checkpoint log pin, HTTPS tiles prefix and TLS root. Credential offers select
 none of those inputs.
 
@@ -93,7 +93,18 @@ The configuration carries the status history's full store ID. Provision the
 checkpoint database with the actual observation time of its signed note. A
 missing, damaged, or mismatched history fails closed. Keep the histories across
 updates and normal restarts. The app uses the device clock and checks it
-against retained observation times.
+against retained observation times. This check cannot establish an
+independent source of trusted time.
+
+Set `status_max_age_ms` in the signed profile to the pilot's approved
+`retained_authority_max_age_ms`. Both apps show it next to the deployment
+ID. Verify both values before creating an identity. The verifier measures
+age from the signed bucket issue time. At the age limit or signed expiry,
+whichever comes first, an unchanged clear bucket cannot establish current
+membership. This applies both to pending enrollment and to later membership
+checks, including after restart. Wait for a fresh signed publication and
+retry. Offline export still checks only the saved binding. Rebuild older
+profiles and both native bindings together before installing the update.
 
 Call `redeemOffer` with the opened device signer and the witnessed offer.
 Retain the opaque returned object while calling `verifyPending`. On a refresh

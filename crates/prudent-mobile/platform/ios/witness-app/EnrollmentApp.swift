@@ -29,6 +29,7 @@ private struct EnrollmentView: View {
                 if !model.deployment.isEmpty {
                     Section("Approved deployment") {
                         Text(model.deployment.hexString).monospaced().textSelection(.enabled)
+                        Text("Maximum status age: \(String(model.statusMaxAgeMs)) ms")
                     }
                 }
                 Section("Device identity") {
@@ -124,6 +125,7 @@ private final class EnrollmentModel: ObservableObject {
     enum Input { case offer, nebula }
 
     @Published private(set) var deployment = Data()
+    @Published private(set) var statusMaxAgeMs: UInt64 = 0
     @Published private(set) var identity: String?
     @Published private(set) var status = "Open your existing identity or create one with your witness present."
     @Published private(set) var busy = false
@@ -148,6 +150,7 @@ private final class EnrollmentModel: ObservableObject {
             let profile = try WalletProfile()
             self.profile = profile
             self.deployment = profile.deployment.bytes
+            self.statusMaxAgeMs = profile.statusMaxAgeMs
         } catch {
             profile = nil
             status = "The approved Site profile could not be loaded. Contact your Site operator."

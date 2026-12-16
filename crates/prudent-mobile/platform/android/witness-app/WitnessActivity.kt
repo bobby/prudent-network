@@ -62,7 +62,7 @@ class WitnessActivity : Activity() {
             return
         }
         content.addView(TextView(this).apply {
-            text = "Approved deployment\n${profile.deployment.hex}"
+            text = "Approved deployment\n${profile.deployment.hex}\nMaximum status age: ${profile.statusMaxAgeMs} ms"
             setTextIsSelectable(true)
         })
         identity = TextView(this).apply { setTextIsSelectable(true) }

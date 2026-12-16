@@ -7,7 +7,7 @@ import sys
 
 PROFILE_ENTRIES = {
     "issuer_did", "issuer_url", "required_capability", "status_history_id",
-    "log_origin", "log_verifier_key", "log_tiles_url",
+    "log_origin", "log_verifier_key", "log_tiles_url", "status_max_age_ms",
 }
 KEY_SIZES = {
     "site-ed25519.pub": 32,
@@ -52,6 +52,9 @@ def copy_profile(deployment, source, output):
             metadata = json.loads(data.decode(), object_pairs_hook=unique_entries)
             if not isinstance(metadata, dict) or set(metadata) != PROFILE_ENTRIES:
                 raise ValueError("wallet profile has unexpected or missing JSON fields")
+            age = metadata.pop("status_max_age_ms")
+            if type(age) is not int or not 1 <= age <= 86_400_000:
+                raise ValueError("status_max_age_ms must be an integer from 1 to 86400000")
             if any(not isinstance(value, str) or not value for value in metadata.values()):
                 raise ValueError("wallet profile fields must be nonempty strings")
             if not re.fullmatch(r"[0-9a-f]{64}", metadata["status_history_id"]):

@@ -31,6 +31,7 @@ mod local_tls;
 use local_tls::LocalTls;
 
 const DEPLOYMENT: [u8; 32] = [0x21; 32];
+const STATUS_AGE_MS: u64 = 30_000;
 const NOW: u64 = 1_750_000_000_000;
 const ORIGIN: &str = "log.example/mobile-wallet-test";
 
@@ -158,10 +159,24 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     let mut revoked_bits =
         flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     revoked_bits.write_all(&[0x40]).unwrap();
-    let revoked_status = StatusListBucket {
+    let refreshed_status = StatusListBucket {
         generation: 1,
-        bitstring: revoked_bits.finish().unwrap(),
+        issued_at: NOW + STATUS_AGE_MS,
         ..status
+    };
+    let refreshed_wire = Ed25519Envelope::sign(
+        refreshed_status.encode_payload(),
+        CosePurpose::StatusBucket,
+        &status_signing_key,
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let refreshed = Arc::new(AtomicBool::new(false));
+    let revoked_status = StatusListBucket {
+        generation: 2,
+        bitstring: revoked_bits.finish().unwrap(),
+        ..refreshed_status
     };
     let revoked_wire = Ed25519Envelope::sign(
         revoked_status.encode_payload(),
@@ -199,12 +214,15 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
             get({
                 let available = status_available.clone();
                 let revoked = revoked.clone();
+                let refreshed = refreshed.clone();
                 let requests = status_requests.clone();
                 move || {
                     requests.fetch_add(1, Ordering::SeqCst);
                     let ready = available.load(Ordering::SeqCst);
                     let bytes = if revoked.load(Ordering::SeqCst) {
                         revoked_wire.clone()
+                    } else if refreshed.load(Ordering::SeqCst) {
+                        refreshed_wire.clone()
                     } else {
                         status_wire.clone()
                     };
@@ -275,6 +293,7 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
                 status_catalogue: catalogue.encode(),
                 status_tls_root_der: root_der.clone(),
                 status_history_id: status_id.to_vec(),
+                status_max_age_ms: STATUS_AGE_MS,
                 log_origin: ORIGIN.into(),
                 log_verifier_key: verifier_key.clone(),
                 log_tiles_url: format!("https://{address}/log/"),
@@ -612,6 +631,30 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
     wallet
         .recheck_membership(wallet_signer.clone(), verified.clone())
         .unwrap();
+    // The signed publication is valid for another 30 seconds, but this
+    // Site requires more recent evidence. HTTPS success cannot renew it.
+    clock.set(NOW + STATUS_AGE_MS - 1);
+    wallet
+        .recheck_membership(wallet_signer.clone(), verified.clone())
+        .unwrap();
+    clock.set(NOW + STATUS_AGE_MS);
+    let reads = status_requests.load(Ordering::SeqCst);
+    assert!(matches!(
+        wallet.recheck_membership(wallet_signer.clone(), verified.clone()),
+        Err(EnrollmentWalletError::Verification)
+    ));
+    drop(wallet);
+    let wallet = open_wallet(DEPLOYMENT);
+    let pending = wallet
+        .restore_pending(wallet_signer.clone(), verified.clone())
+        .unwrap();
+    assert!(matches!(
+        wallet.verify_pending(pending.clone()),
+        Err(EnrollmentWalletError::Verification)
+    ));
+    assert_eq!(status_requests.load(Ordering::SeqCst), reads + 2);
+    refreshed.store(true, Ordering::SeqCst);
+    assert_eq!(wallet.verify_pending(pending).unwrap(), verified);
     revoked.store(true, Ordering::SeqCst);
     assert!(matches!(
         wallet.recheck_membership(wallet_signer.clone(), verified.clone()),

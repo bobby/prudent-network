@@ -81,6 +81,7 @@ jobs:
           export KOTLIN_HOME="$RUNNER_TEMP/kotlinc"
           export JNA_ANDROID_AAR="$RUNNER_TEMP/jna.aar"
           if [[ "$APP" == witness-app ]]; then
+            python3 -B crates/prudent-mobile/platform/test_pack_profile.py
             python3 -B crates/prudent-mobile/platform/packaging-fixture.py "$RUNNER_TEMP/android-build-fixture"
             export PRUDENT_ANDROID_WALLET_PROFILE="$RUNNER_TEMP/android-build-fixture"
             export PRUDENT_ANDROID_DEPLOYMENT=2222222222222222222222222222222222222222222222222222222222222222

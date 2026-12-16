@@ -34,8 +34,10 @@ devices and signing material through the Site's authorized Apple account.
 
 Install `PrudentEnrollment.app` through the simulator tools or install the
 provisioned build on an iPhone through Xcode's Devices and Simulators window.
-Compare the app's displayed deployment ID with the operator record before
-enrollment.
+Set `status_max_age_ms` in the shared profile to the approved
+`retained_authority_max_age_ms`. Compare the app's displayed deployment ID
+and **Maximum status age** with the operator record before enrollment and
+after restart.
 
 The hosted iOS workflow links a synthetic arm64 build against the iPhoneOS
 SDK and checks its Mach-O platform. To reproduce that check on macOS with a

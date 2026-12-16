@@ -13,6 +13,7 @@ def write_fixture(directory):
         "issuer_did": "did:web:pilot.example",
         "issuer_url": "https://pilot.example/enroll/",
         "required_capability": "mesh.peer",
+        "status_max_age_ms": 30000,
         "status_history_id": "11" * 32,
         "log_origin": "log.example/pilot",
         "log_verifier_key": "packaging-fixture",

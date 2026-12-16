@@ -19,6 +19,8 @@ internal class WalletProfile(context: Context) {
     private val assets = context.applicationContext.assets
     private val directory = context.noBackupFilesDir.toPath()
     val deployment = assets.open("deployment-id").use { EnrollmentDeployment(it.readBounded(32)) }
+    private val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
+    val statusMaxAgeMs = (metadata.get("status_max_age_ms") as Int).also { require(it in 1..86_400_000) }
     private val state = directory.resolve(deployment.walletDirectoryName)
     private val credentials = WalletCredentialFiles(state)
 
@@ -106,7 +108,6 @@ internal class WalletProfile(context: Context) {
     }
 
     private fun site(): EnrollmentSite {
-        val metadata = JSONObject(asset("site.json", 8192).decodeToString(throwOnInvalidSequence = true))
         val historyId = metadata.getString("status_history_id")
         require(historyId.matches(Regex("[0-9a-f]{64}")))
         return EnrollmentSite(
@@ -124,6 +125,7 @@ internal class WalletProfile(context: Context) {
             statusCatalogue = asset("status-catalogue.cbor", 8 * 1024 * 1024),
             statusTlsRootDer = asset("status-tls-root.der", MAX_ROOT_BYTES),
             statusHistoryId = ByteArray(32) { index -> historyId.substring(index * 2, index * 2 + 2).toInt(16).toByte() },
+            statusMaxAgeMs = statusMaxAgeMs.toULong(),
             logOrigin = metadata.getString("log_origin"),
             logVerifierKey = metadata.getString("log_verifier_key"),
             logTilesUrl = metadata.getString("log_tiles_url"),

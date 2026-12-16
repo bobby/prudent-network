@@ -39,7 +39,7 @@ private keys, witness offers, PINs, and member credentials outside the profile.
 
 | File | Contents |
 | --- | --- |
-| `site.json` | The seven string fields shown below. Replace each example with the approved Site value. |
+| `site.json` | Seven strings and the integer status age shown below. Replace each example with the approved Site value. |
 | `site-ed25519.pub`, `site-mldsa.pub`, `site-x25519.pub`, `site-mlkem.pub` | Raw byte strings from the approved Site root public key artifact, in the matching algorithm files. |
 | `issuer-tls-root.der`, `status-tls-root.der`, `log-tls-root.der` | One approved DER root certificate for each HTTPS service. |
 | `status-catalogue.cbor` | Signed bucket catalogue from the configured Site. Its log ID must match the independent log pin. |
@@ -51,12 +51,18 @@ private keys, witness offers, PINs, and member credentials outside the profile.
   "issuer_did": "did:web:site.example",
   "issuer_url": "https://site.example/enroll/",
   "required_capability": "mesh.peer",
+  "status_max_age_ms": 30000,
   "status_history_id": "<64 lowercase hexadecimal characters>",
   "log_origin": "log.example/pilot",
   "log_verifier_key": "<approved C2SP verifier key>",
   "log_tiles_url": "https://log.example/pilot/"
 }
 ```
+
+Set `status_max_age_ms` to the jointly approved `retained_authority_max_age_ms`
+as an integer from 1 to 86,400,000. The example is illustrative. Missing
+values stop packaging. Check **Maximum status age** on the installed app
+against the approval before enrollment and after restart.
 
 Follow the [history initialization procedure](../../../../../docs/status-history.md)
 and close both databases before packaging. The app checks the bundled histories

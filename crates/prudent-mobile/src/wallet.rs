@@ -1,6 +1,6 @@
 //! The mobile wallet admits a credential through the normal Site verifier.
 
-use std::{path::Path, sync::Arc};
+use std::{num::NonZeroU64, path::Path, sync::Arc};
 
 use ed25519_dalek::VerifyingKey;
 use prudent_admission::{
@@ -26,7 +26,7 @@ use prudent_core::{
         DeviceApprovalAction, DidUri, MemberCredentialDigest, MemberVC,
     },
     identity::{KeySetBytes, PubkeyThumbprint},
-    status_list::MAX_BUCKET_SIZE,
+    status_list::{MAX_BUCKET_SIZE, MAX_BUCKET_VALIDITY_MS},
     transparency::LoggedEnvelope44,
 };
 use thiserror::Error;
@@ -51,6 +51,8 @@ pub struct EnrollmentSite {
     pub status_catalogue: Vec<u8>,
     pub status_tls_root_der: Vec<u8>,
     pub status_history_id: Vec<u8>,
+    /// Approved maximum age from the signed status issue time.
+    pub status_max_age_ms: u64,
     pub log_origin: String,
     pub log_verifier_key: String,
     pub log_tiles_url: String,
@@ -121,6 +123,7 @@ pub struct EnrollmentWallet {
     issuer: DidUri,
     wallet: WalletHttps,
     status: Arc<HttpsStatusProvider>,
+    status_max_age_ms: NonZeroU64,
     checkpoints: CheckpointTileSource,
     trusted_root: TrustedRoot,
     log_id: LogId,
@@ -314,7 +317,8 @@ impl EnrollmentWallet {
                 checkpoint,
                 self.log_id,
             )
-            .with_admission_audience(self.audience);
+            .with_admission_audience(self.audience)
+            .with_status_max_age(self.status_max_age_ms);
             let (credential, _) = pending
                 .response
                 .verify(&verifier, self.scope.clone(), time)
@@ -354,6 +358,9 @@ impl EnrollmentWallet {
         if !state_directory.is_absolute() {
             return Err(EnrollmentWalletError::History);
         }
+        let status_max_age_ms = NonZeroU64::new(site.status_max_age_ms)
+            .filter(|age| age.get() <= MAX_BUCKET_VALIDITY_MS)
+            .ok_or(EnrollmentWalletError::Configuration)?;
         let issuer =
             DidUri::new(site.issuer_did).map_err(|_| EnrollmentWalletError::Configuration)?;
         let deployment = site
@@ -462,6 +469,7 @@ impl EnrollmentWallet {
             issuer,
             wallet,
             status,
+            status_max_age_ms,
             checkpoints,
             trusted_root,
             log_id,
@@ -550,6 +558,7 @@ mod tests {
             status_catalogue: catalogue.encode(),
             status_tls_root_der: tls_root.cert.der().to_vec(),
             status_history_id: STATUS_ID.to_vec(),
+            status_max_age_ms: MAX_BUCKET_VALIDITY_MS,
             log_origin: LOG.into(),
             log_verifier_key: verifier_key,
             log_tiles_url: "https://log.example/pilot/".into(),
@@ -573,6 +582,14 @@ mod tests {
             open(unprovisioned, NOW),
             Err(EnrollmentWalletError::History)
         ));
+        for age in [0, MAX_BUCKET_VALIDITY_MS + 1] {
+            let mut invalid = site().0;
+            invalid.status_max_age_ms = age;
+            assert!(matches!(
+                open(invalid, NOW),
+                Err(EnrollmentWalletError::Configuration)
+            ));
+        }
         let (mut zero_audience, _, _) = site();
         zero_audience.deployment_id.fill(0);
         assert!(matches!(

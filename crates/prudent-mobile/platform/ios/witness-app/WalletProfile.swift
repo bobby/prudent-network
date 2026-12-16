@@ -7,11 +7,12 @@ struct WalletProfile: Sendable {
         case invalidIdentifier
     }
 
-    private struct Metadata: Decodable {
+    private struct Metadata: Decodable, Sendable {
         let issuerDid: String
         let issuerUrl: String
         let requiredCapability: String
         let statusHistoryId: String
+        let statusMaxAgeMs: UInt64
         let logOrigin: String
         let logVerifierKey: String
         let logTilesUrl: String
@@ -19,6 +20,8 @@ struct WalletProfile: Sendable {
 
     private let resources: URL
     private let container: URL
+    private let metadata: Metadata
+    var statusMaxAgeMs: UInt64 { metadata.statusMaxAgeMs }
     let deployment: EnrollmentDeployment
     private var state: URL { container.appendingPathComponent(deployment.walletDirectoryName, isDirectory: true) }
     private var files: WalletCredentialFiles { WalletCredentialFiles(directory: state) }
@@ -28,6 +31,14 @@ struct WalletProfile: Sendable {
     init() throws {
         let bundle = Bundle.main.bundleURL
         resources = bundle
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let profile = try WalletCredentialFiles.read(
+            bundle.appendingPathComponent("wallet/site.json"), limit: 8192
+        )
+        let settings = try decoder.decode(Metadata.self, from: profile)
+        guard (1...86_400_000).contains(settings.statusMaxAgeMs) else { throw Failure.invalidIdentifier }
+        metadata = settings
         deployment = try EnrollmentDeployment(
             WalletCredentialFiles.read(bundle.appendingPathComponent("deployment-id"), limit: 32, exact: true)
         )
@@ -128,9 +139,6 @@ struct WalletProfile: Sendable {
     }
 
     private func site() throws -> EnrollmentSite {
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        let metadata = try decoder.decode(Metadata.self, from: asset("site.json", limit: 8192))
         let hex = Array(metadata.statusHistoryId.utf8)
         guard hex.count == 64 else { throw Failure.invalidIdentifier }
         let historyId = try Data(stride(from: 0, to: hex.count, by: 2).map { index in
@@ -154,7 +162,8 @@ struct WalletProfile: Sendable {
             rootKeys: root, requiredCapability: metadata.requiredCapability,
             statusCatalogue: asset("status-catalogue.cbor", limit: 8 * 1024 * 1024),
             statusTlsRootDer: asset("status-tls-root.der", limit: WalletCredentialFiles.limit),
-            statusHistoryId: historyId, logOrigin: metadata.logOrigin, logVerifierKey: metadata.logVerifierKey,
+            statusHistoryId: historyId, statusMaxAgeMs: metadata.statusMaxAgeMs,
+            logOrigin: metadata.logOrigin, logVerifierKey: metadata.logVerifierKey,
             logTilesUrl: metadata.logTilesUrl, logTlsRootDer: asset("log-tls-root.der", limit: WalletCredentialFiles.limit)
         )
     }
