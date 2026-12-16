@@ -1092,8 +1092,16 @@ delivery fields. Before withdrawal, check `renewal_delivered` on each path
 using the verified renewal. After withdrawal and a restart of the separate
 replacement phone, check `replacement_delivered_after_restart` on every
 path with the replacement's own credential. Record fresh denial for the
-retired device and successful delivery for the retained control. On TCP paths also record denial on a connection
-established before withdrawal. After each profile switch send a distinct
+retired device and successful delivery for the retained control. On TCP
+paths also record denial on a connection established before withdrawal.
+On UDP paths send a numbered synthetic datagram from a fresh socket.
+Match each reply to the current request. Check the service's receive log
+through the observation window and send a retained control datagram to the
+same address and port. A timeout alone cannot distinguish denial from
+a lost reply. If the service received the retired device's message, record
+a failure even if the phone received no reply.
+
+After each profile switch send a distinct
 test message and check its receipt at the intended service and the reply
 on the phone. In the [Android rehearsal](https://github.com/bobby/prudent-network/issues/263#stock-android-vpn-withdrawal-rehearsal),
 Mobile Nebula still showed **Connected** after the receiver stopped

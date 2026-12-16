@@ -1345,6 +1345,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     let live = checked(command.output().unwrap());
     let result: serde_json::Value = serde_json::from_slice(&live).unwrap();
     assert_eq!(result["receivers_confirmed"], 2);
+    assert_eq!(
+        result["enrolled_ipv4_paths"],
+        serde_json::json!(["tcp", "udp"])
+    );
     assert_eq!(result["certificates_withdrawn_per_receiver"], 2);
     if guard.is_some() {
         assert_eq!(result["receiver_time_guard_confirmed"], true);

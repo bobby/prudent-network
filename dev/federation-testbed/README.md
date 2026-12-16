@@ -56,17 +56,21 @@ still publishes during a full status outage. Two isolated Linux receivers
 then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
-publication stops the old key's traffic while the replacement stays
-connected. A subsequent device withdrawal also stops the replacement. For each
-receiver, the report records the acknowledgement, established IPv4 and IPv6
-tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
+publication stops the old key's established TCP stream and fresh IPv4 TCP
+and UDP probes while the replacement and control still deliver. A subsequent
+device withdrawal also stops the replacement. Both receivers check that
+the old key stays blocked on both transports.
+
+The separate dual-stack withdrawal drill records each receiver's
+acknowledgement, established IPv4 and IPv6 TCP denial and the time when
+fresh TCP and UDP probes on both address families have all failed. Missing
 and outdated acknowledgements keep the fleet result incomplete.
 [Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
 The signed enrollment drill also runs the production receiver time guard
 with a private synthetic time publisher. After observing guard readiness, the
 lab starts stock Nebula and checks its retained withdrawals. It tests
-established and fresh IPv4 and IPv6 TCP traffic and IPv6 UDP during holdover
+established TCP and fresh TCP and UDP over IPv4 and IPv6 during holdover
 and after it shuts down the receiver on guard exit. The sibling stays
 reachable. Restart requires usable time and the same withdrawal checks.
 The lab launcher handles process stop. The deployed units use systemd for
@@ -847,15 +851,16 @@ verifies a healthy attachment in the reverse direction. The contact code
 remains stable through both transfers.
 
 
-The signed drill also checks ordinary IPv6 unicast independently of SimpleX.
+The signed drill also checks ordinary dual-stack unicast independently of SimpleX.
 Its v2 Nebula host certificates carry approved IPv4 and IPv6 overlay addresses.
 The underlay remains IPv4. Linux endpoints send TCP echo traffic and UDP
-datagrams to a literal IPv6 address at each receiver. Both overlapping
+datagrams to literal IPv4 and IPv6 addresses at each receiver. Both overlapping
 certificates and a retained control must work before withdrawal. After each
-receiver applies the signed withdrawal, an established IPv6 TCP connection
-must stop carrying traffic, and both withdrawn certificates must lose fresh
-IPv6 TCP and UDP access. The lab repeats fresh denial after restart and
-requires the retained control to deliver on both transports at each checkpoint.
+receiver applies the signed withdrawal, established TCP streams on both
+address families must stop carrying traffic. Both withdrawn certificates
+must lose fresh TCP and UDP access on each address family. The lab repeats
+fresh denial after restart and requires the retained control to deliver
+on both transports at each checkpoint.
 Physical dual-stack client and site configuration still need field evidence.
 
 Use the same staged SimpleX assets and virtual environment for the live

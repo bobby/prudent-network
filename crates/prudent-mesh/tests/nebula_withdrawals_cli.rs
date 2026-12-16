@@ -221,12 +221,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             receiver["older_receiver_config_restore"],
             "denies_preserved"
         );
-        let ipv6 = &receiver["ipv6"];
-        assert_eq!(ipv6["tcp_and_udp_before_withdrawal"], "delivered");
-        assert_eq!(ipv6["established_tcp_after_withdrawal"], "denied");
-        assert_eq!(ipv6["fresh_tcp_and_udp_after_withdrawal"], "denied");
-        assert_eq!(ipv6["fresh_tcp_and_udp_after_restart"], "denied");
-        assert_eq!(ipv6["retained_tcp_and_udp"], "delivered");
+        for family in ["ipv4", "ipv6"] {
+            let paths = &receiver[family];
+            assert_eq!(paths["tcp_and_udp_before_withdrawal"], "delivered");
+            assert_eq!(paths["established_tcp_after_withdrawal"], "denied");
+            assert_eq!(paths["fresh_tcp_and_udp_after_withdrawal"], "denied");
+            assert_eq!(paths["fresh_tcp_and_udp_after_restart"], "denied");
+            assert_eq!(paths["retained_tcp_and_udp"], "delivered");
+        }
         let times = [
             report["issuer_decision_observation_window_ms"]
                 .as_u64()

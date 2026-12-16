@@ -133,8 +133,12 @@ window starts before requesting the issuer withdrawal and ends when the issuer
 returns its projected state. The issuance decision occurred within that
 interval. The report measures acknowledgement, the first observed termination
 of each established TCP session, and fresh denial with both overlapping
-certificates through IPv4 TCP and IPv6 TCP and UDP. Fresh-denial timing covers
-completion of the probes at that receiver. The millisecond values are
+certificates through TCP and UDP over both IPv4 and IPv6. Each UDP probe
+uses a fresh 16-byte marker. The service records it before replying. The drill
+compares the ordered service receipts with the markers echoed to clients at
+each address. An unmatched delivery, including a lost reply, invalidates the
+run. Fresh-denial timing covers completion of the probes at that receiver.
+The millisecond values are
 observation bounds for the synthetic run. The test also requires retained
 traffic, detects a missing receipt, and repeats denial after receiver restart.
 One receiver has to regain its publisher link before applying the current
