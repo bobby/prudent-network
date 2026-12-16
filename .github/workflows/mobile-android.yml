@@ -110,3 +110,36 @@ jobs:
           path: ${{ runner.temp }}/android-apk/prudent-enrollment-runtime-test.apk
           if-no-files-found: error
           retention-days: 7
+      - name: Exercise Android enrollment across process restarts
+        if: matrix.app == 'runtime-test' && matrix.abi == 'x86_64'
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/emulator:$ANDROID_HOME/platform-tools:$PATH"
+          image='system-images;android-34;google_apis;x86_64'
+          sdkmanager --install "emulator" "platform-tools" "$image"
+          # Grant this ephemeral runner access to hardware acceleration.
+          sudo chgrp "$(id -gn)" /dev/kvm
+          sudo chmod g+rw /dev/kvm
+          emulator -accel-check
+          avdmanager create avd --name prudent-test --package "$image" <<< no
+          serial=emulator-5554
+          adb start-server
+          emulator -avd prudent-test -port 5554 -accel on -no-window -no-audio \
+            -gpu swiftshader -no-boot-anim -no-snapshot -no-metrics -wipe-data \
+            >"$RUNNER_TEMP/emulator.log" 2>&1 &
+          emulator_pid=$!
+          trap 'kill "$emulator_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..90}; do
+            kill -0 "$emulator_pid" 2>/dev/null || break
+            if [[ $(timeout 5 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; then
+              adb -s "$serial" shell wm dismiss-keyguard
+              crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
+                "$serial" "$RUNNER_TEMP/android-apk/prudent-enrollment-runtime-test.apk"
+              exit 0
+            fi
+            sleep 2
+          done
+          tail -80 "$RUNNER_TEMP/emulator.log" >&2
+          exit 1

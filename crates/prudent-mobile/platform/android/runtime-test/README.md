@@ -14,6 +14,18 @@ An oversized verified write preserves the pending response. A successful
 write clears it and survives another restart. Discarding a new pending
 response keeps the previous verified credential.
 
+## Continuous integration
+
+The [Android workflow](../../../../../.github/workflows/mobile-android.yml)
+runs the signed x86-64 runtime APK on a fresh API 34 emulator. The job uses
+the same device runner as the manual procedure below. Check the runtime
+step as well as the APK build result. The two deployments differ only in
+the last byte of their identifiers. The test verifies that damaging one
+identity leaves the other deployment and its wallet readable.
+
+The ARM64 builds check packaging. Physical enrollment, Mobile Nebula
+certificate import and traffic require the separate two-Site field trial.
+
 ## Build on Linux
 
 Use Android SDK Platform 34, Build Tools 35.0.0, Android NDK r28 or later,
