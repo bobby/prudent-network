@@ -97,8 +97,16 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 } for phase in ("initial", "restored")} for site in ("a", "b")
             },
             "site_privacy": {
-                "a": {"policy_sha256": "83" * 32, "retention_ms": {"store-01": 1000, "store-02": 5000}},
-                "b": {"policy_sha256": "87" * 32, "retention_ms": {"store-01": 500}},
+                "a": {"policy_sha256": "83" * 32, "retention_ms": {
+                    "smp-messages": 1000, "smp-metadata": 2000, "smp-backup": 5000,
+                    "xftp-files": 2000, "xftp-metadata": 3000, "xftp-backup": None,
+                    "store-01": 1000, "store-02": 5000,
+                }},
+                "b": {"policy_sha256": "87" * 32, "retention_ms": {
+                    "smp-messages": 1000, "smp-metadata": None, "smp-backup": None,
+                    "xftp-files": 2000, "xftp-metadata": 500, "xftp-backup": 5000,
+                    "store-01": 500,
+                }},
             },
             "authority_exercise": {
                 "policy_sha256": "a0" * 32, "site_roots": {"a": "a1" * 32, "b": "a2" * 32},
@@ -834,6 +842,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                              boundary={"outcome": "pass", "evidence": "ev-9902"})
             for store, limit in policy["retention_ms"].items():
                 self.assertEqual(row["retention"][store], {"outcome": "missing", "evidence": None})
+                if limit is None:
+                    row["retention"][store] = {
+                        "outcome": "observed", "control_evidence": "ev-9905",
+                        "inspection_evidence": "ev-9906", "present": False,
+                    }
+                    continue
                 row["retention"][store] = {
                     "outcome": "observed", "presence_evidence": "ev-9903",
                     "inspection_evidence": "ev-9904", "age_ms": limit, "deleted": True,
@@ -970,7 +984,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["authority_exercise"]["pass"], 5)
         self.assertEqual(summary["outage"]["publisher_time"]["pass"], 2)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
-        self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
+        self.assertEqual(summary["privacy"]["retention"]["pass"], 12)
+        self.assertEqual(summary["privacy"]["absence"]["pass"], 3)
         self.assertTrue(summary["artifacts"]["artifact_checks_pass"])
         self.assertEqual(summary["artifacts"]["mobile_enrollment"]["pass"], 2)
         self.assertEqual(summary["artifacts"]["receiver_rollout"]["pass"], 6)
@@ -991,7 +1006,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for private in (approval, self.run_id, str(delivery.plan_file), str(withdrawal.roster_file),
                         "ev-9800", "ev-9801", "ev-9802", "ev-9803", "ev-9804", "d1" * 32, "91" * 32, "92" * 32, str(self.outage_file),
                         self.candidate["site_time_sources"]["a"]["policy_sha256"], "ev-9901", "ev-9904",
-                        str(self.privacy_file), "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
+                        "ev-9905", "ev-9906", "smp-backup", "xftp-files", str(self.privacy_file),
+                        "store-01", self.candidate["site_privacy"]["a"]["policy_sha256"],
                         withdrawal.roster["subject"], *withdrawal.fingerprints, "a-ios-01", "a-android-04",
                         "b-android-05", "ev-9502", "ev-9604", "ev-9605", "ev-9805", "62" * 32,
                         self.candidate["authority_exercise"]["policy_sha256"],
@@ -1989,6 +2005,59 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("store retention limits", result.stderr)
         self.assertEqual(result.stdout, "")
+
+    def test_candidate_requires_explicit_relay_store_coverage(self):
+        policy = self.candidate["site_privacy"]["a"]
+        limits = policy["retention_ms"]
+        for invalid in ({"store-01": 500}, {k: v for k, v in limits.items() if k != "smp-backup"},
+                        (limits | {"xftp-files": None}), (limits | {"smp-messages": None}),
+                        (limits | {"store-01": None}), (limits | {"xftp-backup": False})):
+            with self.subTest(invalid=invalid):
+                policy["retention_ms"] = invalid
+                self.write_candidate()
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("store retention limits", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_relay_policy_changes_require_new_approval_and_bound_retained_stores(self):
+        stores = self.candidate["site_privacy"]["b"]["retention_ms"]
+        stores.update({f"store-{i:02}": 500 for i in range(2, 28)})
+        self.write_candidate()
+        approval = self.prepare()["approval_sha256"]
+        stores["smp-backup"] = 1000
+        self.write_candidate()
+        self.assertNotEqual(self.prepare()["approval_sha256"], approval)
+        self.assertEqual(self.verify(approval, approval).returncode, 2)
+        stores["store-28"] = 500
+        self.write_candidate()
+        result = self.invoke("prepare")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("too many retained stores", result.stderr)
+
+    def test_review_requires_backup_evidence_even_when_active_queue_was_emptied(self):
+        options, _, _ = self.prepare_review()
+        first = self.privacy["sites"]["a"]["retention"]
+        second = self.privacy["sites"]["b"]["retention"]
+        first["smp-backup"]["deleted"] = False
+        first["xftp-backup"] = {"outcome": "missing", "evidence": None}
+        second["smp-backup"]["present"] = True
+        result = self.review_privacy(options)
+        self.assertEqual(result["retention"]["still-present"], 1)
+        self.assertEqual(result["absence"]["unexpected-copy"], 1)
+        self.assertEqual(result["absence"]["missing"], 1)
+
+    def test_review_rejects_substituted_or_uncontrolled_absence_evidence(self):
+        options, _, _ = self.prepare_review()
+        rows = self.privacy["sites"]["b"]["retention"]
+        for invalid in (rows["smp-messages"], dict(rows["smp-backup"], control_evidence=None),
+                        dict(rows["smp-backup"], present=0)):
+            rows["smp-backup"] = invalid
+            self.write_privacy()
+            result = self.invoke("review", *options)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("absence observation", result.stderr)
+            self.assertEqual(result.stdout, "")
 
     def test_review_rejects_privacy_drift_and_missing_positive_control(self):
         options, _, _ = self.prepare_review()

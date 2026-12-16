@@ -8,6 +8,9 @@ from pilot_evidence import (
 )
 
 CHECKS = ("relay-content", "correspondent", "group-access", "egress", "restricted-access")
+RELAY_PAYLOADS = {"smp-messages", "xftp-files"}
+OPTIONAL_COPIES = {"smp-metadata", "smp-backup", "xftp-metadata", "xftp-backup"}
+RELAY_STORES = RELAY_PAYLOADS | OPTIONAL_COPIES
 MAX_STORES = 32
 MAX_RESULTS_BYTES = 64 * 1024
 STORE = re.compile(r"store-[0-9]{2}")
@@ -20,10 +23,19 @@ def validate_site_policies(policies):
         if not text_pattern(policy["policy_sha256"], SHA256) or policy["policy_sha256"] == "0" * 64:
             raise InputError("invalid Site privacy policy digest")
         stores = policy["retention_ms"]
-        if (not isinstance(stores, dict) or not 1 <= len(stores) <= MAX_STORES
-                or any(not text_pattern(store, STORE) or not duration(limit, minimum=1)
-                       for store, limit in stores.items())):
-            raise InputError("invalid approved store retention limits")
+        if (not isinstance(stores, dict) or len(stores) > MAX_STORES + len(OPTIONAL_COPIES)
+                or not RELAY_STORES.issubset(stores)):
+            raise InputError("missing or invalid relay store retention limits")
+        retained = 0
+        for store, limit in stores.items():
+            if store in OPTIONAL_COPIES and limit is None:
+                continue
+            if ((store not in RELAY_STORES and not text_pattern(store, STORE))
+                    or not duration(limit, minimum=1)):
+                raise InputError("invalid approved store retention limits")
+            retained += 1
+        if retained > MAX_STORES:
+            raise InputError("too many retained stores")
 
 
 def worksheet(approval_sha256, policies):
@@ -54,6 +66,18 @@ def observation(row):
     return outcome
 
 
+def absence_result(row):
+    if isinstance(row, dict) and row.get("outcome") == "missing":
+        return observation(row)
+    object_fields(row, {"outcome", "control_evidence", "inspection_evidence", "present"},
+                  "relay store absence observation")
+    if (row["outcome"] != "observed" or type(row["present"]) is not bool
+            or not all(text_pattern(row[field], EVIDENCE)
+                       for field in ("control_evidence", "inspection_evidence"))):
+        raise InputError("invalid relay store absence observation")
+    return "unexpected-copy" if row["present"] else "pass"
+
+
 def retention_result(row, maximum_age):
     if isinstance(row, dict) and row.get("outcome") == "missing":
         return observation(row)
@@ -81,6 +105,7 @@ def summarize(path, approval_sha256, policies):
     policies_seen = Counter()
     checks = Counter()
     retention = Counter()
+    absence = Counter()
     for site, approved in policies.items():
         observed = results["sites"][site]
         object_fields(observed, {"observed_policy_sha256", "checks", "retention"}, "Site privacy evidence")
@@ -105,14 +130,19 @@ def summarize(path, approval_sha256, policies):
         stores = approved["retention_ms"]
         object_fields(observed["retention"], stores.keys(), "store retention observations")
         for store, limit in stores.items():
-            retention[retention_result(observed["retention"][store], limit)] += 1
+            row = observed["retention"][store]
+            if limit is None:
+                absence[absence_result(row)] += 1
+            else:
+                retention[retention_result(row, limit)] += 1
 
     return {
         "policies": totals(policies_seen, "pass", "missing", "changed"),
         "checks": totals(checks, "pass", "missing", "failed"),
         "retention": totals(retention, "pass", "missing", "still-present", "past-limit"),
+        "absence": totals(absence, "pass", "missing", "unexpected-copy"),
         "privacy_checks_pass": all(counts["pass"] == counts.total()
-                                   for counts in (policies_seen, checks, retention)),
+                                   for counts in (policies_seen, checks, retention, absence)),
     }
 
 

@@ -34,7 +34,7 @@ All durations are in integer milliseconds.
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_authority_sources` | Objects `a` and `b`, each with `initial` and `restored` maps from the authority file labels below to approved SHA-256 digests. Both phases can use the same files when the approval calls for no configuration change. |
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
-| `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
+| `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object covering [all six relay categories and any additional stores](#record-privacy-and-retention-at-each-site). |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
 | `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, the [static file digests](#verify-the-deployed-artifacts) in `configuration_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
@@ -553,6 +553,22 @@ fields. Include the limits of endpoint confidentiality when a participant
 shares content or loses control of a device, and the local traffic metadata
 an operator can observe. [Joint threat model](../THREAT_MODEL.md#0-trusted-community-privacy-requirements)
 
+Each Site must include all six keys below in `retention_ms`. Use a positive
+integer maximum age in milliseconds for each retained store. A value of
+`null` requires evidence that the configured relay keeps no such copy.
+
+| Required keys | What to inspect | May use `null` |
+| --- | --- | --- |
+| `smp-messages`, `xftp-files` | The active pending message queue and uploaded chunks | No |
+| `smp-metadata`, `xftp-metadata` | Queue and transfer records, including retained logs | Yes |
+| `smp-backup`, `xftp-backup` | Copies created by the relay itself or by a backup service | Yes |
+
+For additional stores, including extra backups with independent lifetimes,
+use labels such as `store-01` and a positive limit. Record at most 32 retained
+stores per Site. A local startup backup counts even if external backups are
+disabled. Existing candidates with only generic labels need a new private
+record, approval by both Sites and fresh worksheets.
+
 Use the identifiers in the following inventory within their stated boundary.
 
 | Boundary | Permitted use and disclosure |
@@ -627,6 +643,17 @@ inspection, set `outcome` to `observed` and provide `presence_evidence`,
 A record still present at inspection cannot establish deletion. The joint
 summary shows coverage and failures without policy digests, store labels
 or evidence references.
+
+For each `null` entry, confirm that an authorized observer can see the
+synthetic control in the active relay store. Inspect the corresponding
+metadata or backup locations during use and again after restart. Record
+`outcome` as `observed`, give `control_evidence` and `inspection_evidence`
+references and set `present` to the boolean result. If a copy appeared at
+either point, use `true` even when it was subsequently removed. Leave the
+row missing if access or coverage was insufficient. The summary counts
+unexpected copies and missing observations separately under `absence`.
+The checker verifies the recorded observations against the approved policy.
+Operators still need to inspect the deployed stores and restricted evidence.
 
 For SMP, send synthetic text to an offline client. Verify sender completion,
 the saved queue and delivery after an orderly restart before expiry. Repeat
