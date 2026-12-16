@@ -1624,7 +1624,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(set(traffic), set(paths))
                 for path, checks in traffic.items():
                     self.assertIsNone(checks["renewal_delivered"])
+                    self.assertIsNone(checks["replacement_delivered_before_restart"])
                     self.assertIsNone(checks["replacement_delivered_after_restart"])
+                    self.assertIsNone(checks["retired_fresh_denied_after_restart"])
+                    self.assertIsNone(checks["retained_delivered_after_restart"])
                     self.assertEqual("retired_existing_denied" in checks, path.endswith("-tcp"))
 
     def test_mobile_renewal_and_replacement_require_delivery_on_each_approved_path(self):
@@ -1634,7 +1637,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             self.assertTrue(observed["renewal_certificate_matched_after_restart"])
             checks = next(iter(phone["traffic"]["b-r01"].values()))
             for row, key in ((observed, "renewal_certificate_matched_after_restart"),
-                             (checks, "renewal_delivered"), (checks, "replacement_delivered_after_restart")):
+                             (checks, "renewal_delivered"), (checks, "replacement_delivered_before_restart"),
+                             (checks, "replacement_delivered_after_restart"),
+                             (checks, "retired_fresh_denied_after_restart"),
+                             (checks, "retained_delivered_after_restart")):
                 with self.subTest(platform=platform, check=key):
                     row[key] = False
                     self.write_artifacts()

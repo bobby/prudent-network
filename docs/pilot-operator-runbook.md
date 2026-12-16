@@ -127,6 +127,14 @@ still needs its own witnessed identity and correspondent verification.
 · [Correspondent check](pilot-field-acceptance.md#verify-the-correspondent-at-the-device)
 · [Mobile signer evidence #263](https://github.com/bobby/prudent-network/issues/263)
 
+For the [phone restart trial](pilot-field-acceptance.md#witness-stock-mobile-nebula-enrollment-and-withdrawal),
+first test withdrawal on a live TCP stream and a new connection. Keep the
+withdrawn phone under witness control. Test both phones and a retained
+control on the same paths before and after restarting both operating
+systems. Use a new range of probe numbers after restart. Check the
+receiver's application log for each attempt, even when Mobile Nebula
+reports **Connected**. Record any manual reconnection separately.
+
 On each phone platform, record the installed app and embedded Nebula
 versions, witness and sign one synthetic enrollment, and verify the
 certificate import and reconnect after restart. Repeat with a replacement

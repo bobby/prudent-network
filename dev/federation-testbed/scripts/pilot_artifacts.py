@@ -188,7 +188,8 @@ def verify_files(candidate, target, components, phase, runbook, receiver_files):
 def mobile_traffic(trial, receivers):
     paths = receivers["a"] | receivers["b"]
     checks = ("renewal_delivered", "retired_fresh_denied", "retained_delivered",
-              "replacement_delivered_after_restart")
+              "replacement_delivered_before_restart", "replacement_delivered_after_restart",
+              "retired_fresh_denied_after_restart", "retained_delivered_after_restart")
     return {
         label: {
             path: checks + ("retired_existing_denied",) if path.endswith("-tcp") else checks

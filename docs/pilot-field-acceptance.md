@@ -1131,13 +1131,26 @@ does not establish current membership. Keep identifiers and the comparison
 codes out of the worksheet.
 
 The worksheet lists every approved path on each receiver in the mobile
-trial. Regenerate the artifact worksheet if it only has platform-wide
-delivery fields. Before withdrawal, check `renewal_delivered` on each path
-using the verified renewal. After withdrawal and a restart of the separate
-replacement phone, check `replacement_delivered_after_restart` on every
-path with the replacement's own credential. Record fresh denial for the
-retired device and successful delivery for the retained control. On TCP
-paths also record denial on a connection established before withdrawal.
+trial. Regenerate the artifact worksheet if it lacks separate results
+before and after phone restart. On each platform keep the withdrawn phone
+and a retained control available for comparison throughout the trial.
+
+| Stage | Evidence on each approved receiver path |
+| --- | --- |
+| Before withdrawal | Check `renewal_delivered` using the verified renewal. On TCP keep a working stream open for the next stage. |
+| After withdrawal, before reboot | Check `retired_fresh_denied` and `retained_delivered`. On TCP check `retired_existing_denied` on the original stream while the phone is still running. Check `replacement_delivered_before_restart` using the replacement's own credential. |
+| After reboot of both phones | Check `replacement_delivered_after_restart`, `retired_fresh_denied_after_restart` and `retained_delivered_after_restart` against the same receiver and service. |
+
+For the last stage, record each phone's completed OS restart privately.
+Keep the same installed profiles, check the witnessed identities again and
+record any steps needed to reconnect. Repeat the membership checks with
+the Site reachable. Verify the original certificate is still within its
+validity window and the receiver still enforces the signed withdrawal.
+A VPN status display alone cannot establish delivery or denial. Use fresh
+connections and distinct probe numbers across the reboot so that earlier
+replies cannot satisfy the new observations. Never count an existing
+connection lost during reboot as evidence of withdrawal.
+
 On UDP paths send a numbered synthetic datagram from a fresh socket.
 Match each reply to the current request. Check the service's receive log
 through the observation window and send a retained control datagram to the
