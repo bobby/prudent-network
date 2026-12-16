@@ -38,6 +38,83 @@ def validate_site_policies(policies):
             raise InputError("too many retained stores")
 
 
+def participant_notice(limits, time_sources, policies):
+    """Render only approved durations and fixed labels. Keep the private record at the Site."""
+    def age(ms):
+        if ms is None:
+            return "no copy permitted"
+        if ms == 0:
+            return "0 ms"
+        for unit, size in (("day", 86_400_000), ("hour", 3_600_000), ("minute", 60_000), ("second", 1000)):
+            count, remainder = divmod(ms, size)
+            if not remainder:
+                return f"{count} {unit}" + ("" if count == 1 else "s")
+        return f"{ms:,} ms"
+
+    lines = [
+        "# Before you join the Prudent pilot",
+        "",
+        "Use test messages and files only. This trial offers no anonymity.",
+        "Compare SimpleX security codes face to face or over",
+        "an independently verified channel. Repeat after a device or key change.",
+        "If a code changes unexpectedly, stop sending and contact your Site witness.",
+        "Report a lost device immediately. Keep private keys and codes on your device.",
+        "",
+        "## When the internet goes down",
+        "",
+        f"The planned outage lasts {age(limits['planned_outage_ms'])}. Local service needs power,",
+        "a local network and reachable relays. Access can stop sooner.",
+        "A disconnected Site may learn about a remote withdrawal late.",
+        "",
+        "These limits apply during normal use and outages.",
+        "",
+        f"- Maximum signed status age is {age(limits['signed_status_max_age_ms'])}.",
+        f"- Enrollment and membership checks can use evidence up to {age(limits['retained_authority_max_age_ms'])} old.",
+        f"- Maximum clock uncertainty is {age(limits['max_clock_uncertainty_ms'])}.",
+    ]
+    for site in ("a", "b"):
+        holdover = age(time_sources[site]["max_holdover_ms"])
+        lines.append(f"- Site {site.upper()} can rely on its last trusted time sample for up to {holdover}.")
+    lines.extend([
+        "",
+        "Earlier expiry still applies. Restarting cannot renew access. If time or",
+        "membership cannot be confirmed, pause and ask the witness before continuing.",
+        "The pilot allows no extra disaster grace period or emergency enrollment.",
+        "A network outage cannot grant access. These limits cannot tell you",
+        "when a device will disconnect. Withdrawal cannot erase delivered messages.",
+        "",
+        "## Who can see what",
+        "",
+        "Your witness and issuer link you to your device. Authorized reviewers can",
+        "inspect enrollment records. Network operators can see device addresses,",
+        "certificates, timing and traffic sizes. Relay staff can see connection,",
+        "queue and file transfer activity. These details can link activity to you.",
+        "The pilot prohibits central collection of contact graphs and chat histories.",
+        "",
+        "SimpleX protects content between endpoints. Other participants can copy",
+        "messages. Anyone with access to a device or its backups may read its history.",
+        "",
+        "## Approved storage limits",
+        "",
+        "These are policy limits. Operators still need to verify deletion.",
+        "",
+        "| Stored data | Site A | Site B |",
+        "| --- | --- | --- |",
+    ])
+    for key, label in (("smp-messages", "Queued messages"), ("smp-metadata", "Message queue records"),
+                       ("smp-backup", "Message backups"), ("xftp-files", "Uploaded file chunks"),
+                       ("xftp-metadata", "File transfer records"), ("xftp-backup", "File backups")):
+        a, b = (age(policies[site]["retention_ms"][key]) for site in ("a", "b"))
+        lines.append(f"| {label} | {a} | {b} |")
+    for site in ("a", "b"):
+        stores = policies[site]["retention_ms"]
+        extra = [limit for key, limit in stores.items() if key not in RELAY_STORES]
+        if extra:
+            lines.extend(["", f"Site {site.upper()} also permits other storage for up to {age(max(extra))}."])
+    lines.extend(["", "Ask the operator which records these limits cover and who can read them."])
+    return "\n".join(lines)
+
+
 def worksheet(approval_sha256, policies):
     def pending():
         return {"outcome": "missing", "evidence": None}

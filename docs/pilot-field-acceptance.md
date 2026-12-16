@@ -129,6 +129,33 @@ If preflight rejects a plan, run the corresponding checker with
 `--plan FILE --validate-plan` to see the specific reason. Include
 `--issuance-roster FILE` for the withdrawal checker.
 
+### Give participants the approved limits
+
+Before enrollment, run the following command in the private operator
+workspace. Give participants the generated Markdown handout offline.
+Keep the approval files and the output of `verify` in restricted storage.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py participant-notice \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
+  --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
+```
+
+The command checks both recorded approvals against the supplied files. It
+shows the planned outage, the ordinary status and time limits, the absence
+of an emergency extension in this pilot, and each Site's relay retention
+limits. It shows only the longest limit for any additional stores at each
+Site. Explain which Site is which, what those stores contain, who can
+read them, and how to reach a witness when a device is lost. Review any
+shorter limits on the installed devices. The handout describes policy.
+Use the field observations below to assess actual enforcement and deletion.
+Replace the handout whenever the approved plan changes.
+
+### Check the deployment before the outage
+
 First validate the existing [federation testbed](../dev/federation-testbed/README.md)
 on the pinned candidate. On each physical device, provision only the pilot
 queues and file relays. Check destination restrictions, public directory and

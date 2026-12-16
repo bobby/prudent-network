@@ -263,6 +263,8 @@ def main(argv=None):
     approvals.add_argument("--site-a-approved-sha256", required=True)
     approvals.add_argument("--site-b-approved-sha256", required=True)
     commands.add_parser("verify", parents=[files, approvals], help="check independently recorded approvals")
+    commands.add_parser("participant-notice", parents=[files, approvals],
+                        help="print the approved pilot limits and privacy notice for participants")
     sources = commands.add_parser("verify-authority-sources", parents=[files, approvals, federation_options],
                                   help="compare actual authority files with one Site's approved inputs")
     sources.add_argument("--site", choices=pilot_outage.SITES, required=True)
@@ -303,6 +305,9 @@ def main(argv=None):
             status, report = 0, binding
         else:
             verify_site_digests(args, binding)
+            if args.command == "participant-notice":
+                print(pilot_privacy.participant_notice(limits, candidate["site_time_sources"], candidate["site_privacy"]))
+                return 0
             if args.command == "verify":
                 status, report = 0, binding | {"matching_site_digests": 2}
             elif args.command == "verify-authority-sources":

@@ -217,6 +217,39 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                         self.candidate["deployment"], str(self.directory), "candidate-private.json"):
             self.assertNotIn(private, result.stdout + result.stderr)
 
+    def test_participant_notice_uses_approved_limits_without_private_identifiers(self):
+        self.candidate["site_privacy"]["a"]["retention_ms"]["store-02"] = 86_400_000
+        self.candidate["site_time_sources"]["b"]["max_holdover_ms"] = 6001
+        self.write_candidate()
+        approval = self.prepare()["approval_sha256"]
+        result = self.invoke("participant-notice", "--site-a-approved-sha256", approval,
+                             "--site-b-approved-sha256", approval)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for text in ("planned outage lasts 15 seconds", "signed status age is 1 minute",
+                     "evidence up to 30 seconds old", "clock uncertainty is 100 ms",
+                     "Site A can rely on its last trusted time sample for up to 3 seconds",
+                     "Site B can rely on its last trusted time sample for up to 6,001 ms",
+                     "no extra disaster grace period", "no anonymity", "remote withdrawal",
+                     "| Message backups | 5 seconds | no copy permitted |",
+                     "| File transfer records | 3 seconds | 500 ms |",
+                     "Site A also permits other storage for up to 1 day"):
+            self.assertIn(text, result.stdout)
+        for private in (self.run_id, approval, self.candidate["deployment"], self.candidate["candidate_tree"],
+                        "a-ios-01", "store-02", self.candidate["private_record"], str(self.directory)):
+            self.assertNotIn(private, result.stdout + result.stderr)
+        self.assertNotRegex(result.stdout, r"[0-9a-f]{40}")
+
+    def test_participant_notice_withholds_output_on_stale_or_split_approval(self):
+        first = self.prepare()["approval_sha256"]
+        self.candidate["operating_limits"]["retained_authority_max_age_ms"] -= 1
+        self.write_candidate()
+        second = self.prepare()["approval_sha256"]
+        for other in (first, second):
+            result = self.invoke("participant-notice", "--site-a-approved-sha256", first,
+                                 "--site-b-approved-sha256", other)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertEqual(result.stdout, "")
+
     def test_any_substituted_file_invalidates_both_old_approvals(self):
         approval = self.prepare()["approval_sha256"]
         for role, path in self.files.items():
