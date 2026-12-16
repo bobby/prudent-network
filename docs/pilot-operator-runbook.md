@@ -341,14 +341,15 @@ Keep publication stopped while the second operator verifies the first
 witnessed projection against the projector's approved pair. Use a fresh
 private record and manifest path for the isolated recovery trial.
 
+Repeat the [witnessed projection command](#exercise-issuance-and-publication)
+with the current approved issuer inputs, including the complete Delta set.
+Keep the authority time socket and all applicable federation arguments.
+Use `"$new_recovery_trial_record"` and `"$new_recovery_trial_manifest"` as
+the output paths. Add both recovery arguments to the same invocation.
+
 ```sh
-prudent-meshd project-nebula-enrollment --config "$issuer_config" \
-  --authority-time-socket "$authority_time_socket" \
   --expected-status-fingerprint "$approved_projection_status_fingerprint" \
-  --expected-checkpoint-fingerprint "$approved_projection_checkpoint_fingerprint" \
-  --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
-  --deployment "$deployment_id" --withdrawal-record "$new_recovery_trial_record" \
-  --host-key-authorization "$host_key_authorization" --out "$new_recovery_trial_manifest"
+  --expected-checkpoint-fingerprint "$approved_projection_checkpoint_fingerprint"
 ```
 
 Quiesce other writers during each runtime check. If either history differs,

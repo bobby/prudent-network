@@ -699,6 +699,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for case, observed in (
             ("single-root", {"a": roots["a"], "b": roots["a"]}),
             ("bilateral", roots | {"unapproved": policy["unapproved_root"]}),
+            ("delta-set", roots),
             ("issuer-rotation", rotated),
             ("operator-restore", rotated),
         ):
@@ -888,7 +889,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
         self.assertEqual(summary["outage"]["authority_restore"]["pass"], 8)
         self.assertEqual(summary["outage"]["authority_sources"]["pass"], 4)
-        self.assertEqual(summary["outage"]["authority_exercise"]["pass"], 4)
+        self.assertEqual(summary["outage"]["authority_exercise"]["pass"], 5)
         self.assertEqual(summary["outage"]["publisher_time"]["pass"], 2)
         self.assertEqual(summary["privacy"]["checks"]["pass"], 10)
         self.assertEqual(summary["privacy"]["retention"]["pass"], 3)
@@ -934,6 +935,24 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("invalid authority exercise policy or root roster", result.stderr)
                 self.assertEqual(result.stdout, "")
+
+    def test_delta_withdrawal_requires_a_current_base_member_and_actual_receiver_denial(self):
+        options, _, _ = self.prepare_review()
+        checks = self.outage["authority_exercise"]["delta-set"]["checks"]
+        for field in ("base_member_still_current", "delta_withdrawal_enforced_at_both_sites",
+                      "omitted_restriction_rejected", "retained_control_delivered"):
+            with self.subTest(field=field):
+                self.assertIs(checks[field], True)
+                checks[field] = False
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                self.assertEqual(report["outage"]["authority_exercise"]["unexpected-outcome"], 1)
+                self.assertNotIn("ev-9805", result.stdout + result.stderr)
+                checks[field] = True
 
     def test_authority_exercise_blocks_unapproved_access_and_restore_with_a_stale_root(self):
         options, _, _ = self.prepare_review()

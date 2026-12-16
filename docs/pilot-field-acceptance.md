@@ -489,8 +489,28 @@ attempted third root under `unapproved`.
 | --- | --- |
 | `single-root` | Run both Sites under the selected single root. Verify authorized communication at both Sites before enabling federation. |
 | `bilateral` | Use the independent Site roots. Demonstrate permitted access in both directions under the approved grant. Exercise a request outside the grant and an equivalent request from the unapproved third root. Observe refusal for both. |
+| `delta-set` | With both independent roots still active, exercise the issuer's complete Capability Delta set, then revoke just one consumed Delta as described below. |
 | `issuer-rotation` | Apply the approved issuer cutover. Verify that the successor can authorize the planned access and that new authorization under the retired predecessor fails. |
 | `operator-restore` | Have the second operator restore the approved authority and relay state after rotation. Verify retained access, effective denial for the withdrawn device, and the current SimpleX correspondent on the participating endpoints. |
+
+For `delta-set`, use isolated synthetic credentials and an independently
+approved issuer record. Record the following comparisons in restricted
+storage under the row's evidence reference.
+
+1. Verify a current set that preserves peering (`current_set_accepted`).
+   With a separate set removing the required scope, omit the restriction
+   while keeping the approved fingerprint fixed (`omitted_restriction_rejected`).
+   Present the complete restrictive set (`restricted_scope_denied`). Repeat
+   the permitting case after its approval expires (`expired_approval_denied`).
+   Each refusal must leave both issuance outputs absent.
+2. Issue to a fresh permitted device. While its certificate and approval
+   remain valid, revoke only a consumed Delta. Check the signed status and
+   confirm the base credential still verifies (`base_member_still_current`).
+   Observe denial of new and existing traffic on all approved receiver paths
+   at both Sites (`delta_withdrawal_enforced_at_both_sites`). Require a
+   separate retained device to keep communicating (`retained_control_delivered`).
+   Keep the per-receiver observations and enforcement times with the
+   restricted record. A publisher marker alone cannot establish denial.
 
 Each outcome is a Boolean. Leave the entire row unfilled when evidence is
 missing. The joint review checks the root roster, policy digest and expected

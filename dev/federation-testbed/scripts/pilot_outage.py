@@ -40,6 +40,9 @@ RECOVERY_CHECKS = ("older_refused", "restored_accepted")
 AUTHORITY_CASES = {
     "single-root": ("authorized_access_at_both_sites",),
     "bilateral": ("authorized_access_at_both_sites", "outside_grant_rejected", "unapproved_root_rejected"),
+    "delta-set": ("current_set_accepted", "omitted_restriction_rejected", "restricted_scope_denied",
+                  "expired_approval_denied", "base_member_still_current", "delta_withdrawal_enforced_at_both_sites",
+                  "retained_control_delivered"),
     "issuer-rotation": ("successor_authorized", "predecessor_rejected"),
     "operator-restore": ("second_operator_restored_authority", "second_operator_restored_relay",
                          "retained_access", "withdrawn_access_denied", "correspondent_reverified"),
@@ -343,6 +346,7 @@ def check_authority_exercise(observations, policy):
     expected_roots = {
         "single-root": dict.fromkeys(SITES, roots[policy["single_root_site"]]),
         "bilateral": roots | {"unapproved": policy["unapproved_root"]},
+        "delta-set": roots,
         "issuer-rotation": successor,
         "operator-restore": successor,
     }
