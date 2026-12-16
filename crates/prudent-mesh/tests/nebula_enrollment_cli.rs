@@ -92,6 +92,8 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
     // on a loaded host, so certificate expiry cannot explain traffic denial.
     let status_deadline = now + if online { 600_000 } else { 180_000 };
     let online_status_max_age = 480_000;
+    // Exercise a still-valid approval older than the freshly issued status.
+    let approval_start = if !with_deltas { now - 30_000 } else { now };
     let delta_deadline = now
         + match (online, with_deltas) {
             (_, false) => 720_000,
@@ -101,7 +103,7 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
     let projection_deadline = if with_deltas {
         delta_deadline
     } else if online {
-        now + online_status_max_age
+        approval_start + online_status_max_age
     } else {
         status_deadline
     };
@@ -438,7 +440,14 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
             .trim()
             .to_owned()
     };
-    let expected_pin = pin_for(&approved, now, delta_deadline, &phone_export, &deployment);
+    let expected_pin = pin_for(
+        &approved,
+        approval_start,
+        delta_deadline,
+        &phone_export,
+        &deployment,
+    );
+    fs::write(root.join("delta-issued-at-ms"), approval_start.to_string()).unwrap();
     fs::write(root.join("delta-set.sha256"), &expected_pin).unwrap();
     fs::write(
         root.join("delta-valid-until-ms"),
@@ -487,11 +496,17 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
             proof,
             manifest_path,
         );
-        delta_args(&mut command, &approved, now, delta_deadline);
+        delta_args(&mut command, &approved, approval_start, delta_deadline);
         let expected = if deployment_id == deployment {
             expected_pin.clone()
         } else {
-            pin_for(&approved, now, delta_deadline, &phone_export, deployment_id)
+            pin_for(
+                &approved,
+                approval_start,
+                delta_deadline,
+                &phone_export,
+                deployment_id,
+            )
         };
         command.args(["--expected-delta-fingerprint", &expected]);
         command
@@ -518,6 +533,11 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
         trial(&approved, now, delta_deadline + 1, Some(&expected_pin))
             .contains("fingerprint mismatch")
     );
+    if online {
+        let stale = now - online_status_max_age;
+        let digest = pin_for(&approved, stale, delta_deadline, &phone_export, &deployment);
+        assert!(trial(&approved, stale, delta_deadline, Some(&digest)).contains("authority time:"));
+    }
     for (start, end) in [(now - 1, now), (now + 120_000, now + 240_000)] {
         let digest = pin_for(&approved, start, end, &phone_export, &deployment);
         let failure = trial(&approved, start, end, Some(&digest));
@@ -735,7 +755,7 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
         let capped: serde_json::Value =
             serde_json::from_slice(&fs::read(&capped_manifest).unwrap()).unwrap();
         let deadline = capped["not_after_ms"].as_u64().unwrap();
-        assert!((now + 90_000 - 999..=now + 90_000).contains(&deadline));
+        assert!((approval_start + 90_000 - 999..=approval_start + 90_000).contains(&deadline));
         fs::remove_file(capped_record).unwrap();
     }
 

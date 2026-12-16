@@ -67,7 +67,7 @@ for retry within its existing deadlines. Preserve the slot directory and
 status history in the Site's protected backups. A reserved slot remains
 reserved after a failed offer or service restart.
 
-Set `status_max_age_ms` to the approved signed-status age for issuance.
+Set `status_max_age_ms` to the approved retained authority age for issuance.
 The service requires the full current-time interval to precede both the
 bucket's signed expiry and its signed issue time plus this limit. It uses
 that ceiling at slot allocation, token exchange and credential release.
@@ -297,9 +297,10 @@ evidence, even if retained status is current. An unrelated unavailable bucket
 does not prevent projection.
 
 For the selected pilot, set `--status-max-age-ms` to the approved retained
-authority age. The limit is measured from the earliest signed issue time
-across the status buckets required by the decision. Every signed expiry
-still applies. Re-fetching the same publication does not restart its age.
+authority age. Measure the limit from the earliest of the required
+status buckets’ signed issue times and the issuer’s Delta approval start,
+including for an empty set. Every signed expiry and the approval end
+still apply. Re-fetching the same publication does not restart its age.
 Projection denies an enrollment at the limit and carries the resulting
 earlier deadline into the certificate manifest. Use a separate local
 certificate lifetime cap if the deployment calls for a shorter lifetime.

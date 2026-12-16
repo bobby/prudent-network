@@ -74,7 +74,10 @@ for each changed set and retain prior records through certificate retirement.
 The projector admits at most 32 logged Deltas with distinct IDs, at most
 64 KiB per artifact and 512 KiB across membership evidence. It checks
 the complete decision against the Site roots, status and checkpoint
-sources. The approval deadline can shorten certificate validity. It cannot
+sources. For the pilot, pass the approved retained authority age as
+`--status-max-age-ms`. The approval expires at the earlier of its
+declared end and its start plus this age. Freshly fetched status cannot
+extend that deadline. The approval deadline can shorten certificate validity. It cannot
 extend membership or status. On a new restriction, stop using any preceding
 approval and withdraw affected existing certificates through the inventory
 and receivers. Waiting for the next presentation cannot enforce a change

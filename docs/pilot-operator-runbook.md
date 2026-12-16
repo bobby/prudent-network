@@ -125,13 +125,16 @@ authorization again for renewal with current membership.
 [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
 
 Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)
-independently for every projection, including after recovery. This example
-assumes an explicitly approved empty set. For active Deltas add one
+independently for every projection, including after recovery. Set
+`retained_authority_max_age_ms` from the approved candidate record. It
+limits each required status bucket and the Delta approval independently.
+This example assumes an explicitly approved empty set. For active Deltas add one
 `--delta FILE` per logged bundle in issuer order to the projection command.
 
 ```sh
 prudent-meshd project-nebula-enrollment --config "$issuer_config" \
   --presentation "$verified_evidence_input" --witnessed-device "$witnessed_thumbprint" \
+  --status-max-age-ms "$retained_authority_max_age_ms" \
   --expected-delta-fingerprint "$approved_delta_fingerprint" \
   --delta-issued-at-ms "$delta_start" --delta-valid-until-ms "$delta_end" \
   --deployment "$deployment_id" --withdrawal-record "$private_enrollment_record" \

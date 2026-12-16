@@ -26,7 +26,10 @@ each field prefixed by its four-byte big-endian byte length, in order.
 
 Limit the interval to the normal one-day status ceiling. Both bounds must
 contain the entire current decision interval. Restrict certificate authority
-to the earliest of this upper bound and all ordinary admission deadlines.
+to the earliest of this upper bound, the approval start plus the configured
+status age limit, and all ordinary admission deadlines. Apply the same
+age limit independently to each required bucket. The pilot requires that
+limit even when the issuer approves an empty set.
 Enforce the normal evidence limits, verify every Delta and its own status
 and receipt, and retain those status references for reconciliation.
 A current signed status response alone cannot authenticate completeness.

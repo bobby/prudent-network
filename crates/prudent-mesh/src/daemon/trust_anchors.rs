@@ -981,7 +981,13 @@ pub async fn verify_nebula_enrollment(
         .map_err(|_| DaemonError::NebulaEnrollment("invalid deployment audience"))?;
     let time = clock.decision();
     let enrollment_time = time.clone();
-    let delta_deadline = host.deltas.valid_until_ms;
+    // The local retention limit also covers an approved empty set. A fresh
+    // status observation cannot renew the issuer's earlier completeness claim.
+    let delta_deadline = status_max_age_ms.map_or(host.deltas.valid_until_ms, |age| {
+        host.deltas
+            .valid_until_ms
+            .min(host.deltas.issued_at_ms.saturating_add(age.get()))
+    });
     let (config, authority, presentation, host_key, deltas) =
         tokio::task::spawn_blocking(move || {
             let bytes =

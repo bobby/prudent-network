@@ -88,7 +88,11 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	set := NebulaDeltaSet{IssuedAtMS: now, ValidUntilMS: end}
+	start, err := strconv.ParseUint(string(read("delta-issued-at-ms")), 10, 64)
+	if err != nil || start > now {
+		t.Fatal("invalid Delta approval start")
+	}
+	set := NebulaDeltaSet{IssuedAtMS: start, ValidUntilMS: end}
 	if bundle, err := os.ReadFile(filepath.Join(root, "permitted.cbor")); err == nil {
 		set.Bundles = [][]byte{bundle}
 	} else if !os.IsNotExist(err) {
@@ -109,8 +113,8 @@ func TestProductionNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil || maxAge == 0 || maxAge > maxStatusValidityMS {
 		t.Fatal("invalid configured status age in the fixture")
 	}
-	certificateDeadline := min(now+min(verified.ValidUntilMS-now, maxAge), end)
-	witness := DirectNebulaWitness{DeltaSet: set, ExpectedDeltaFingerprint: digest, Issuer: issuer, RequiredScope: "mesh.peer", WitnessedDevice: memberKeys.Thumbprint(), Deployment: deployment}
+	certificateDeadline := min(verified.ValidUntilMS, bucket.IssuedAtMS+maxAge, start+maxAge, end)
+	witness := DirectNebulaWitness{MaxAuthorityAgeMS: maxAge, DeltaSet: set, ExpectedDeltaFingerprint: digest, Issuer: issuer, RequiredScope: "mesh.peer", WitnessedDevice: memberKeys.Thumbprint(), Deployment: deployment}
 	name := nebulaInventorySubject(witness.Deployment, witness.WitnessedDevice)
 	var fingerprints [2][32]byte
 	for i, fixture := range []struct{ certificate, authorization, network string }{

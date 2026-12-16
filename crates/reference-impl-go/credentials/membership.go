@@ -31,9 +31,10 @@ var (
 // Use the same independently retained checkpoint and status floors throughout
 // each decision.
 type MembershipSources struct {
-	receipt       func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
-	status        func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
-	statusStoreID [32]byte
+	receipt        func(transparency.CheckpointReference) (transparency.CheckpointReceipt, error)
+	status         func(issuer string, reference StatusReference, nowMS uint64) (StatusObservation, error)
+	statusStoreID  [32]byte
+	maxStatusAgeMS uint64
 }
 
 // NewMembershipSources provides caller-supplied authenticated sources for a
@@ -370,6 +371,10 @@ func (d *membershipDecision) check(logged loggedEnvelope, purpose, issuer string
 		return ErrMembershipRevoked
 	}
 	deadline := min(expires, status.claim.ValidUntilMS, receipt.ExpiresAtMS())
+	if age := d.sources.maxStatusAgeMS; age != 0 && age < status.claim.ValidUntilMS-status.claim.IssuedAtMS {
+		// A shorter local interval ends before signed expiry, so addition cannot overflow.
+		deadline = min(deadline, status.claim.IssuedAtMS+age)
+	}
 	if d.now >= deadline {
 		return ErrTime
 	}

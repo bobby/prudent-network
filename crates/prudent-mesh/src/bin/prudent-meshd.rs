@@ -389,7 +389,7 @@ struct NebulaProjection {
     /// Private enrollment operator socket on this host for authenticated time.
     #[arg(long, value_name = "SOCKET")]
     authority_time_socket: Option<PathBuf>,
-    /// Maximum age in milliseconds of a required status bucket, measured from signed issue time.
+    /// Maximum age of each required status bucket and the issuer Delta approval, from their respective issue times.
     #[arg(long, value_name = "MS", value_parser = parse_enrollment_status_age)]
     status_max_age_ms: Option<std::num::NonZeroU64>,
     /// Host-only Site DID permitted to publish a presented federation link. Repeat for each issuer.

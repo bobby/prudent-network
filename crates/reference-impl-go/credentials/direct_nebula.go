@@ -19,6 +19,9 @@ type DirectNebulaWitness struct {
 	Deployment               [32]byte
 	DeltaSet                 NebulaDeltaSet
 	ExpectedDeltaFingerprint [32]byte
+	// MaxAuthorityAgeMS bounds each status observation and the Delta approval independently.
+	// Zero uses the ordinary signed validity and one-day approval ceilings.
+	MaxAuthorityAgeMS uint64
 }
 
 // NebulaDeltaSet is the issuing Site's ordered list of active logged Deltas.
@@ -81,6 +84,12 @@ func (v *MembershipVerifier) VerifyDirectNebulaEnrollment(member, hostAuthorizat
 	digest, err := set.Fingerprint(witness.Deployment, member)
 	if err != nil || digest != witness.ExpectedDeltaFingerprint || nowMS < set.IssuedAtMS || nowMS >= set.ValidUntilMS {
 		return [32]byte{}, ErrDirectNebulaWitness
+	}
+	if age := witness.MaxAuthorityAgeMS; age != 0 {
+		if age > maxStatusValidityMS || nowMS-set.IssuedAtMS >= age {
+			return [32]byte{}, ErrDirectNebulaWitness
+		}
+		sources.maxStatusAgeMS = age
 	}
 	// Freeze the bounded inputs before calling the caller's receipt and status sources.
 	deltas := make([][]byte, len(set.Bundles))

@@ -88,6 +88,23 @@ func TestDirectNebulaEnrollmentWitness(t *testing.T) {
 	if err != nil || got != host {
 		t.Fatalf("authorized host differs from the exported key: %x, %v", got, err)
 	}
+	bounded := witness
+	bounded.MaxAuthorityAgeMS = 1000
+	if _, err := decide(bounded, clear, nebulaWitnessTime); !errors.Is(err, ErrTime) {
+		t.Fatalf("expected status age cutoff: %v", err)
+	}
+	bounded.MaxAuthorityAgeMS++
+	if _, err := decide(bounded, clear, nebulaWitnessTime); err != nil {
+		t.Fatalf("status still current: %v", err)
+	}
+	bounded.DeltaSet.IssuedAtMS -= bounded.MaxAuthorityAgeMS
+	bounded.ExpectedDeltaFingerprint, err = bounded.DeltaSet.Fingerprint(bounded.Deployment, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decide(bounded, clear, nebulaWitnessTime); !errors.Is(err, ErrDirectNebulaWitness) {
+		t.Fatalf("expected Delta approval age cutoff: %v", err)
+	}
 	revoked := directEnrollmentStatus(t, 0x96, 0x40, "https://d.example/status/0.cbor", 0, &clear)
 	wrongKey := directEnrollmentStatus(t, 0x50, 0, "https://d.example/status/0.cbor", 0, nil)
 	wrongBucket := directEnrollmentStatus(t, 0x96, 0, "https://d.example/status/0.cbor", 1, nil)
