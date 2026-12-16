@@ -37,3 +37,22 @@ func TestLockedNebulaHostAuthorization(t *testing.T) {
 		t.Fatal("accepted authorization for a different member sharing the signing keys")
 	}
 }
+
+func TestNebulaRequiresDedicatedHostKey(t *testing.T) {
+	ed, ml, member := fixtureKeys(t, 0x30)
+	deployment := repeatedBytes32(0x31)
+	binding := nebulaHostBinding(deployment, member)
+	for _, host := range [][32]byte{{}, member.X25519} {
+		envelope, err := cose.Sign(cose.Hybrid44, appendBytes(nil, host[:]), nebulaHostKeyPurpose, binding[:], ed, ml)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wire, err := envelope.Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyNebulaHostKey(wire, deployment, member); err == nil {
+			t.Fatalf("accepted non-dedicated host key %x", host)
+		}
+	}
+}

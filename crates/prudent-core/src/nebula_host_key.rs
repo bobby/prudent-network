@@ -146,6 +146,30 @@ mod tests {
     }
 
     #[test]
+    fn signing_and_verification_require_a_dedicated_host_key() {
+        let (public, secrets) = derive_keyset_from_seed([0x30; 32]);
+        let member = KeySetBytes::from(&public);
+        let deployment = [0x31; 32];
+        let binding = binding(&deployment, &member).unwrap();
+        for host in [[0; 32], member.x25519] {
+            assert!(authorize(&deployment, &host, &secrets).is_err());
+
+            // Exercise receiver policy independently of the wallet's refusal.
+            let payload = CBOR::from(ByteString::from(host.as_slice())).to_cbor_data();
+            let wire = HybridEnvelope44::sign(
+                payload,
+                context(&binding).unwrap(),
+                &secrets.ed25519,
+                &secrets.mldsa,
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            assert!(verify(&wire, &deployment, &member).is_err());
+        }
+    }
+
+    #[test]
     fn authorization_binds_the_full_member_even_if_signing_keys_are_reused() {
         let (public, secrets) = derive_keyset_from_seed([0x30; 32]);
         let member = KeySetBytes::from(&public);
