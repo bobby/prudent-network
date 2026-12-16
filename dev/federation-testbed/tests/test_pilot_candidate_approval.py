@@ -713,7 +713,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 row = self.outage["authority_sources"][site][phase]
                 self.assertEqual(
                     row, dict.fromkeys(("file_sha256", "deployment", "projection_federation_sha256",
-                                        "status_age", "issuer_status_age", "evidence"))
+                                        "status_age", "delta_age", "issuer_status_age", "evidence"))
                 )
                 row.update(
                     file_sha256=files.copy(), evidence="ev-9806",
@@ -730,6 +730,13 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 row["issuer_status_age"] = deepcopy(row["status_age"])
                 del row["issuer_status_age"]["not_after_ms"]
                 row["issuer_status_age"]["slot_reused_after_fresh_status"] = True
+                row["status_age"].update(delta_issued_at_ms=13_000, delta_valid_until_ms=73_000)
+                row["delta_age"] = deepcopy(row["status_age"])
+                row["delta_age"].update(issued_at_ms=13_000, valid_until_ms=73_000,
+                                        delta_issued_at_ms=11_000, delta_valid_until_ms=71_000)
+                for sample in ("accepted", "refused"):
+                    row["status_age"][sample]["delta_fingerprint"] = "81" * 32
+                    row["delta_age"][sample].update(delta_fingerprint="82" * 32, status_sha256="83" * 32)
         self.assertEqual(set(self.outage["authority_restore"]), {"a", "b"})
         for histories in self.outage["authority_restore"].values():
             self.assertEqual(set(histories), {"issuer-status", "issuer-slots", "projection-status", "projection-checkpoint"})
@@ -1058,6 +1065,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             "age-boundary-unproven": 0, "unexpected-age-outcome": 0,
             "issuer-missing-age-trial": 0, "issuer-age-policy-mismatch": 0,
             "issuer-age-boundary-unproven": 0, "issuer-unexpected-age-outcome": 0,
+            "delta-missing-age-trial": 0, "delta-age-policy-mismatch": 0,
+            "delta-age-boundary-unproven": 0, "delta-unexpected-age-outcome": 0,
             "authority_source_checks_pass": False,
         })
         self.assertFalse(summary["review_checks_pass"])
@@ -1098,6 +1107,32 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertFalse(report["authority_source_checks_pass"])
         self.assertNotIn(wrong, result.stdout + result.stderr)
         self.assertNotIn("ev-9806", result.stdout + result.stderr)
+
+    def test_projection_age_trials_isolate_delta_and_status_cutoffs(self):
+        options, _, _ = self.prepare_review()
+        row = self.outage["authority_sources"]["a"]["initial"]
+        trial = row["delta_age"]
+        for change, reason in (
+            (None, "missing-age-trial"),
+            ({"issued_at_ms": 11_050}, "age-boundary-unproven"),
+            ({"delta_issued_at_ms": 11_001}, "age-boundary-unproven"),
+            ({"refused": trial["refused"] | {"delta_fingerprint": "85" * 32}}, "age-boundary-unproven"),
+            ({"not_after_ms": 41_001}, "unexpected-age-outcome"),
+            ({"status_max_age_ms": 30_001}, "age-policy-mismatch"),
+        ):
+            with self.subTest(change=change):
+                row["delta_age"] = None if change is None else trial | change
+                self.write_outage()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["outage"]["authority_sources"][f"delta-{reason}"], 1)
+                self.assertNotIn("82" * 32, result.stdout + result.stderr)
+        row["delta_age"] = trial
+        row["status_age"]["delta_issued_at_ms"] = 11_000
+        self.write_outage()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["outage"]["authority_sources"]["age-boundary-unproven"], 1)
 
     def test_review_requires_the_approved_status_age_and_both_observed_boundary_cases(self):
         options, _, _ = self.prepare_review()

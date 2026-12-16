@@ -196,18 +196,31 @@ It reports counts without publishing the recorded identifiers or DIDs.
 With the same approved inputs, exercise the age bound at each Site before
 enrollment and after restore. Use a controlled directly issued member and a
 single required signed status bucket. Keep the credential, checkpoint, CA,
-local signer lifetime cap and other source checks usable beyond the status
-age trial. Use the same current signed status bytes for both attempts.
-When the configured age is shorter than the signed lifetime, run the second
-attempt after the configured bound and before the signed expiry. Keep all
-required sources reachable so source loss cannot account for the refusal.
+local signer lifetime cap and other source checks usable throughout.
+Run two separate projection trials, each with its own independently
+approved empty Delta set and signed status. Use the same signed status
+bytes and approval across the two attempts within each trial.
 
-| `status_age` field | Observation |
+* For `status_age`, obtain the Delta approval after the status publication.
+  Keep the approval current through the refused attempt.
+* For `delta_age`, obtain fresh status after the Delta approval. Keep
+  status current through the refused attempt.
+
+For the source being tested, the effective deadline is the earlier of
+its expiry and its issue time plus the approved retained authority age.
+When the age limit comes first, complete the refused attempt before the
+source expires. Keep the other source within both its own expiry and its
+age limit throughout. Simultaneous cutoffs cannot establish which source
+stopped projection. Keep all required services reachable. Regenerate
+older worksheets and repeat any missing observations before review.
+
+| Fields in both projection trials | Observation |
 | --- | --- |
 | `status_max_age_ms` | The limit used by both production projection attempts. |
 | `issued_at_ms`, `valid_until_ms` | The issue time and expiry from the authenticated status bucket. |
-| `not_after_ms` | Expiry from the stock certificate issued in the first attempt. It must fit within the earlier of signed expiry and the issue time plus the approved age. The check allows two whole-second roundings and the approved clock uncertainty for earlier expiry. |
-| `accepted`, `refused` | Each attempt's authenticated `earliest_ms` and `latest_ms` bounds and the actual signed publication's `status_sha256`. Both intervals must fit within the approved uncertainty and both digests must match. The first interval must precede the effective deadline and the second must reach or follow it. |
+| `delta_issued_at_ms`, `delta_valid_until_ms` | The approved start and exclusive end used with the witnessed Delta fingerprint. |
+| `not_after_ms` | Expiry from the stock certificate issued in the first attempt. It must fit within the effective deadline for this trial. The check allows two whole-second roundings and the approved clock uncertainty for earlier expiry. |
+| `accepted`, `refused` | Each attempt's authenticated `earliest_ms` and `latest_ms` bounds and the actual signed publication's `status_sha256`. Include the independently approved lowercase 64-digit `delta_fingerprint` in each sample. Both intervals must fit within the approved uncertainty. Each digest must match across the two samples. The first interval must precede the effective deadline and the second must reach or follow it. |
 | `refused_without_output` | Whether the aged attempt was refused and left neither a manifest nor a withdrawal record at its fresh output paths. |
 
 Exercise the same cutoff through the stock Site service using
@@ -224,7 +237,8 @@ available.
 
 Record this exercise under `issuer_status_age`. Use the same
 `status_max_age_ms`, `issued_at_ms`, `valid_until_ms`, `accepted` and `refused`
-fields as the projection trial. Set `refused_without_output` to the observed
+fields as the status projection trial, omitting the Delta times and
+fingerprints because the issuer offer does not consume them. Set `refused_without_output` to the observed
 HTTP 503 and no-offer outcome, and `slot_reused_after_fresh_status` to the
 outcome of the retry. The issuer trial records offer creation and has no
 `not_after_ms` field.

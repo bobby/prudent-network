@@ -82,7 +82,7 @@ def worksheet(approval_sha256):
         "authority_sources": {
             site: {
                 phase: dict.fromkeys(("file_sha256", "deployment", "projection_federation_sha256",
-                                      "status_age", "issuer_status_age", "evidence"))
+                                      "status_age", "delta_age", "issuer_status_age", "evidence"))
                 for phase in SOURCE_PHASES
             }
             for site in SITES
@@ -230,17 +230,25 @@ def verify_source_files(arguments, approved, age, deployment, projection_federat
     return observed
 
 
-def check_status_age(trial, limits, *, issuer=False):
+def check_status_age(trial, limits, *, issuer=False, delta=False):
     if trial is None:
         return "missing-age-trial"
     outcome_field = "slot_reused_after_fresh_status" if issuer else "not_after_ms"
-    object_fields(trial, STATUS_AGE_TRIAL_FIELDS | {outcome_field}, "authority status age trial")
+    fields = STATUS_AGE_TRIAL_FIELDS | {outcome_field}
+    samples = STATUS_AGE_SAMPLE_FIELDS
+    if not issuer:
+        fields |= {"delta_issued_at_ms", "delta_valid_until_ms"}
+        samples = samples | {"delta_fingerprint"}
+    object_fields(trial, fields, "authority age trial")
     for key in ("status_max_age_ms", "issued_at_ms", "valid_until_ms"):
         if not duration(trial[key], minimum=1):
             raise InputError("invalid authority status age trial time")
     accepted, refused = trial["accepted"], trial["refused"]
     for sample in (accepted, refused):
-        object_fields(sample, STATUS_AGE_SAMPLE_FIELDS, "authority status age sample")
+        object_fields(sample, samples, "authority age sample")
+        if not issuer and (not text_pattern(sample["delta_fingerprint"], SHA256)
+                           or sample["delta_fingerprint"] == "0" * 64):
+            raise InputError("invalid Delta approval fingerprint")
         if (not duration(sample["earliest_ms"]) or not duration(sample["latest_ms"])
                 or sample["earliest_ms"] > sample["latest_ms"]
                 or not text_pattern(sample["status_sha256"], SHA256)
@@ -259,6 +267,19 @@ def check_status_age(trial, limits, *, issuer=False):
     issued, expires = trial["issued_at_ms"], trial["valid_until_ms"]
     if not 0 < expires - issued <= limits["signed_status_max_age_ms"]:
         return "age-boundary-unproven"
+    if not issuer:
+        start, end = trial["delta_issued_at_ms"], trial["delta_valid_until_ms"]
+        if not duration(start, minimum=1) or not duration(end, minimum=1):
+            raise InputError("invalid Delta approval interval")
+        if (accepted["delta_fingerprint"] != refused["delta_fingerprint"]
+                or not 0 < end - start <= MAX_SIGNED_STATUS_AGE_MS):
+            return "age-boundary-unproven"
+        # Isolate the selected cutoff. The other source must remain
+        # current throughout both attempts, including the refusal.
+        if delta:
+            issued, expires, start, end = start, end, issued, expires
+        if accepted["earliest_ms"] < start or refused["latest_ms"] >= min(end, start + age):
+            return "age-boundary-unproven"
     deadline = min(issued + age, expires)
     if (accepted["status_sha256"] != refused["status_sha256"]
             or any(sample["latest_ms"] - sample["earliest_ms"] > limits["max_clock_uncertainty_ms"]
@@ -284,12 +305,12 @@ def check_authority_sources(sites, approved, limits, deployment):
     age_failures = ("missing-age-trial", "age-policy-mismatch", "age-boundary-unproven", "unexpected-age-outcome")
     totals = dict.fromkeys(("pass", "missing", "digest-mismatch", "missing-deployment", "deployment-mismatch", *age_failures,
                             "missing-federation-policy", "federation-policy-mismatch",
-                            *(f"issuer-{failure}" for failure in age_failures)), 0)
+                            *(f"{source}-{failure}" for source in ("issuer", "delta") for failure in age_failures)), 0)
     for site, phases in sites.items():
         object_fields(phases, set(SOURCE_PHASES), "authority source observation phases")
         for phase, row in phases.items():
             object_fields(row, {"file_sha256", "deployment", "projection_federation_sha256",
-                                "status_age", "issuer_status_age", "evidence"},
+                                "status_age", "delta_age", "issuer_status_age", "evidence"},
                           "authority source observation")
             if all(value is None for value in row.values()):
                 totals["missing"] += 1
@@ -307,6 +328,7 @@ def check_authority_sources(sites, approved, limits, deployment):
                 if not all(text_pattern(value, SHA256) and value != "0" * 64 for value in observed.values()):
                     raise InputError("invalid observed authority deployment")
             projection = check_status_age(row["status_age"], limits)
+            delta = check_status_age(row["delta_age"], limits, delta=True)
             issuer = check_status_age(row["issuer_status_age"], limits, issuer=True)
             if row["file_sha256"] != approved[site][phase]:
                 totals["digest-mismatch"] += 1
@@ -320,6 +342,8 @@ def check_authority_sources(sites, approved, limits, deployment):
                 totals["federation-policy-mismatch"] += 1
             elif projection != "pass":
                 totals[projection] += 1
+            elif delta != "pass":
+                totals[f"delta-{delta}"] += 1
             elif issuer != "pass":
                 totals[f"issuer-{issuer}"] += 1
             else:
