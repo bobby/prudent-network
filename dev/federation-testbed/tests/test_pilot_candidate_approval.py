@@ -17,6 +17,11 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts/pilot-candidate-approval
 EMPTY_FEDERATION_POLICY = b"prudent-federation-publication-sites-v1\n"
 
 
+def clock_config(holdover, uncertainty):
+    return (f"[authenticated_time]\nmax_holdover_ms = {holdover}\n"
+            f"max_uncertainty_ms = {uncertainty}\n").encode()
+
+
 class PilotCandidateApprovalTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="private-candidate-approval-")
@@ -62,6 +67,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                     f"log_tls_root_der = {json.dumps(str(files['issuer-log-tls-root']))}\n"
                     f"{status_field} = {json.dumps(str(files[status_label]))}\n"
                 )
+                with files["issuer-config"].open("ab") as issuer:
+                    issuer.write(clock_config(3000 if site == "a" else 6000, 100))
                 files["projection-config"].write_text(
                     f"admission_snapshot_path = {json.dumps(str(files['projection-catalogue']))}\n"
                     f"site_root_pubkey_path = {json.dumps(str(files['projection-site-root']))}\n"
@@ -118,6 +125,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             },
             "receiver_rollout": {
                 site: {"receiver": f"{site}-r01", "runbook_sha256": "60" * 32,
+                       "configuration_sha256": {
+                           name: hashlib.sha256(f"{site}-{name}".encode()).hexdigest()
+                           for name in ("nebula-base", "nebula-ca", "publisher", "transport-ca", "receiver-env",
+                                        "receiver-time", "time-source-unit", "time-guard-unit", "time-drop-in",
+                                        "withdrawal-drop-in", "sync-unit", "sync-timer", "nebula-unit", "extra-01")
+                       },
                        "fallback": {component: {"release": "private-fallback", "runtime_version": "private prior version",
                                                 "sha256": hashlib.sha256(f"fallback-{component}".encode()).hexdigest()}
                                     for component in ("nebula", "time-guard")}}
@@ -271,9 +284,18 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def test_verify_artifacts_limits_fallback_to_approved_receiver_phase_and_runbook(self):
         runbook = self.directory / "private-runbook"
         runbook.write_bytes(b"approved procedure")
-        self.candidate["receiver_rollout"]["a"]["runbook_sha256"] = hashlib.sha256(runbook.read_bytes()).hexdigest()
+        plan = self.candidate["receiver_rollout"]["a"]
+        plan["runbook_sha256"] = hashlib.sha256(runbook.read_bytes()).hexdigest()
+        clock = clock_config(3000, 100)
+        plan["configuration_sha256"]["receiver-time"] = hashlib.sha256(clock).hexdigest()
         self.write_candidate()
         options = self.artifact_command("a-r01", "nebula", "time-guard")
+        configuration = self.candidate["receiver_rollout"]["a"]["configuration_sha256"]
+        for name in configuration:
+            path = self.directory / name
+            path.write_bytes(clock if name == "receiver-time" else f"a-{name}".encode())
+            options.extend(["--receiver-file", f"{name}={path}"])
+
         def check(phase, expected):
             result = self.invoke("verify-artifacts", *options, "--runbook", runbook, "--rollout-phase", phase)
             self.assertEqual(result.returncode, expected, result.stderr)
@@ -282,14 +304,47 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertNotIn(str(runbook), result.stderr)
             else:
                 self.assertEqual(json.loads(result.stdout)["rollout_phase"], phase)
+                self.assertEqual(json.loads(result.stdout)["configuration_sha256"], configuration)
+
         check("candidate-installed", 0)
+        for changed in (options[:-2], options[:-2] + options[-4:-2]):
+            result = self.invoke("verify-artifacts", *changed, "--runbook", runbook,
+                                 "--rollout-phase", "candidate-installed")
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+        for name in ("time-drop-in", "publisher", "nebula-ca", "extra-01"):
+            with self.subTest(name=name):
+                path = self.directory / name
+                original = path.read_bytes()
+                path.write_bytes(f"b-{name}".encode())
+                check("candidate-installed", 2)
+                path.write_bytes(original)
+        check("candidate-restored", 0)
         check("fallback-installed", 2)
         for name in ("nebula", "time-guard"):
             (self.directory / f"private={name}").write_bytes(f"fallback-{name}".encode())
         check("fallback-installed", 0)
+        guard = self.directory / "time-guard-unit"
+        guard.write_bytes(b"changed guard")
+        check("fallback-installed", 2)
+        guard.write_bytes(b"a-time-guard-unit")
         check("candidate-restored", 2)
         self.assertEqual(self.invoke("verify-artifacts", *options).returncode, 2)
         self.assertEqual(self.invoke("verify-artifacts", *options, "--rollout-phase", "fallback-installed").returncode, 2)
+        for raw in (clock_config(3001, 100), clock_config(3000, 101), clock_config("true", 100),
+                    b"# no clock", b"x" * 16385):
+            with self.subTest(clock=raw[:48]):
+                (self.directory / "receiver-time").write_bytes(raw)
+                configuration["receiver-time"] = hashlib.sha256(raw).hexdigest()
+                self.write_candidate()
+                approval = self.prepare()["approval_sha256"]
+                options[1] = options[3] = approval
+                check("fallback-installed", 2)
+        (self.directory / "receiver-time").write_bytes(clock)
+        configuration["receiver-time"] = hashlib.sha256(clock).hexdigest()
+        self.write_candidate()
+        options[1] = options[3] = self.prepare()["approval_sha256"]
+        check("fallback-installed", 0)
         runbook.write_bytes(b"replaced")
         check("fallback-installed", 2)
 
@@ -443,7 +498,12 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             argument for label, source in self.source_files["b", "restored"].items()
             for argument in ("--source", f"{label}={source}")
         ]
+        issuer = f'status_max_age_ms = 30000\nadmission_audience = "{self.candidate["deployment"]}"\n'.encode()
         for raw, message in (
+            (issuer, "missing authenticated time"),
+            (issuer + clock_config(6001, 100), "max_holdover_ms outside approved bounds"),
+            (issuer + clock_config(6000, 101), "max_uncertainty_ms outside approved bounds"),
+            (issuer + clock_config(6000, 0), "max_uncertainty_ms outside approved bounds"),
             (b'# private-marker', "issuer status age differs"),
             (b'status_max_age_ms = 30_001 # private-marker', "issuer status age differs"),
             (b'status_max_age_ms = 30000.0 # private-marker', "issuer status age differs"),
@@ -815,6 +875,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertIsNone(row["observed"])
                 builds = rollout["fallback"] if phase == "fallback-installed" else self.candidate["artifacts"][rollout["receiver"]]
                 row.update(observed={component: release.copy() for component, release in builds.items()},
+                           configuration_sha256=rollout["configuration_sha256"].copy(),
                            generation=receipt["target_generation"], inventory_sha256=receipt["inventory_sha256"],
                            retired_certificate_otherwise_valid=True, evidence="ev-9503")
                 for checks in row["traffic"].values():
@@ -1607,6 +1668,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for change, message in (
             ({"receiver": "b-r01"}, "approved receiver at each Site"),
             ({"fallback": self.candidate["artifacts"][receiver]}, "distinct approved fallback"),
+            ({"configuration_sha256": {}}, "invalid receiver configuration"),
+            ({"configuration_sha256": plan["configuration_sha256"] | {"publisher": "00" * 32}},
+             "invalid receiver configuration"),
+            ({"configuration_sha256": plan["configuration_sha256"] | {"extra-33": "99" * 32}},
+             "invalid receiver configuration"),
         ):
             with self.subTest(change=list(change)):
                 self.candidate["receiver_rollout"]["a"] = plan | change
@@ -1622,6 +1688,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         fallback = trial["phases"]["fallback-installed"]
         for changes, reason in (
             ({"observed": self.candidate["artifacts"]["a-r01"]}, "artifact-mismatch"),
+            ({"configuration_sha256": fallback["configuration_sha256"] | {"receiver-time": "88" * 32}},
+             "configuration-mismatch"),
             ({"generation": fallback["generation"] - 1}, "withdrawal-mismatch"),
             ({"inventory_sha256": "99" * 32}, "withdrawal-mismatch"),
             ({"traffic": {"ipv4-tcp": {"retired_denied": False, "control_delivered": True}}}, "traffic-failed"),
@@ -1636,7 +1704,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(report["review_checks_pass"])
                 self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
                 self.assertEqual(report["artifacts"]["receiver_rollout"][reason], 1)
-                for private in ("a-r01", "ev-9503", fallback["inventory_sha256"], "private-fallback"):
+                for private in ("a-r01", "ev-9503", fallback["inventory_sha256"], "private-fallback", "88" * 32):
                     self.assertNotIn(private, result.stdout + result.stderr)
 
     def test_receiver_rollout_requires_the_second_operator_on_the_approved_runbook(self):

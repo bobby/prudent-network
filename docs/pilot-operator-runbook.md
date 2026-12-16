@@ -69,9 +69,14 @@ the second operator follow the pinned deployment and rollback procedure with
 local console access. Verify the digests of the candidate, its approved
 fallback and the procedure before changing installed software. Repeat
 `verify-artifacts` with the appropriate rollout phase and runbook before
-each change. Only the approved fallback may replace the candidate.
-Preserve the
-configured pins, receiver state and startup guards throughout the exercise.
+each change. Supply the [approved configuration files](pilot-field-acceptance.md#verify-the-deployed-artifacts)
+during staging and recheck the installed files in each phase. Use
+`systemctl cat` and `systemctl show` to compare the loaded service paths,
+arguments and drop-ins with the approved list. Check the Nebula configuration
+directory for additional fragments and verify which CA and publisher pins
+the services read. Keep service output private. Stop on an unexpected file,
+override or path. Preserve receiver state and startup guards throughout
+the exercise.
 Stop if the fallback cannot preserve the authenticated time check or apply
 the current signed withdrawal.
 

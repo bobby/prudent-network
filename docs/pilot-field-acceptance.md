@@ -36,7 +36,7 @@ All durations are in integer milliseconds.
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
 | `site_privacy` | An object with entries `a` and `b`. Each entry contains `policy_sha256` for the Site's private privacy policy record and a `retention_ms` object mapping each approved retained store label, such as `store-01`, to its positive maximum age in milliseconds. List all retained stores, using at most 32 labels per Site. |
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
-| `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
+| `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, the [static file digests](#verify-the-deployed-artifacts) in `configuration_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both endpoints in every case and phase, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
@@ -186,7 +186,15 @@ Set `status_max_age_ms` and `admission_audience` at the top level of the
 [Site enrollment service configuration](site-enrollment-service.md) to the
 approved retained authority bound and deployment ID. The command checks
 both settings in the exact TOML bytes it hashes and compares the supplied
-projection settings with the approval. Save the private report and copy
+projection settings with the approval. Both initial and restored issuer
+configurations must include `[authenticated_time]`. Its positive integer
+`max_holdover_ms` and `max_uncertainty_ms` must fit within the Site's
+approved holdover and the joint `max_clock_uncertainty_ms`, respectively.
+The same checks apply to the trial receiver's time file in every rollout
+phase. The daemon still validates the full configuration and the field
+exercise measures actual clock behavior.
+
+Save the private report and copy
 its `file_sha256`, `deployment`, and `projection_federation_sha256` into
 the matching Site and phase under `authority_sources` in the outage
 worksheet. At each Site and phase the joint review checks the approved
@@ -878,6 +886,16 @@ the observation. The checker compares the observations with the approved
 values. Artifact provenance, installation and the reported versions require
 operator verification.
 
+For the two receiver trials, record the lowercase SHA-256 of each static
+file in the Site’s `receiver_rollout` entry under `configuration_sha256`.
+Use the labels in the command below. The approved configuration stays
+fixed during the binary rollback. Include any additional static fragments,
+unit overrides or CA files as `extra-01` through `extra-32` and document the
+mapping in the private runbook. Keep keys in separate files and supply only
+public pins and configuration without inline secrets. The receiver generates
+`90-prudent-withdrawals.yaml` from the separately verified withdrawal.
+Keep that file and the changing continuity state outside this static list.
+
 Before installing, run `verify-artifacts` for each target with every approved
 component. Use the exact package, executable or image that the candidate
 digest covers. For example, stage the first receiver installation with the
@@ -891,15 +909,25 @@ python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-art
   --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
   --target "$trial_receiver" --rollout-phase candidate-installed --runbook "$private_runbook" \
-  --component "nebula=$staged_nebula" --component "time-guard=$staged_time_guard"
+  --component "nebula=$staged_nebula" --component "time-guard=$staged_time_guard" \
+  --receiver-file "nebula-base=$nebula_base_yaml" --receiver-file "nebula-ca=$nebula_ca" \
+  --receiver-file "publisher=$publisher_cbor" --receiver-file "transport-ca=$transport_ca" \
+  --receiver-file "receiver-env=$receiver_env" --receiver-file "receiver-time=$receiver_time_toml" \
+  --receiver-file "nebula-unit=$nebula_unit" --receiver-file "time-source-unit=$time_source_unit" \
+  --receiver-file "time-guard-unit=$time_guard_unit" --receiver-file "time-drop-in=$time_drop_in" \
+  --receiver-file "withdrawal-drop-in=$withdrawal_drop_in" \
+  --receiver-file "sync-unit=$withdrawal_sync_unit" --receiver-file "sync-timer=$withdrawal_sync_timer"
 ```
 
 For the other trial phases, select `fallback-installed` or `candidate-restored`
 and supply the corresponding files. Only the approved trial receiver at
-each Site can use the fallback roster. For ordinary deployments omit both
-`--rollout-phase` and `--runbook`. For example, an iOS endpoint requires
+each Site can use the fallback roster. Supply one `--receiver-file LABEL=FILE` for each extra file.
+For ordinary package checks omit `--rollout-phase`, `--runbook` and
+`--receiver-file`. For example, an iOS endpoint requires
 `simplex`, `nebula` and `witness`. Use nonempty local regular files up to
-2 GiB per component and 8 MiB for the runbook.
+2 GiB per component, 16 KiB for `receiver-time` and 8 MiB each for the
+runbook and remaining configuration files. Receiver trials require Python
+3.11 or newer.
 
 Stop on a nonzero exit. Keep the successful JSON with the restricted
 installation record. It identifies the approval, target, phase and measured
@@ -933,7 +961,11 @@ authenticated time guard. Follow the
 [receiver runbook](pilot-operator-runbook.md#exercise-a-receiver-deployment-and-rollback).
 
 In each phase, record both installed artifact versions and digests in
-`observed`. From the receiver’s verified acknowledgement, record the applied
+`observed`. Repeat the file check on the installed receiver and record the
+resulting `configuration_sha256` map in that phase. Verify the loaded units,
+overrides and paths against the runbook. A digest comparison alone cannot
+tell which files the services used. From the receiver’s verified
+acknowledgement, record the applied
 `generation` and `inventory_sha256`. The reviewer compares both with the
 signed publication used in the joint withdrawal review. Use the same
 still-valid withdrawn credential and the retained control on every listed

@@ -5,6 +5,8 @@ import os
 import re
 import stat
 
+import pilot_outage
+import pilot_time
 from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one
 
 VERSION = re.compile(r"[!-~](?:[ -~]{0,94}[!-~])?")
@@ -13,6 +15,15 @@ MOBILE_PLATFORMS = ("ios", "android")
 SITES = ("a", "b")
 ROLLOUT_PHASES = ("candidate-installed", "fallback-installed", "candidate-restored")
 ROLLOUT_PATH_CHECKS = ("retired_denied", "control_delivered")
+# The receiver changes binaries while the approved trust configuration stays
+# fixed. The generated withdrawal fragment has its own signed publication.
+RECEIVER_FILES = frozenset({
+    "nebula-base", "nebula-ca", "publisher", "transport-ca", "receiver-env",
+    "receiver-time", "time-source-unit", "time-guard-unit", "time-drop-in",
+    "withdrawal-drop-in", "sync-unit", "sync-timer", "nebula-unit",
+})
+EXTRA_FILES = frozenset(f"extra-{index:02}" for index in range(1, 33))
+MAX_RECEIVER_FILE_BYTES = 8 * 1024**2
 MOBILE_CHECKS = (
     "same_device_host_key_verified", "different_host_key_rejected", "different_deployment_rejected",
     "certificate_imported", "renewal_certificate_matched_after_restart", "retired_certificate_otherwise_valid",
@@ -66,10 +77,18 @@ def validate_mobile_roster(mobile, delivery, withdrawal):
             raise InputError("mobile trial requires a distinct list of approved receivers")
 
 
+def validate_receiver_files(files):
+    if (not isinstance(files, dict) or not RECEIVER_FILES <= files.keys() <= RECEIVER_FILES | EXTRA_FILES
+            or not all(text_pattern(value, SHA256) and value != "0" * 64 for value in files.values())):
+        raise InputError("invalid receiver configuration file roster or digest")
+
+
 def validate_receiver_rollout(rollout, artifacts, receivers):
     object_fields(rollout, set(SITES), "approved receiver rollout Sites")
     for site, plan in rollout.items():
-        object_fields(plan, {"receiver", "runbook_sha256", "fallback"}, "approved receiver rollout")
+        object_fields(plan, {"receiver", "runbook_sha256", "fallback", "configuration_sha256"},
+                      "approved receiver rollout")
+        validate_receiver_files(plan["configuration_sha256"])
         label = plan["receiver"]
         if not isinstance(label, str) or label not in receivers[site]:
             raise InputError("rollout requires an approved receiver at each Site")
@@ -115,36 +134,55 @@ def file_digest(path, limit):
     return digest.hexdigest()
 
 
-def verify_files(candidate, target, components, phase, runbook):
+def file_paths(entries, expected):
+    if len(entries) != len(expected):
+        raise InputError("expected the complete approved file roster")
+    paths = {}
+    for entry in entries:
+        name, _, path = entry.partition("=")
+        if not path or name not in expected or name in paths:
+            raise InputError("expected each approved file exactly once")
+        paths[name] = path
+    return paths
+
+
+def verify_files(candidate, target, components, phase, runbook, receiver_files):
     releases = candidate["artifacts"].get(target)
     if releases is None:
         raise InputError("target outside approved artifact roster")
     plan = None
     if phase is not None:
-        plan = next((item for item in candidate["receiver_rollout"].values()
+        site = next((site for site, item in candidate["receiver_rollout"].items()
                      if item["receiver"] == target), None)
-        if plan is None or runbook is None:
+        if site is None or runbook is None:
             raise InputError("rollout requires an approved trial receiver and runbook")
+        plan = candidate["receiver_rollout"][site]
         if phase == "fallback-installed":
             releases = plan["fallback"]
-    elif runbook is not None:
-        raise InputError("runbook requires a rollout phase")
+    elif runbook is not None or receiver_files:
+        raise InputError("receiver files and runbook require a rollout phase")
 
-    if len(components) != len(releases):
-        raise InputError("expected the complete approved component roster")
-    paths = {}
-    for entry in components:
-        name, _, path = entry.partition("=")
-        if not path or name not in releases or name in paths:
-            raise InputError("expected each approved component exactly once")
-        paths[name] = path
-
-    if plan and file_digest(runbook, MAX_RUNBOOK_BYTES) != plan["runbook_sha256"]:
-        raise InputError("runbook differs from the approved procedure")
+    paths = file_paths(components, releases)
+    configuration = {}
+    if plan:
+        approved = plan["configuration_sha256"]
+        files = file_paths(receiver_files, approved)
+        raw, _ = pilot_outage.read_source_file(files.pop("receiver-time"), "receiver-time")
+        configuration = {name: file_digest(path, MAX_RECEIVER_FILE_BYTES) for name, path in files.items()}
+        configuration["receiver-time"] = hashlib.sha256(raw).hexdigest()
+        if configuration != approved:
+            raise InputError("receiver configuration differs from the approved deployment")
+        pilot_time.check_config(
+            pilot_outage.parse_source_config(raw, "receiver-time"),
+            candidate["site_time_sources"][site]["max_holdover_ms"],
+            candidate["operating_limits"]["max_clock_uncertainty_ms"],
+        )
+        if file_digest(runbook, MAX_RUNBOOK_BYTES) != plan["runbook_sha256"]:
+            raise InputError("runbook differs from the approved procedure")
     measured = {name: file_digest(path, MAX_PACKAGE_BYTES) for name, path in paths.items()}
     if any(measured[name] != release["sha256"] for name, release in releases.items()):
         raise InputError("artifact differs from the approved deployment")
-    return measured
+    return measured, configuration
 
 
 def mobile_traffic(trial, receivers):
@@ -168,6 +206,7 @@ def rollout_worksheet(rollout, receivers):
             "phases": {
                 phase: {
                     "observed": None,
+                    "configuration_sha256": None,
                     "generation": None,
                     "inventory_sha256": None,
                     "retired_certificate_otherwise_valid": None,
@@ -236,8 +275,8 @@ def check_mobile(observations, mobile, receivers):
             "mobile_checks_pass": totals["pass"] == len(MOBILE_PLATFORMS)}
 
 
-def rollout_phase(row, releases, paths, publication):
-    object_fields(row, {"observed", "generation", "inventory_sha256",
+def rollout_phase(row, releases, configuration, paths, publication):
+    object_fields(row, {"observed", "configuration_sha256", "generation", "inventory_sha256",
                         "retired_certificate_otherwise_valid", "traffic", "evidence"}, "receiver rollout phase")
     object_fields(row["traffic"], set(paths), "receiver rollout paths")
     traffic = []
@@ -255,6 +294,9 @@ def rollout_phase(row, releases, paths, publication):
     object_fields(row["observed"], set(releases), "observed rollout component roster")
     for release in row["observed"].values():
         validate_release(release)
+    validate_receiver_files(row["configuration_sha256"])
+    if row["configuration_sha256"] != configuration:
+        return "configuration-mismatch"
     if row["observed"] != releases:
         return "artifact-mismatch"
     if (row["generation"], row["inventory_sha256"]) != (publication["generation"], publication["inventory_sha256"]):
@@ -266,7 +308,8 @@ def rollout_phase(row, releases, paths, publication):
 
 def check_receiver_rollout(observed, rollout, artifacts, receivers, publication):
     object_fields(observed, set(SITES), "observed receiver rollout Sites")
-    counts = dict.fromkeys(("pass", "missing", "artifact-mismatch", "withdrawal-mismatch", "traffic-failed"), 0)
+    counts = dict.fromkeys(("pass", "missing", "artifact-mismatch", "configuration-mismatch",
+                            "withdrawal-mismatch", "traffic-failed"), 0)
     operator_pass = 0
     for site, plan in rollout.items():
         trial = observed[site]
@@ -284,7 +327,8 @@ def check_receiver_rollout(observed, rollout, artifacts, receivers, publication)
         object_fields(phases, set(ROLLOUT_PHASES), "receiver rollout phases")
         for phase, row in phases.items():
             releases = plan["fallback"] if phase == "fallback-installed" else artifacts[label]
-            counts[rollout_phase(row, releases, receivers[site][label], publication)] += 1
+            outcome = rollout_phase(row, releases, plan["configuration_sha256"], receivers[site][label], publication)
+            counts[outcome] += 1
     expected = len(SITES) * len(ROLLOUT_PHASES)
     return counts | {"expected": expected, "operator_pass": operator_pass,
                      "receiver_rollout_checks_pass": operator_pass == len(SITES) and counts["pass"] == expected}

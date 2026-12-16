@@ -26,7 +26,7 @@ HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 FEDERATION_SITE = re.compile(rf"did:web:{HOST_LABEL}(?:\.{HOST_LABEL})*\.?")
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 # Match the stock binaries' limits for their TOML configuration.
-SOURCE_CONFIG_LIMITS = {"issuer-config": 16 * 1024, "projection-config": 64 * 1024}
+SOURCE_CONFIG_LIMITS = {"issuer-config": 16 * 1024, "receiver-time": 16 * 1024, "projection-config": 64 * 1024}
 # The signed Prudent status format caps the interval at 24 hours.
 MAX_SIGNED_STATUS_AGE_MS = 86_400_000
 STATUS_AGE_TRIAL_FIELDS = {
@@ -202,7 +202,7 @@ def check_source_references(configs, files):
         raise InputError("configured projection status pins differ from the approved set")
 
 
-def verify_source_files(arguments, approved, age, deployment, projection_federation_sha256):
+def verify_source_files(arguments, approved, age, deployment, projection_federation_sha256, holdover, uncertainty):
     if projection_federation_sha256 != approved["federation-policy"]:
         raise InputError("projection federation publication Sites differ from the approved policy")
     if len(arguments) != len(approved):
@@ -226,6 +226,7 @@ def verify_source_files(arguments, approved, age, deployment, projection_federat
             configs[label] = parse_source_config(raw, label)
         observed[label] = digest
     check_issuer_config(configs["issuer-config"], age, deployment)
+    pilot_time.check_config(configs["issuer-config"], holdover, uncertainty)
     check_source_references(configs, files)
     return observed
 

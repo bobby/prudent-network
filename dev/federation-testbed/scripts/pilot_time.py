@@ -18,6 +18,16 @@ BOUNDED = ("holdover", "holdover-expired", "uncertainty-exceeded", "fresh-time-r
 MEASUREMENTS = {"observation_age_upper_ms", "clock_uncertainty_ms", "new_observation"}
 
 
+def check_config(config, holdover, uncertainty):
+    clock = config.get("authenticated_time")
+    if not isinstance(clock, dict):
+        raise InputError("missing authenticated time configuration")
+    for key, limit in (("max_holdover_ms", holdover), ("max_uncertainty_ms", uncertainty)):
+        value = clock.get(key)
+        if not duration(value, minimum=1) or value > limit:
+            raise InputError(f"authenticated time {key} outside approved bounds")
+
+
 def validate_site_policies(policies):
     object_fields(policies, set(SITES), "Site time policies")
     for policy in policies.values():

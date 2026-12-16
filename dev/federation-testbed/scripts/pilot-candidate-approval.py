@@ -282,6 +282,7 @@ def main(argv=None):
     packages.add_argument("--component", metavar="NAME=FILE", action="append", required=True)
     packages.add_argument("--rollout-phase", choices=pilot_artifacts.ROLLOUT_PHASES)
     packages.add_argument("--runbook", type=Path)
+    packages.add_argument("--receiver-file", metavar="NAME=FILE", action="append", default=[])
     commands.add_parser("artifact-worksheet", parents=[files, approvals],
                         help="list required artifact and mobile enrollment observations")
     commands.add_parser("simplex-worksheet", parents=[files, approvals],
@@ -315,6 +316,7 @@ def main(argv=None):
                 federation_digest = hashlib.sha256(federation_policy).hexdigest()
                 observed = pilot_outage.verify_source_files(
                     args.source, approved, args.status_max_age_ms, deployment, federation_digest,
+                    candidate["site_time_sources"][args.site]["max_holdover_ms"], limits["max_clock_uncertainty_ms"],
                 )
                 status, report = 0, {
                     "version": 1,
@@ -332,14 +334,16 @@ def main(argv=None):
             elif args.command == "privacy-worksheet":
                 status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
             elif args.command == "verify-artifacts":
-                measured = pilot_artifacts.verify_files(
-                    candidate, args.target, args.component, args.rollout_phase, args.runbook,
+                measured, configuration = pilot_artifacts.verify_files(
+                    candidate, args.target, args.component, args.rollout_phase, args.runbook, args.receiver_file,
                 )
                 status, report = 0, {
                     "version": 1, "approval_sha256": binding["approval_sha256"],
                     "target": args.target, "rollout_phase": args.rollout_phase,
                     "file_sha256": measured,
                 }
+                if configuration:
+                    report["configuration_sha256"] = configuration
             elif args.command == "artifact-worksheet":
                 status, report = 0, pilot_artifacts.worksheet(
                     binding["approval_sha256"], candidate["artifacts"], candidate["mobile_enrollment"], receivers,
