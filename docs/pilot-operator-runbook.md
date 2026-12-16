@@ -66,6 +66,43 @@ record and compares observations before either Site signs off.
   on the enrolled devices.
   [SimpleX app settings](https://simplex.chat/docs/guide/app-settings.html) · [Notification settings](https://simplex.chat/docs/guide/notifications.html)
 
+## Hand off an update while offline
+
+Before disconnecting, have each Site give its second administrator local
+access to the approved procedure, candidate and fallback files, verification
+tools, console and restricted incident record. Agree how to reach the duty
+operator at each Site independently of the service being tested. Include
+the local stop decision and the contact to use if the other Site is
+unreachable. Keep contact details in the restricted copy.
+
+Use the [approval check](pilot-field-acceptance.md#before-the-drill)
+against both operators’ independently retained confirmations. Verify the
+running release and record the current signed publication and receiver
+acknowledgement. Establish baseline delivery for the retained control and
+denial for the withdrawn credential. Confirm sufficient remaining
+authorization and clock coverage for the exercise. Stop if a limit expires.
+
+Rehearse a release mix-up **in staging only** with the second administrator
+at the console. The first administrator observes without prompting.
+
+1. Run the [receiver file check](pilot-field-acceptance.md#verify-the-deployed-artifacts)
+   with the candidate packages, approved runbook, all static files and
+   `--rollout-phase candidate-installed`. Expect exit 0.
+2. Repeat the check pointing **both** component paths at the approved
+   fallback packages. Keep the same target, phase, configuration and
+   approvals. Expect exit 2, empty stdout and the diagnostic
+   `artifact differs from the approved deployment`. A missing file or
+   invalid approval does not exercise this case. Never install the staged
+   files during this check.
+3. Have the second administrator handle the mismatch using the [incident
+   procedure](#respond-to-an-incident). Compare running versions and
+   withdrawal state with baseline. Restage the candidate from the verified
+   local copy and repeat step 1. If step 2 accepted the fallback, keep the
+   rollout stopped even if this last check succeeds.
+4. Once cleared, perform the [receiver rollout](#exercise-a-receiver-deployment-and-rollback).
+   Record the handoff separately from the three installed phases. A staging
+   result cannot establish that a running receiver enforces the withdrawal.
+
 ## Exercise a receiver deployment and rollback
 
 At each Site use a synthetic trial receiver from the approved roster. Have
@@ -335,6 +372,35 @@ and status authority changes in the field acceptance record.
    expanding the trial and preserve the last applied receiver blocklists.
    Keep observations for the second operator and reviewer in restricted
    storage. The [field record](pilot-field-acceptance.md) defines what to share.
+
+## Respond to an incident
+
+1. Stop the affected operation and further rollout. Record the Site, run,
+   last known good observation, detection time and clock uncertainty in the
+   [restricted incident record](pilot-field-acceptance.md#record-the-incident-handoff).
+   Tell the local duty operator what is affected, what has stopped and what
+   remains unknown. Use the agreed independent contact route. If the other
+   Site cannot be reached, keep the affected cross-Site path paused and
+   record the pending notification for delivery on reconnect.
+2. Follow the applicable row below. If the scope is uncertain, keep the
+   trial paused. Preserve current withdrawal state and authority history.
+   Keep diagnostics within the approved access and retention limits.
+3. Have the second administrator repeat the affected checks and record the
+   result, including failures. Reconcile both Sites’ observations after
+   reconnect. Obtain both operators’ agreement before resuming the joint
+   trial. A change to the approved candidate, roster, routes or limits
+   requires a new run and fresh approvals.
+4. If a product defect is suspected, follow the [private reporting
+   procedure](../SECURITY.md) when connectivity permits. Keep the affected
+   case open for remediation and [independent retest](independent-pilot-review.md#findings-remediation-and-publication).
+   Share only the synthetic case label, outcome and restricted reference
+   in the field summary.
+
+| Observation | Immediate action | Evidence before resuming |
+| --- | --- | --- |
+| Staged release, configuration or runbook mismatch | Isolate the staged files. Check the intended phase, provenance, approved digests and actual loaded paths. Keep the running receiver unchanged if its baseline still holds. | Explain the difference, verify the correct set again and repeat both traffic controls. If installed state changed, follow [restore or rollback](#restore-or-roll-back). |
+| Withdrawn access still succeeds past the deadline, or authority or clock bounds cannot be established | Stop the affected ingress and suspend issuance depending on the uncertain authority. Preserve the signed publication and retained floors. | Reconcile [time and authority](#exercise-outage-and-return-to-service) before a supervised test. Verify denial of established and fresh traffic at every affected ingress with an otherwise valid withdrawn credential and successful delivery by the retained control. |
+| Unexpected correspondent code, group access or relay destination | Pause affected conversations and transfers. Inform participants through the independent channel. Keep conversation keys on devices. | Repeat [device verification](pilot-field-acceptance.md#verify-the-correspondent-at-the-device), [group checks](pilot-field-acceptance.md#verify-private-group-access) and [relay and privacy checks](pilot-field-acceptance.md#record-privacy-and-retention-at-each-site) as applicable. Record possible prior exposure separately. |
 
 ## Restore or roll back
 

@@ -348,6 +348,20 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout)["configuration_sha256"], configuration)
 
         check("candidate-installed", 0)
+        # Offline handoff drill. Only the staged package paths change.
+        fallback_options = options.copy()
+        for name in ("nebula", "time-guard"):
+            package = self.directory / f"fallback-{name}"
+            package.write_bytes(f"fallback-{name}".encode())
+            original = self.directory / f"private={name}"
+            index = fallback_options.index(f"{name}={original}")
+            fallback_options[index] = f"{name}={package}"
+        result = self.invoke("verify-artifacts", *fallback_options, "--runbook", runbook,
+                             "--rollout-phase", "candidate-installed")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("artifact differs from the approved deployment", result.stderr)
+        check("candidate-installed", 0)
         for changed in (options[:-2], options[:-2] + options[-4:-2]):
             result = self.invoke("verify-artifacts", *changed, "--runbook", runbook,
                                  "--rollout-phase", "candidate-installed")
@@ -362,8 +376,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 path.write_bytes(original)
         check("candidate-restored", 0)
         check("fallback-installed", 2)
-        for name in ("nebula", "time-guard"):
-            (self.directory / f"private={name}").write_bytes(f"fallback-{name}".encode())
+        options = fallback_options
         check("fallback-installed", 0)
         guard = self.directory / "time-guard-unit"
         guard.write_bytes(b"changed guard")

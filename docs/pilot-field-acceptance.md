@@ -1401,12 +1401,35 @@ passing mobile withdrawals. Use the worksheets and individual
 checkers to diagnose invalid evidence. Recovery and independent review still
 require their own records.
 
+## Record the incident handoff
+
+Keep one restricted entry per Site and case alongside the approval record.
+Use the [offline update rehearsal](pilot-operator-runbook.md#hand-off-an-update-while-offline)
+to observe whether the second administrator can stop an incorrect release,
+escalate and recover using only the staged materials. Use the same format
+for an [unexpected incident](pilot-operator-runbook.md#respond-to-an-incident).
+Distinguish planned exercises from actual events.
+
+| Observation | Restricted record |
+| --- | --- |
+| Starting state | Run ID, approval digest, Site, case, procedure digest, affected path, performing administrator and observer, last verified versions and withdrawal generation |
+| Detection and containment | Expected and actual outcome, time and uncertainty, operation stopped, scope, retained controls, evidence reference and any assistance needed |
+| Escalation | Local decision owner, notification and acknowledgement times at each Site, unreachable parties and follow-up on reconnect |
+| Recovery | Cause or unresolved uncertainty, corrective action, repeated file and traffic results, evidence reference, decision and operator sign-offs |
+
+Keep the handoff open if the expected rejection was absent, if an operator
+had to supply missing steps or if containment, notification or recovery
+remains unconfirmed. Correct the procedure and repeat an assisted exercise
+independently. The joint CLI summary and the installed rollout worksheet
+do not attest to this handoff.
+
 ## Return to baseline and sign off
 
 Return each site to its approved baseline after testing. Verify the retained
 device can still communicate, the withdrawn device remains denied, and the
 restored relay configuration uses only the approved destinations. Record any
-exceptions and rehearse incident escalation with the Site operators.
+exceptions and review the [incident handoff](#record-the-incident-handoff)
+with the Site operators.
 
 Use the separate [ATAK/HaLow hardware comparison record](halow-field-comparison.md).
 Missing receiver observations fail the affected criterion. Record failed or
