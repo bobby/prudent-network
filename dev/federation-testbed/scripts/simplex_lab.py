@@ -1,6 +1,6 @@
 """Reusable SimpleX clients and relays for isolated synthetic drills."""
 
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 import hashlib
 import ipaddress
 import json
@@ -241,11 +241,11 @@ def open_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_
     return ChatClient(stack, node, command, api_port)
 
 
-def restart_chat(stack, node, directory, binary, name, smp, xftp):
+def restart_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_API_PORT):
     stack.close()
     listeners = run(*namespace(node, "ss", "-H", "-lnt"))
-    require(f":{CHAT_API_PORT} " not in listeners, "the original SimpleX client is still listening")
-    client = open_chat(stack, node, directory, binary, name, smp, xftp)
+    require(f":{api_port} " not in listeners, "the original SimpleX client is still listening")
+    client = open_chat(stack, node, directory, binary, name, smp, xftp, api_port=api_port)
     client.ready()
     return client
 
@@ -417,10 +417,58 @@ def verify_namesake_contact(owner, second):
     require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
             and newcomer["contactId"] != original["contactId"] and alias != "Bob",
             "the same-named profile did not receive a distinct contact identity")
-    reject_other_contact_code(owner, alias, "Bob")
+    prior = owner.command("/code Bob")["connectionCode"]
+    for client, peer in ((owner, alias), (second, "Alice")):
+        current = client.command(f"/code {peer}")
+        require(current["connectionCode"] != prior and "connectionCode" not in current["contact"]["activeConn"],
+                "the new profile inherited the old contact code or verification")
+        rejected = client.command(f"/verify {peer} {prior}")
+        require(rejected["type"] == "connectionVerified" and rejected["verified"] is False
+                and "connectionCode" not in client.command(f"/code {peer}")["contact"]["activeConn"],
+                "the new profile accepted the prior contact code")
     verify_contact(owner, second, "Alice", alias)
 
     return alias
+
+
+def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp):
+    """Start with an empty chat database on Bob's unchanged network endpoint."""
+    prior = alice.command("/code Bob")
+    previous = bob.command("/code Alice")
+    require(prior["connectionCode"] == previous["connectionCode"]
+            and all("connectionCode" in result["contact"]["activeConn"] for result in (prior, previous)),
+            "the original correspondent was not verified at both endpoints")
+    profile = directory / "changed-app-key"
+    profile.mkdir(mode=0o700)
+    with ExitStack() as stack:
+        args = (stack, node, profile, binary, "Bob", smp, xftp)
+        changed = open_chat(*args, api_port=CHAT_API_PORT + 1)
+        changed.ready()
+        alias = verify_namesake_contact(alice, changed)
+        current = alice.command(f"/code {alias}")
+        exchange(alice, changed, alias, "synthetic-new-profile-message")
+        exchange(changed, alice, "Alice", "synthetic-new-profile-reply")
+        changed = restart_chat(*args, api_port=CHAT_API_PORT + 1)
+        for client, peer, expected in (
+            (alice, alias, current), (changed, "Alice", current),
+            (alice, "Bob", prior), (bob, "Alice", previous),
+        ):
+            result = client.command(f"/code {peer}")
+            require(result["connectionCode"] == expected["connectionCode"]
+                    and "connectionCode" in result["contact"]["activeConn"],
+                    "verification did not persist separately across the profile restart")
+        exchange(alice, bob, "Bob", "synthetic-original-profile-message")
+        exchange(alice, changed, alias, "synthetic-reopened-profile-message")
+        exchange(changed, alice, "Alice", "synthetic-reopened-profile-reply")
+        ratchet = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
+    return {
+        "same_network_endpoint": True,
+        "prior_verification_inherited": False,
+        "prior_code_rejected_at_both_endpoints": True,
+        "fresh_verification_preserved_after_restart": True,
+        "direct_delivery_after_restart": "delivered_both_directions",
+        "direct_reported_pq_ratchet": ratchet,
+    }
 
 
 def verify_group_sender_attribution(owner, first, second):

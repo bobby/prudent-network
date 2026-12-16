@@ -326,6 +326,15 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        let changed = &simplex["changed_app_key"];
+        assert_eq!(changed["same_network_endpoint"], true);
+        assert_eq!(changed["prior_verification_inherited"], false);
+        assert_eq!(changed["prior_code_rejected_at_both_endpoints"], true);
+        assert_eq!(changed["fresh_verification_preserved_after_restart"], true);
+        assert_eq!(
+            changed["direct_delivery_after_restart"],
+            "delivered_both_directions"
+        );
         let separate_group = &simplex["separate_group"];
         assert_eq!(separate_group["uninvited_join"], "rejected");
         assert_eq!(

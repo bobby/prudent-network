@@ -777,7 +777,7 @@ samples. This checks on-disk exposure in the selected configuration. It
 leaves in-memory behavior, network metadata and field retention to the
 independent review and field trial.
 
-Use `--restart-check` to stop both local relays and one client. The
+Use `--restart-check` to stop both local relays and the original clients. The
 probe restarts from the same relay configuration and client database, checks
 that the listeners actually stopped and that the relay identities and
 correspondent code stay the same, then exchanges fresh text and verifies a
@@ -785,6 +785,17 @@ fresh file transfer. The namespace never has an internet route. The hosted
 Consumer evidence job runs the restart and group checks together. This
 exercise covers orderly local process restarts. The two-site drill also
 needs powered physical links and recovery from unexpected interruption.
+
+The LAN restart drill and the signed Nebula drill also exercise
+`changed-app-key` from the field worksheet. A second, empty SimpleX database
+runs alongside the original on the same network node with the same display
+name. In the Nebula drill both use the same running tunnel and certificate.
+Both endpoints must reject the previous contact code and verify the new
+one before the probe sends text. The probe reopens the new database,
+checks both contacts still have their own verified codes, and sends fresh
+messages to each. Only aggregate outcomes appear in `changed_app_key`.
+This models a profile reset. The original profile stays online as a control.
+The field trial still requires people to compare codes on their devices.
 
 Use `--egress-check` on Linux with nftables to check where the pinned
 clients and local relays attempt to send traffic. A separate isolated bridge

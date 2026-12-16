@@ -17,7 +17,7 @@ from simplex_lab import (
     CHAT_API_PORT, SEPARATE_PRIVATE_GROUP, check_disconnected, checked_assets, connect_contacts, exchange, has_message,
     open_chat, private_group_pq_ratchet, relay, require, reject_other_contact_code, verify_contact,
     verify_direct_pq_ratchet, verify_group_removal, verify_group_separation, verify_group_sender_attribution,
-    verify_transfer,
+    verify_changed_app_key, verify_transfer,
 )
 
 
@@ -134,6 +134,10 @@ def conduct(directory, assets, group_check, restart_check):
                 report["restart_recovery"]["sampled_group_pair_reported_pq_ratchet"] = private_group_pq_ratchet(
                     alice, carol, private, "Alice", "Carol",
                 )
+            report["changed_app_key"] = verify_changed_app_key(
+                alice, restarted_bob, bob_node, directory, chat, smp, xftp,
+            )
+            check_disconnected(nodes)
         return report
 
 

@@ -555,7 +555,7 @@ def install_routed_egress_guard(nodes):
     echo_ipv4 = ", ".join(f"10.252.0.{index}" for index in (1, PARTITIONED_RECEIVER))
     echo_ipv6 = ", ".join(overlay_ipv6(index) for index in (1, PARTITIONED_RECEIVER))
     api = simplex_lab.CHAT_API_PORT
-    # Only the fixture's Nebula peers, application relays, loopback API
+    # Only the fixture's Nebula peers, application relays, loopback APIs
     # and expected TCP/UDP lab probes need to leave the routed client.
     rules = f"""
 table inet {EGRESS_TABLE} {{
@@ -563,8 +563,8 @@ table inet {EGRESS_TABLE} {{
     chain output {{
         type filter hook output priority 0; policy accept;
         meta l4proto != {{ tcp, udp }} return
-        oifname "lo" ip daddr 127.0.0.1 tcp dport {api} accept
-        oifname "lo" ip daddr 127.0.0.1 tcp sport {api} ct state established accept
+        oifname "lo" ip daddr 127.0.0.1 tcp dport {{ {api}, {api + 1} }} accept
+        oifname "lo" ip daddr 127.0.0.1 tcp sport {{ {api}, {api + 1} }} ct state established accept
         oifname "upstream" ip daddr {{ {peers} }} udp sport 4242 udp dport 4242 accept
         oifname "nebula0" ip daddr 10.252.0.1 tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} accept
         oifname "nebula0" ip daddr {{ {echo_ipv4} }} meta l4proto {{ tcp, udp }} th dport {SERVICE_PORT} accept
@@ -686,7 +686,9 @@ table inet prudent_lab {{
             alice, bob, namesake, directory=application, name="PartitionGroup",
             member_outage=routed_link_outage(router), restart_removed_client=restart_bob, namesake_alias=alias,
         )
+    changed = simplex_lab.verify_changed_app_key(alice, bob, nodes[2], application, chat, smp, xftp)
     return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
+        "changed_app_key": changed,
         "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
         "group_sender_attribution": group_online["sender_attribution"],
