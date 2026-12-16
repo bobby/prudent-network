@@ -8,6 +8,12 @@ preserves the full thumbprint, and that damaged storage fails explicitly.
 It also requests both issuer challenge proofs and Nebula host authorizations
 through the generated Kotlin binding.
 
+The same phases exercise the production wallet file store with synthetic
+bytes. A restart preserves the pending response and its private permissions.
+An oversized verified write preserves the pending response. A successful
+write clears it and survives another restart. Discarding a new pending
+response keeps the previous verified credential.
+
 ## Build on Linux
 
 Use Android SDK Platform 34, Build Tools 35.0.0, Android NDK r28 or later,
@@ -26,22 +32,21 @@ in the new output directory.
 
 ## Run on a disposable Android installation
 
-Use a fresh emulator or test device and select its serial explicitly. The
-last phase deliberately damages this fixture app's synthetic identity.
+Download the matching ARM64 or x86-64 APK from a successful
+[Android enrollment build](https://github.com/bobby/prudent-network/actions/workflows/mobile-android.yml)
+or use the locally signed output. Only the isolated test APK is published.
+
+Use a disposable test phone or emulator and select its serial explicitly
+from `adb devices`. The runner expects a fresh fixture installation and
+refuses to replace a test package already on the selected device. Its final
+phase deliberately damages only this package's synthetic identity.
 
 ```sh
-adb -s "$emulator_serial" install "$new_output_directory/prudent-enrollment-runtime-test.apk"
-adb -s "$emulator_serial" shell am instrument -w -e phase create \
-  org.prudent.mobile.runtimetest/.EnrollmentRuntimeTest
-adb -s "$emulator_serial" shell am force-stop org.prudent.mobile.runtimetest
-adb -s "$emulator_serial" shell am instrument -w -e phase reopen \
-  -e thumbprint "$created_thumbprint" \
-  org.prudent.mobile.runtimetest/.EnrollmentRuntimeTest
-adb -s "$emulator_serial" shell am instrument -w -e phase corrupt \
-  org.prudent.mobile.runtimetest/.EnrollmentRuntimeTest
+crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
+  "$test_device_serial" "$new_output_directory/prudent-enrollment-runtime-test.apk"
 ```
 
-Use the `thumbprint` printed by the create phase. Each phase must report
-`result=pass`. This covers the Android storage and signing path. Record
-full phone enrollment and VPN outcomes through
-[the field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).
+The runner checks the test result for each phase and reuses the exact device
+thumbprint after stopping the process. Record physical enrollment and VPN
+outcomes through the
+[field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).

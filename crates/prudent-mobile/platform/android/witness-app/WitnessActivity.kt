@@ -16,7 +16,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import java.io.IOException
 import org.prudent.mobile.EnrollmentIdentityStore
-import uniffi.prudent_mobile.PendingMobileEnrollment
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
@@ -32,8 +31,8 @@ class WitnessActivity : Activity() {
     private lateinit var verifyOffer: Button
     private lateinit var discardOffer: Button
     private lateinit var exportCredential: Button
-    private var pendingOffer: PendingMobileEnrollment? = null
     private var thumbprint: String? = null
+    private var hasCredential = false
     private var pendingAuthorization: ByteArray? = null
 
     override fun onCreate(state: Bundle?) {
@@ -85,9 +84,9 @@ class WitnessActivity : Activity() {
                 .setMessage("Ask the witness for a new offer before trying again.")
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Discard") { _, _ ->
-                    closePending()
-                    updateButtons()
-                    status.text = "Pending credential discarded."
+                    runOperation("The pending credential could not be discarded.", profile::discardPending) {
+                        status.text = "Pending credential discarded."
+                    }
                 }
                 .show()
         }
@@ -104,17 +103,26 @@ class WitnessActivity : Activity() {
 
     private fun loadIdentity(create: Boolean) {
         thumbprint = null
+        hasCredential = false
         identity.text = ""
         runOperation("The identity could not be opened or created. Ask the Site operator about recovery.", {
             val signer = if (create) store.create(profile::prepareFirstEnrollment) else store.open()
             signer.use { signer ->
-                profile.open().close()
-                signer.thumbprint().hex()
+                profile.open().use { wallet ->
+                    Pair(signer.thumbprint().hex(), profile.credentialMatches(wallet, signer))
+                }
             }
-        }) { value ->
-            thumbprint = value
-            identity.text = "Device identity to compare in person\n$value"
-            status.text = "Compare the full identity with your witness before redeeming an offer."
+        }) { (device, savedCredentialMatches) ->
+            thumbprint = device
+            hasCredential = savedCredentialMatches == true
+            identity.text = "Device identity to compare in person\n$device"
+            status.text = if (profile.hasPending()) {
+                "A credential is ready for verification against the current Site status and log."
+            } else if (savedCredentialMatches == false) {
+                "The saved credential could not be verified for this device. Ask your witness for a fresh offer."
+            } else {
+                "Compare the full identity with your witness before redeeming an offer."
+            }
         }
     }
 
@@ -142,8 +150,12 @@ class WitnessActivity : Activity() {
             PICK_KEY -> if (result == RESULT_OK && uri != null) authorize(uri)
             PICK_OFFER -> if (result == RESULT_OK && uri != null) enterPin(uri)
             SAVE_CREDENTIAL -> if (result == RESULT_OK && uri != null && thumbprint != null) {
-                runOperation("The credential could not be saved. Try saving it again.", {
-                    saveOutput(uri, profile.readCredential())
+                val expected = thumbprint ?: return
+                runOperation("The saved credential could not be verified or exported. Ask your witness for help.", {
+                    store.open().use { signer ->
+                        check(signer.thumbprint().hex() == expected)
+                        saveOutput(uri, profile.readCredential(signer))
+                    }
                 }) {
                     status.text = "Verified credential saved. Give it to your witness through the approved private channel."
                 }
@@ -186,42 +198,35 @@ class WitnessActivity : Activity() {
 
     private fun redeem(uri: Uri, pin: String?) {
         val expected = thumbprint ?: return
-        if (pendingOffer != null) return
+        if (profile.hasPending()) return
         runOperation("The offer could not be redeemed. Check with your witness before using a new offer.", {
             val offer = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_OFFER_BYTES) }
                 ?: throw IOException("Could not open the selected offer")
             try {
                 store.open().use { signer ->
                     check(signer.thumbprint().hex() == expected)
-                    profile.open().use { wallet -> wallet.redeemOffer(signer, offer, pin) }
+                    profile.redeem(signer, offer, pin)
                 }
             } finally {
                 offer.fill(0)
             }
-        }) { pending ->
-            pendingOffer = pending
+        }) {
             status.text = "The offer was redeemed. Verify the credential against the current Site status and log."
         }
     }
 
     private fun verifyPending() {
-        val pending = pendingOffer ?: return
+        val expected = thumbprint ?: return
+        if (!profile.hasPending()) return
         runOperation("Verification did not finish. Check your approved Site connection, then retry verification or ask your witness for help.", {
-            profile.open().use { wallet -> profile.saveCredential(wallet.verifyPending(pending)) }
+            store.open().use { signer ->
+                check(signer.thumbprint().hex() == expected)
+                profile.verifyPending(signer)
+            }
         }) {
-            closePending()
+            hasCredential = true
             status.text = "Credential verified. Save it and authorize the public key from the original Mobile Nebula setup."
         }
-    }
-
-    private fun closePending() {
-        pendingOffer?.close()
-        pendingOffer = null
-    }
-
-    override fun onDestroy() {
-        closePending()
-        super.onDestroy()
     }
 
     private fun saveOutput(uri: Uri, bytes: ByteArray) {
@@ -232,11 +237,13 @@ class WitnessActivity : Activity() {
 
     private fun authorize(uri: Uri) {
         val expected = thumbprint ?: return
+        if (!hasCredential) return
         runOperation("Could not authorize the selected file. Export the original Mobile Nebula public key or ask your Site operator for help.", {
             val pem = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_IMPORT_BYTES) }
                 ?: throw IOException("Could not open selected file")
             store.open().use { signer ->
                 check(signer.thumbprint().hex() == expected)
+                profile.readCredential(signer)
                 signer.authorizeNebulaHost(deployment, pem)
             }
         }) { authorization ->
@@ -252,7 +259,6 @@ class WitnessActivity : Activity() {
             val outcome = runCatching(operation)
             runOnUiThread {
                 if (isDestroyed || isFinishing) {
-                    (outcome.getOrNull() as? PendingMobileEnrollment)?.close()
                     return@runOnUiThread
                 }
                 outcome.fold(success) { status.text = failure }
@@ -263,14 +269,14 @@ class WitnessActivity : Activity() {
 
     private fun updateButtons(busy: Boolean = false) {
         val ready = !busy && thumbprint != null
-        val pending = pendingOffer != null
-        openIdentity.isEnabled = !busy && !pending
+        val pending = profile.hasPending()
+        openIdentity.isEnabled = !busy
         createIdentity.isEnabled = !busy && !pending
         importOffer.isEnabled = ready && !pending
         verifyOffer.isEnabled = ready && pending
         discardOffer.isEnabled = ready && pending
-        exportCredential.isEnabled = ready && profile.hasCredential()
-        importKey.isEnabled = ready
+        exportCredential.isEnabled = ready && hasCredential
+        importKey.isEnabled = ready && hasCredential
     }
 
     private fun LinearLayout.button(label: String, action: () -> Unit): Button =

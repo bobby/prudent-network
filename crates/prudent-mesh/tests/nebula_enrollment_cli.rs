@@ -32,6 +32,7 @@ use prudent_core::{
     status_list::StatusListBucket,
 };
 use prudent_mesh::{daemon::write_keyset, trust::SiteRootPubkey};
+use prudent_mobile::EnrollmentSigner;
 use sha2::{Digest, Sha256};
 
 #[test]
@@ -58,7 +59,8 @@ fn exercise_enrollment(with_upstream_signer: bool) {
     let record = records.join("withdrawal.json");
     let deployment = "21".repeat(32);
     let (issuer_keys, issuer_secrets) = derive_keyset_from_seed([0x31; 32]);
-    let (member_keys, member_secrets) = derive_keyset_from_seed([0x32; 32]);
+    let member_seed = [0x32; 32];
+    let (member_keys, member_secrets) = derive_keyset_from_seed(member_seed);
     let issuer = DidUri::new("did:web:issuer.example").unwrap();
     let https = with_upstream_signer.then(|| HttpsAuthority::start(root.join("https")));
     let online = https.is_some();
@@ -307,7 +309,15 @@ fn exercise_enrollment(with_upstream_signer: bool) {
             .unwrap()
     };
     let host_authorization = root.join("host-authorization.cbor");
-    checked(authorize(&deployment, &host_pub, &host_authorization));
+    let mobile_signer = EnrollmentSigner::new(member_seed.to_vec()).unwrap();
+    assert_eq!(mobile_signer.thumbprint(), member_keys.thumbprint().0);
+    let device_authorization = mobile_signer
+        .authorize_nebula_host(
+            hex::decode(&deployment).unwrap(),
+            fs::read(&host_pub).unwrap(),
+        )
+        .unwrap();
+    fs::write(&host_authorization, device_authorization).unwrap();
     let membership_pub = root.join("membership.pub");
     write_nebula_public(&membership_pub, &claim.subject_keys.x25519);
     let rejected_auth = root.join("rejected-authorization.cbor");
