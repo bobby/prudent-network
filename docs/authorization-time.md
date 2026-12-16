@@ -27,19 +27,30 @@ recompute capability policy. `restrict_valid_until()` can only tighten a claim.
 Refreshing a source cannot extend an already-verified claim or a previously
 issued challenge's original authority.
 
-The native daemon uses one `RegressionCheckedClock` for admission, installed
+The Linux native daemon shares one authority clock across admission, installed
 session deadlines, signed bootstrap, and status and checkpoint refreshes.
-A new operation beginning below the highest observed authority sample is
-rejected, even if no earlier operation is still running. A rejected starting
-sample invalidates that operation. A later operation can start when the clock
-again reaches the observed floor. Existing deadlines still apply, and retired
-connections must negotiate again. This floor is process-local. Retained status
-and checkpoint histories keep their own durable checks. Seeded native startup
-requires its clock to reach both persisted observation floors before starting
-the endpoint. It reads existing store state without recording member activity.
-A floor comparison neither refreshes a publication nor establishes current time.
-Authenticating current time, bounding uncertainty and detecting rollback of
-the entire machine remain part of ADR-0141 and #63.
+
+- With `admission-trust` and `[authenticated_time]` configured, startup and
+  restart require a successful Roughtime measurement against the configured
+  sources. A background task refreshes the interval. While holdover remains
+  valid, the new interval must overlap it. Neither published UTC bound may
+  move backwards, even after expiry. A failed refresh leaves the previous
+  deadline intact. Once holdover expires, decisions requiring current time
+  fail until a valid measurement arrives. The daemon does not fall back to
+  host time. Restart to apply changes to the time configuration.
+- With the section omitted, `RegressionCheckedClock` checks host wall time.
+  An operation starting below the highest observed sample fails. A later
+  operation can start once the clock reaches that floor again. This mode
+  provides no authenticated uncertainty bound.
+
+Both clocks retain their observations in memory. Existing deadlines still
+apply, and retired connections must negotiate again. Seeded native startup
+also checks the durable status and checkpoint observation floors without
+recording member activity. Restoring the entire machine can restore those
+stores too. A floor check alone cannot establish current time or detect
+that rollback. See [daemon startup](../crates/prudent-mesh/src/daemon/mod.rs),
+[time polling](../crates/prudent-admission/src/authenticated_time.rs) and
+[the outage policy](../decisions/ADR-0141-bounded-outage-policy.md).
 
 The same context is required by membership/RAC verification, RAC request/proof,
 direct poll ticks, signed bootstrap verification/fetch and mesh VC negotiation.
