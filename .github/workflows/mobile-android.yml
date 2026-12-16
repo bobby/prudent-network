@@ -123,7 +123,15 @@ jobs:
           sudo chgrp "$(id -gn)" /dev/kvm
           sudo chmod g+rw /dev/kvm
           emulator -accel-check
-          avdmanager create avd --name prudent-test --package "$image" <<< no
+          # Keep the SDK manager and emulator on the same per-job AVD registry.
+          export ANDROID_USER_HOME="$RUNNER_TEMP/android-user"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avdmanager create avd --name prudent-test --package "$image" --device pixel_6 \
+            --path "$ANDROID_AVD_HOME/prudent-test.avd"
+          test -s "$ANDROID_AVD_HOME/prudent-test.ini"
+          emulator -list-avds | grep -Fx prudent-test
           serial=emulator-5554
           adb start-server
           emulator -avd prudent-test -port 5554 -accel on -no-window -no-audio \
