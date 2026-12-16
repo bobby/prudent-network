@@ -3,7 +3,7 @@
 use std::{
     fs,
     future::IntoFuture as _,
-    io::{Read as _, Write as _},
+    io::{Read as _, Seek as _, Write as _},
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
@@ -457,7 +457,7 @@ impl Drop for Server {
     }
 }
 
-fn launch(root: &Path, expected: Option<&str>) -> Server {
+fn service_command(root: &Path, expected: Option<&str>) -> Command {
     let mut command = Command::new(BIN);
     command
         .args(["serve", "--config"])
@@ -465,15 +465,70 @@ fn launch(root: &Path, expected: Option<&str>) -> Server {
     if let Some(expected) = expected {
         command.args(["--expected-state-fingerprint", expected]);
     }
-    Server(command.stdin(Stdio::null()).spawn().expect("start service"))
+    command.stdin(Stdio::null());
+    command
 }
 
-async fn start(root: &Path) -> Server {
+// Capture the real service streams without a pipe that can block the issuer
+// or forward sensitive diagnostics to CI when the assertion fails.
+struct RunningIssuer {
+    process: Server,
+    stdout: fs::File,
+    stderr: fs::File,
+}
+
+impl RunningIssuer {
+    fn stop(self) -> Vec<u8> {
+        let Self {
+            process,
+            stdout,
+            mut stderr,
+        } = self;
+        drop(process);
+        assert_eq!(
+            stdout.metadata().unwrap().len(),
+            0,
+            "unexpected issuer stdout"
+        );
+        stderr.rewind().unwrap();
+        let mut log = Vec::new();
+        stderr.take(4097).read_to_end(&mut log).unwrap();
+        assert!(log.len() <= 4096, "unexpected issuer diagnostic volume");
+        assert!(
+            log.split_inclusive(|&byte| byte == b'\n')
+                .all(|line| matches!(
+                    line,
+                    b"enrollment status refresh unavailable\n"
+                        | b"enrollment status refresh recovered\n"
+                        | b"authenticated time refresh failed: time transport unavailable\n"
+                        | b"authenticated time refresh failed: time response deadline exceeded\n"
+                        | b"authenticated time refresh failed: decision clock regressed\n"
+                        | b"authenticated time refresh recovered\n"
+                )),
+            "issuer emitted a diagnostic outside the aggregate allowlist"
+        );
+        log
+    }
+
+    fn expect_silent(self) {
+        assert!(self.stop().is_empty(), "unexpected issuer diagnostic");
+    }
+}
+
+async fn start(root: &Path) -> RunningIssuer {
     start_checked(root, None).await
 }
 
-async fn start_checked(root: &Path, expected: Option<&str>) -> Server {
-    let mut server = launch(root, expected);
+async fn start_checked(root: &Path, expected: Option<&str>) -> RunningIssuer {
+    let stdout = tempfile::tempfile().unwrap();
+    let stderr = tempfile::tempfile().unwrap();
+    let mut server = Server(
+        service_command(root, expected)
+            .stdout(stdout.try_clone().unwrap())
+            .stderr(stderr.try_clone().unwrap())
+            .spawn()
+            .expect("start service"),
+    );
     tokio::time::timeout(Duration::from_secs(10), async {
         while !root.join("wallet/wallet.sock").exists() || !root.join("private/admin.sock").exists()
         {
@@ -486,7 +541,11 @@ async fn start_checked(root: &Path, expected: Option<&str>) -> Server {
     })
     .await
     .expect("issuer startup");
-    server
+    RunningIssuer {
+        process: server,
+        stdout,
+        stderr,
+    }
 }
 
 fn state_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Output {
@@ -501,7 +560,7 @@ fn state_fingerprint(root: &Path, expected: Option<&str>) -> std::process::Outpu
 }
 
 async fn require_restore_refusal(root: &Path, expected: &str) {
-    let mut rejected = launch(root, Some(expected));
+    let mut rejected = Server(service_command(root, Some(expected)).spawn().unwrap());
     let exit = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(exit) = rejected.0.try_wait().unwrap() {
@@ -517,7 +576,7 @@ async fn require_restore_refusal(root: &Path, expected: &str) {
 }
 
 fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process::Output {
-    Command::new(BIN)
+    let result = Command::new(BIN)
         .args(["offer", "--admin-socket"])
         .arg(root.join("private/admin.sock"))
         .args([
@@ -531,7 +590,22 @@ fn run_offer(root: &Path, device: &str, slot: u32, output: &str) -> std::process
         .arg("--out")
         .arg(root.join("private").join(output))
         .output()
-        .expect("operator command")
+        .expect("operator command");
+    assert!(result.stdout.is_empty());
+    if result.status.success() {
+        assert!(result.stderr.is_empty());
+    } else {
+        assert!(
+            matches!(
+                result.stderr.as_slice(),
+                b"operator request failed with HTTP 400\n"
+                    | b"operator request failed with HTTP 409\n"
+                    | b"operator request failed with HTTP 503\n"
+            ),
+            "unexpected offer diagnostic"
+        );
+    }
+    result
 }
 
 fn unix_client(path: &Path) -> reqwest::Client {
@@ -920,8 +994,17 @@ log_verifier_key = "{key}"
     assert_eq!(offer.credential_issuer, "https://site.example/enroll/");
     let observation = inspect();
     assert_eq!(observation["generation"], 1);
-    assert!(observation.get("bits").is_none());
-    assert!(observation.get("bucket_url").is_none());
+    let fields = observation.as_object().unwrap();
+    assert_eq!(fields.len(), 5);
+    for field in [
+        "generation",
+        "issued_at_ms",
+        "valid_until_ms",
+        "observed_at_ms",
+    ] {
+        assert!(fields.get(field).is_some_and(Value::is_u64));
+    }
+    assert!(fields.get("frozen").is_some_and(Value::is_boolean));
     let code = offer.grants.pre_authorized_code.pre_authorized_code;
     let token_response = || {
         wallet
@@ -1045,7 +1128,7 @@ log_verifier_key = "{key}"
         first_checkpoint.root_hash
     );
 
-    drop(service);
+    service.expect_silent();
     fs::remove_file(wallet_path).expect("clear stopped fixture socket");
     fs::remove_file(admin_path).expect("clear stopped fixture socket");
     let database = root.join("status.sqlite");
@@ -1277,7 +1360,7 @@ log_verifier_key = "{key}"
         })
     ));
 
-    drop(restarted);
+    restarted.expect_silent();
     fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
     fs::remove_file(root.join("private/admin.sock")).unwrap();
     let config_path = root.join("config.toml");
@@ -1592,7 +1675,7 @@ log_verifier_key = "{key}"
         serde_json::from_slice::<Value>(&rejected.bytes().await.unwrap()).unwrap(),
         json!({"error":"invalid_grant"})
     );
-    drop(restarted);
+    restarted.expect_silent();
     fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
     fs::remove_file(root.join("private/admin.sock")).unwrap();
     let rotation_config = root.join("config.toml");
@@ -1607,7 +1690,7 @@ log_verifier_key = "{key}"
     let wrong_policy = complete();
     assert!(String::from_utf8_lossy(&wrong_policy.stderr).contains("HTTP 409"));
     assert!(!root.join("private/rotation-offer.json").exists());
-    drop(changed);
+    changed.expect_silent();
     fs::remove_file(root.join("wallet/wallet.sock")).unwrap();
     fs::remove_file(root.join("private/admin.sock")).unwrap();
     fs::write(&rotation_config, approved_config).unwrap();
@@ -1706,7 +1789,7 @@ log_verifier_key = "{key}"
     assert!(!frozen.status.success());
     assert!(String::from_utf8_lossy(&frozen.stderr).contains("HTTP 409"));
 
-    drop(restarted);
+    restarted.expect_silent();
     fs::remove_file(root.join("wallet/wallet.sock")).expect("clear stopped fixture socket");
     fs::remove_file(root.join("private/admin.sock")).expect("clear stopped fixture socket");
     let report = reservation_report(&device_hex, &report_path);
@@ -1827,10 +1910,11 @@ log_verifier_key = "{key}"
     fs::remove_file(alias).unwrap();
     assert!(state_fingerprint(root, Some(approved)).status.success());
     fs::write(&status_path, initial_snapshot).expect("put older signed status back");
-    let _restored = start_checked(root, Some(approved)).await;
+    let restored = start_checked(root, Some(approved)).await;
     let rollback = run_offer(root, &third_device, 6, "roll-back.json");
     assert!(!rollback.status.success());
     assert!(String::from_utf8_lossy(&rollback.stderr).contains("HTTP 503"));
+    restored.expect_silent();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2259,6 +2343,24 @@ log_verifier_key = "{log_pin}"
     if let Some(sources) = &time_servers {
         // Cold start without time cannot contact the status authority. Once
         // time recovers the first request must not wait an entire 15s period.
+        // Wait until the issuer observed source loss before restoring time.
+        // Listening sockets alone do not imply that the first poll finished.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            use std::os::unix::fs::FileExt as _;
+            let mut buf = [0; 4096];
+            loop {
+                let n = service.stderr.read_at(&mut buf, 0).unwrap();
+                if buf[..n]
+                    .split(|&byte| byte == b'\n')
+                    .any(|line| line.starts_with(b"authenticated time refresh failed:"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("issuer reported time source loss");
         assert_eq!(requests.load(Ordering::SeqCst), 0);
         sources.set_available(true);
         wait_for_requests(1).await;
@@ -2338,12 +2440,22 @@ log_verifier_key = "{log_pin}"
             .expect("token request after holdover");
         assert_eq!(token.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
-    drop(service);
+    let log = service.stop();
+    if use_authenticated_time {
+        assert!(log
+            .split(|&byte| byte == b'\n')
+            .any(|line| line == b"authenticated time refresh recovered"));
+    } else {
+        // The initial outage and the successful sweep exercise both log paths.
+        assert!(
+            log == b"enrollment status refresh unavailable\nenrollment status refresh recovered\n"
+        );
+    }
     for socket in ["wallet/wallet.sock", "private/admin.sock"] {
         fs::remove_file(root.join(socket)).expect("remove socket after process exit");
     }
     *body.lock().expect("fixture response") = None;
-    let _restarted = start(root).await;
+    let restarted = start(root).await;
     #[cfg(target_os = "linux")]
     if let Some(time_servers) = &time_servers {
         assert_eq!(
@@ -2377,5 +2489,6 @@ log_verifier_key = "{log_pin}"
         submit(3).await.expect("retained revocation").status(),
         StatusCode::CONFLICT
     );
+    restarted.stop();
     status_task.abort();
 }

@@ -153,6 +153,29 @@ pub enum PollError {
     Clock(#[from] DecisionTimeError),
 }
 
+impl PollError {
+    // Only fixed reasons belong in routine service logs. Keep observation
+    // bounds and detailed source errors available to the local caller.
+    fn diagnostic(&self) -> &'static str {
+        match self {
+            Self::Config(_) => "invalid time configuration",
+            Self::Local(_) => "local time unavailable",
+            Self::Transport(_) => "time transport unavailable",
+            Self::Deadline(_) => "time response deadline exceeded",
+            Self::Invalid(RoughtimeError::CausalOrder) => "contradictory authenticated time order",
+            Self::Invalid(_) => "invalid time measurement",
+            Self::Clock(error) => match error {
+                DecisionTimeError::Regression { .. } => "decision clock regressed",
+                DecisionTimeError::Expired { .. } => "decision authority expired",
+                DecisionTimeError::ClockDiscontinuity => "clock discontinuity",
+                DecisionTimeError::InvalidInterval => "invalid time interval",
+                DecisionTimeError::IntervalUnsupported => "point clock required",
+                DecisionTimeError::HoldoverUnavailable => "time holdover unavailable",
+            },
+        }
+    }
+}
+
 impl Poller {
     pub fn new(config: Config) -> Result<Self, PollError> {
         let refresh = Duration::from_millis(config.refresh_ms.get());
@@ -259,7 +282,7 @@ pub async fn run(poller: Option<Poller>) -> io::Result<()> {
             Err(error) => {
                 if !failed || matches!(error, PollError::Invalid(RoughtimeError::CausalOrder)) {
                     // Packet contents and Site source addresses are private configuration.
-                    eprintln!("authenticated time refresh failed: {error}");
+                    eprintln!("authenticated time refresh failed: {}", error.diagnostic());
                     failed = true;
                 }
                 let delay = retry;
@@ -330,6 +353,27 @@ mod tests {
     use super::*;
     use prudent_core::roughtime::RoughtimeAnchor;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn routine_refresh_diagnostics_exclude_clock_samples_and_source_details() {
+        let regression = PollError::Clock(DecisionTimeError::Regression {
+            now: 123,
+            last: 456,
+        });
+        let expired = PollError::Clock(DecisionTimeError::Expired {
+            now: 456,
+            valid_until: 123,
+        });
+        assert_eq!(regression.diagnostic(), "decision clock regressed");
+        assert_eq!(expired.diagnostic(), "decision authority expired");
+        let source = PollError::Transport(io::Error::other("private.example"));
+        assert_eq!(source.diagnostic(), "time transport unavailable");
+        let causal = PollError::Invalid(RoughtimeError::CausalOrder);
+        assert_eq!(
+            causal.diagnostic(),
+            "contradictory authenticated time order"
+        );
+    }
 
     #[derive(Debug, Default)]
     struct BootClock(AtomicU64);

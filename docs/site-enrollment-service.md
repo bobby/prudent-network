@@ -162,6 +162,35 @@ them and leaves the status-slot reservations intact.
 When bringing back a restored status database, start with the
 [independently retained status fingerprint](status-history.md#check-status-history-during-supervised-recovery).
 
+### Check routine issuer diagnostics
+
+During the synthetic enrollment drill, check both streams from the running
+`prudent-enrollmentd serve` process. The issuer writes no routine stdout.
+File-backed status checks run silently. HTTPS status polling reports
+unavailability and recovery on stderr. Authenticated time polling reports
+recovery or a fixed failure reason, including clock regression and
+contradictory measurement order. Keep these events local. The supervisor
+can still associate them with the host and event time.
+
+Exercise a successful offer and redemption, an unavailable status source,
+recovery, and restart. Confirm the outage and recovery messages appear
+when using HTTPS refresh. Reject unexpected fields, including device IDs,
+URLs, observation bounds, offer codes and tokens. A successful `offer`
+writes the private output file silently. A refused operator HTTP request
+reports the status code. Check the [explicit inspection report](status-history.md#inspect-a-retained-status-observation)
+separately. Its generation, three times and freeze flag belong to the
+operator. Restrict access to configuration errors and recovery reports too.
+
+Check the actual supervisor, reverse proxy, command history and backup
+destinations at each Site. Command arguments can include device identifiers.
+Keep captures restricted and delete them within the approved retention
+period. Record only the outcome and evidence reference in the field
+worksheet. The local regression runs the stock issuer with synthetic inputs.
+
+```sh
+cargo test --locked -p prudent-admission --features enrollment-service --test enrollment_service
+```
+
 ## Publish only the wallet routes over HTTPS
 
 Use the Site certificate and a dedicated HTTPS reverse proxy. Route the two
@@ -209,7 +238,9 @@ issuance flow. Convert the exported member bundle to the stock operator
 presentation before projecting it.
 
 Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)
-independently for every projection, including after recovery. This example
+independently for every projection, including after recovery. Use the
+approved candidate's `retained_authority_max_age_ms` for each required
+status and the issuer's Delta approval. This example
 assumes an explicitly approved empty set. For active Deltas add one
 `--delta FILE` per logged bundle in issuer order to the projection command.
 
@@ -218,6 +249,7 @@ prudent-meshd build-credential-presentation --member "$phone_credential" \
   --out "$new_private_presentation"
 prudent-meshd project-nebula-enrollment --config "$issuer_admission_config" \
   --presentation "$new_private_presentation" --witnessed-device "$full_device_thumbprint" \
+  --status-max-age-ms "$retained_authority_max_age_ms" \
   --expected-delta-fingerprint "$approved_delta_fingerprint" \
   --delta-issued-at-ms "$delta_start" --delta-valid-until-ms "$delta_end" \
   --deployment "$deployment_id" --withdrawal-record "$private_withdrawal_record" \
