@@ -73,7 +73,7 @@ jobs:
       - name: Prepare receiver test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y apparmor iproute2 nftables openssl procps python3-venv
+          sudo apt-get install -y apparmor iproute2 libfaketime nftables openssl procps python3-venv
           python3 -m venv "$RUNNER_TEMP/consumer-evidence-python"
           "$RUNNER_TEMP/consumer-evidence-python/bin/python" -m pip install \
             'PyYAML==6.0.3' 'websocket-client==1.9.0'
@@ -146,4 +146,5 @@ jobs:
           sudo modprobe sch_netem
           aa-exec -p prudent-consumer-lab -- "$RUNNER_TEMP/consumer-evidence-python/bin/python" -B \
             dev/federation-testbed/scripts/probe-simplex-local.py \
-            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check --egress-check
+            --bin-dir "$RUNNER_TEMP/simplex-pilot-assets" --group-check --restart-check --two-site-check --egress-check \
+            --xftp-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1

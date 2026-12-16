@@ -781,6 +781,25 @@ samples. This checks on-disk exposure in the selected configuration. It
 leaves in-memory behavior, network metadata and field retention to the
 independent review and field trial.
 
+To exercise XFTP retention, add
+`--xftp-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1`
+on Ubuntu x86-64 with the distribution's `libfaketime` package installed.
+Supply only a trusted local library. The isolated lab loads it into the
+XFTP process during two restarts. The clients, SMP and host clock continue
+on normal time. The Consumer evidence workflow includes this check.
+
+The drill keeps the pinned server's 48-hour setting and records the time of
+each startup expiration check. With the XFTP clock advanced 24 hours it
+checks the queued chunks and downloads a 128 KiB attachment. At 50 hours
+the payload directory must be empty. After restarting on normal time, the
+second pending offer must return an explicit XFTP refusal without writing
+attachment bytes. The same clients must then transfer a fresh file. The
+report includes aggregate `xftp_expiry` results.
+
+This exercises startup cleanup at two simulated ages. It leaves the precise
+deletion deadline, unattended cleanup on a running service, metadata, backups
+and client copies for the [Site retention trial](../../docs/pilot-field-acceptance.md#record-privacy-and-retention-at-each-site).
+
 Use `--restart-check` to stop both local relays and the original clients. The
 probe restarts from the same relay configuration and client database, checks
 that the listeners actually stopped and that the relay identities and

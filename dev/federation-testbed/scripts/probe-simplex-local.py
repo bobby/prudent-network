@@ -3,25 +3,102 @@
 
 import argparse
 from contextlib import ExitStack
+from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
+import time
 
-from lab_network import namespace, network_node, run
+from lab_network import eventually, namespace, network_node, run
 from simplex_egress import verify_approved_egress
 from simplex_two_site import verify_two_site_partition
 
 from simplex_lab import (
     CHAT_API_PORT, SEPARATE_PRIVATE_GROUP, check_disconnected, checked_assets, connect_contacts, exchange, has_message,
-    open_chat, private_group_pq_ratchet, relay, require, reject_other_contact_code, verify_contact,
+    offer_transfer, open_chat, private_group_pq_ratchet, receive_transfer, relay, require, reject_other_contact_code,
+    verify_contact,
     verify_direct_pq_ratchet, verify_group_removal, verify_group_separation, verify_group_sender_attribution,
     restart_chat, verify_changed_app_key, verify_transfer,
 )
 
 
-def conduct(directory, assets, group_check, restart_check):
+def verify_xftp_expiry(directory, sender, receiver, services, node, binary, original, library):
+    settings = directory / "xftp-config" / "file-server.ini"
+    require("expire_files_hours = 48" in settings.read_text().splitlines(), "unexpected XFTP expiry policy")
+
+    def chunks():
+        return {p: p.stat().st_size for p in (directory / "queued-files").rglob("*") if p.is_file()}
+
+    def stage(label):
+        before = chunks()
+        path = directory / f"synthetic-{label}.bin"
+        data = hashlib.shake_256(label.encode("ascii")).digest(131072)
+        path.write_bytes(data)
+        file_id = offer_transfer(sender, receiver, "Bob", path)
+        receiver.event("rcvFileDescrReady", lambda event: event["rcvFileTransfer"]["fileId"] == file_id)
+        added = sum(size for path, size in chunks().items() if path not in before)
+        require(added >= len(data), "missing XFTP expiry fixture")
+        return file_id, data
+
+    def restart(hours=None):
+        clock = None if hours is None else (library, hours)
+        log = directory / "xftp.log"
+        offset = log.stat().st_size
+        started = int(time.time())
+        address = relay(services, node, binary, directory, "xftp", "192.0.2.1", 5443,
+                        restart=True, expiry_clock=clock)
+        require(address == original, "XFTP identity changed during expiry check")
+        # The listener can open before the startup sweep log is flushed.
+        # Only accept a timestamp written by this specific XFTP process.
+        def sweep():
+            with log.open("rb") as stream:
+                stream.seek(offset)
+                sample = stream.read(64 * 1024)
+            return re.search(rb"NOTE ([0-9-]+ [0-9:]+ [+-][0-9]{4}) [^\n]+\] Expiration check:", sample)
+
+        match = eventually(sweep, "XFTP did not report a startup expiration check")
+        observed = datetime.strptime(match[1].decode("ascii"), "%Y-%m-%d %H:%M:%S %z").timestamp()
+        unshifted = observed - (hours or 0) * 3600
+        require(started <= unshifted <= time.time(), "unexpected XFTP expiration clock")
+
+    early, early_data = stage("early")
+    late, _ = stage("late")
+    staged = chunks()
+    services.close()
+    restart(24)
+    require(chunks() == staged, "XFTP chunks changed before expiry")
+    receive_transfer(receiver, early, directory / "early.bin", early_data)
+    services.close()
+    restart(50)
+    remaining = len(chunks())
+    require(remaining == 0, "expired XFTP payloads remained in the queue")
+    services.close()
+    restart()
+    require(not chunks(), "expired XFTP payloads returned after restart")
+    destination = directory / "late.bin"
+    response = receiver.command(f"/fr {late} {destination}")
+    require(response["type"] == "rcvFileAccepted", "recipient did not attempt the expired download")
+    event = receiver.event("rcvFileError", lambda update: update["rcvFileTransfer"]["fileId"] == late)
+    error = event["agentError"]
+    require(error["type"] == "XFTP" and error["xftpErr"]["type"] == "AUTH",
+            "expected an explicit XFTP refusal for the expired attachment")
+    require(not destination.exists() or destination.stat().st_size == 0, "expired attachment returned data")
+    fresh, fresh_data = stage("fresh")
+    receive_transfer(receiver, fresh, directory / "fresh.bin", fresh_data)
+    return {
+        "configured_hours": 48,
+        "simulated_24h_bytes_verified": len(early_data),
+        "simulated_50h_chunks_remaining": remaining,
+        "expired_download_after_clock_restore": "refused",
+        "fresh_bytes_verified": len(fresh_data),
+    }
+
+
+def conduct(directory, assets, group_check, restart_check, expiry_library):
     chat, smp_binary, xftp_binary = assets
     run("ip", "link", "add", "lab", "type", "bridge")
     run("ip", "link", "set", "lab", "up")
@@ -33,10 +110,11 @@ def conduct(directory, assets, group_check, restart_check):
             nodes.append(carol_node)
         check_disconnected(nodes)
         relay_stack = stack.enter_context(ExitStack())
+        xftp_stack = stack.enter_context(ExitStack())
         alice_stack = stack.enter_context(ExitStack())
         bob_stack = stack.enter_context(ExitStack())
         smp = relay(relay_stack, relay_node, smp_binary, directory, "smp", "192.0.2.1", 5223)
-        xftp = relay(relay_stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
+        xftp = relay(xftp_stack, relay_node, xftp_binary, directory, "xftp", "192.0.2.1", 5443)
         alice = open_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
         bob = open_chat(bob_stack, bob_node, directory, chat, "Bob", smp, xftp)
         if group_check:
@@ -52,6 +130,10 @@ def conduct(directory, assets, group_check, restart_check):
         direct_ratchet = verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
         size, relay_files = verify_transfer(directory, alice, bob, "Bob", relay_messages=(alpha, beta))
 
+        expiry = None
+        if expiry_library:
+            expiry = verify_xftp_expiry(directory, alice, bob, xftp_stack, relay_node, xftp_binary, xftp,
+                                        expiry_library)
         group = None
         separate_group = None
         sender_attribution = None
@@ -82,6 +164,8 @@ def conduct(directory, assets, group_check, restart_check):
             "relay_files_without_fixture_plaintext": relay_files,
             "application_path": "SMP_and_XFTP_on_isolated_LAN",
         }
+        if expiry is not None:
+            report["xftp_expiry"] = expiry
         if group is not None:
             report["group"] = group
             report["separate_group"] = separate_group
@@ -92,6 +176,7 @@ def conduct(directory, assets, group_check, restart_check):
             bob_stack.close()
             if group_check:
                 carol_stack.close()
+            xftp_stack.close()
             relay_stack.close()
             listeners = run(*namespace(relay_node, "ss", "-H", "-lnt"))
             require(not any(f":{port} " in listeners for port in (5223, 5443)),
@@ -99,7 +184,7 @@ def conduct(directory, assets, group_check, restart_check):
             check_disconnected(nodes)
             resumed_smp = relay(relay_stack, relay_node, smp_binary, directory,
                                 "smp", "192.0.2.1", 5223, restart=True)
-            resumed_xftp = relay(relay_stack, relay_node, xftp_binary, directory,
+            resumed_xftp = relay(xftp_stack, relay_node, xftp_binary, directory,
                                  "xftp", "192.0.2.1", 5443, restart=True)
             require((smp, xftp) == (resumed_smp, resumed_xftp), "relay identities changed on restart")
             alice = open_chat(alice_stack, alice_node, directory, chat, "Alice", smp, xftp)
@@ -145,6 +230,8 @@ def conduct(directory, assets, group_check, restart_check):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
+    parser.add_argument("--xftp-expiry-check", type=Path, metavar="LIBFAKETIME",
+                        help="test queued file expiry using a local libfaketime.so.1")
     parser.add_argument("--group-check", action="store_true")
     parser.add_argument("--restart-check", action="store_true")
     parser.add_argument("--two-site-check", action="store_true")
@@ -158,6 +245,8 @@ def main():
                              sys.executable, "-B", str(Path(__file__).resolve()),
                              "--bin-dir", str(args.bin_dir.resolve()),
                              "--parent-netns-fd", str(parent))
+        if args.xftp_expiry_check:
+            command += ("--xftp-expiry-check", str(args.xftp_expiry_check.resolve(strict=True)))
         if args.group_check:
             command += ("--group-check",)
         if args.restart_check:
@@ -174,7 +263,7 @@ def main():
     assets = checked_assets(args.bin_dir)
     with tempfile.TemporaryDirectory(prefix="prudent-simplex-local-") as temporary:
         directory = Path(temporary)
-        report = conduct(directory, assets, args.group_check, args.restart_check)
+        report = conduct(directory, assets, args.group_check, args.restart_check, args.xftp_expiry_check)
         if args.two_site_check:
             report["two_site_partition"] = verify_two_site_partition(directory, assets)
         if args.egress_check:

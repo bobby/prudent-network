@@ -628,6 +628,15 @@ A record still present at inspection cannot establish deletion. The joint
 summary shows coverage and failures without policy digests, store labels
 or evidence references.
 
+For XFTP, use a pending synthetic upload and a completed one. Confirm the
+encrypted chunks are present after upload, then check the store at the
+approved deadline while the relay remains running. Restart the service
+and try the pending download again. Verify that the same endpoints can
+still transfer a fresh attachment. Record separate observations for
+metadata and backups. The [LAN rehearsal](../dev/federation-testbed/README.md#disconnected-simplex-application-control)
+uses an accelerated clock for startup checks. It cannot establish the
+field deadline or deletion from other stores.
+
 ## Check foreground delivery coverage
 
 The [delivery checker](../dev/federation-testbed/scripts/check-pilot-delivery.py)

@@ -171,7 +171,7 @@ def prepare_relay(node, binary, directory, protocol, host, port, env):
     settings.write_text(changed)
 
 
-def relay(stack, node, binary, directory, protocol, host, port, *, restart=False):
+def relay(stack, node, binary, directory, protocol, host, port, *, restart=False, expiry_clock=None):
     config_dir = directory / f"{protocol}-config"
     prefix = protocol.upper()
     env = os.environ | {
@@ -184,7 +184,13 @@ def relay(stack, node, binary, directory, protocol, host, port, *, restart=False
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}=", fingerprint), f"invalid {protocol} fingerprint")
     auth = ":synthetic-lab" if protocol == "smp" else ""
     log = stack.enter_context((directory / f"{protocol}.log").open("ab"))
-    process = start(stack, *namespace(node, binary, "start", *RTS), env=env,
+    prefix_args = ()
+    if expiry_clock is not None:
+        library, hours = expiry_clock
+        require(protocol == "xftp" and restart and hours in (24, 50), "invalid XFTP expiry trial")
+        # Only the disposable XFTP process sees the shifted wall clock.
+        prefix_args = ("env", f"LD_PRELOAD={library}", f"FAKETIME=+{hours}h", "FAKETIME_DONT_FAKE_MONOTONIC=1")
+    process = start(stack, *namespace(node, *prefix_args, binary, "start", *RTS), env=env,
                     stdout=log, stderr=log)
     eventually(lambda: process.poll() is None and f":{port} " in
                run(*namespace(node, "ss", "-H", "-lnt")),
