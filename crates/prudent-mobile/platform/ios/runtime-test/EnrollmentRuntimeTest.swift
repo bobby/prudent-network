@@ -23,9 +23,13 @@ struct EnrollmentRuntimeApp: App {
         let phase = environment["PRUDENT_RUNTIME_PHASE"] ?? "missing"
         var report = ["phase": phase]
         do {
-            let thumbprint = try runPhase(phase, expected: environment["PRUDENT_RUNTIME_THUMBPRINT"])
+            let identities = try runPhase(
+                phase, expected: environment["PRUDENT_RUNTIME_THUMBPRINT"],
+                otherExpected: environment["PRUDENT_RUNTIME_OTHER_THUMBPRINT"]
+            )
             report["result"] = "pass"
-            report["thumbprint"] = thumbprint
+            report["thumbprint"] = identities.first
+            report["otherThumbprint"] = identities.second
         } catch {
             report["result"] = "fail"
             report["reason"] = String(describing: error)
@@ -40,7 +44,9 @@ struct EnrollmentRuntimeApp: App {
         }
     }
 
-    private func runPhase(_ phase: String, expected: String?) throws -> String? {
+    private func runPhase(
+        _ phase: String, expected: String?, otherExpected: String?
+    ) throws -> (first: String, second: String) {
         let profile = try WalletProfile()
         let deployment = profile.deployment
         guard deployment.bytes == Data(repeating: 0x31, count: 32),
@@ -66,9 +72,9 @@ struct EnrollmentRuntimeApp: App {
                 _ = try store.open()
                 throw Failure.expectedMissing
             } catch EnrollmentIdentityStore.Failure.identityMissing {}
-            let thumbprint = try exercise(store.create())
+            let thumbprint = try exercise(store.create(), deployment)
             try expectDuplicate(store)
-            guard try exercise(store.open()) == thumbprint else { throw Failure.changedIdentity }
+            guard try exercise(store.open(), deployment) == thumbprint else { throw Failure.changedIdentity }
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
             try credentials.savePending(pending)
             do {
@@ -80,7 +86,8 @@ struct EnrollmentRuntimeApp: App {
                 _ = try otherStore.open()
                 throw Failure.expectedMissing
             } catch EnrollmentIdentityStore.Failure.identityMissing {}
-            guard try exercise(otherStore.create()) != thumbprint else { throw Failure.changedIdentity }
+            let otherThumbprint = try exercise(otherStore.create(), otherDeployment)
+            guard otherThumbprint != thumbprint else { throw Failure.changedIdentity }
             guard !FileManager.default.fileExists(atPath: otherDirectory.path) else {
                 throw Failure.invalidWalletState
             }
@@ -90,11 +97,11 @@ struct EnrollmentRuntimeApp: App {
             guard try credentials.readPending() == pending, !credentials.hasVerified else {
                 throw Failure.invalidWalletState
             }
-            return thumbprint
+            return (thumbprint, otherThumbprint)
         case "reopen":
-            let thumbprint = try exercise(store.open())
-            guard let expected, thumbprint == expected,
-                  try exercise(otherStore.open()) != expected else { throw Failure.changedIdentity }
+            let thumbprint = try exercise(store.open(), deployment)
+            let otherThumbprint = try exercise(otherStore.open(), otherDeployment)
+            guard thumbprint == expected, otherThumbprint == otherExpected else { throw Failure.changedIdentity }
             guard try otherCredentials.readVerified() == otherVerified, !otherCredentials.hasPending else {
                 throw Failure.invalidWalletState
             }
@@ -110,13 +117,14 @@ struct EnrollmentRuntimeApp: App {
             guard try credentials.readPending() == pending, !credentials.hasVerified else { throw Failure.invalidWalletState }
             try credentials.publishVerified(verified)
             guard !credentials.hasPending else { throw Failure.invalidWalletState }
-            return thumbprint
+            return (thumbprint, otherThumbprint)
         case "corrupt":
+            let thumbprint = try exercise(store.open(), deployment)
+            guard thumbprint == expected else { throw Failure.changedIdentity }
             guard try credentials.readVerified() == verified, !credentials.hasPending else { throw Failure.invalidWalletState }
             try credentials.savePending(pending)
             try credentials.discardPending()
             guard try credentials.readVerified() == verified, !credentials.hasPending else { throw Failure.invalidWalletState }
-            _ = try exercise(store.open())
             let query = [
                 kSecClass as String: kSecClassGenericPassword,
                 kSecAttrService as String: "org.prudent.mobile.enrollment",
@@ -131,9 +139,10 @@ struct EnrollmentRuntimeApp: App {
                 _ = try store.open()
                 throw Failure.expectedDamaged
             } catch EnrollmentIdentityStore.Failure.malformedIdentity {}
-            _ = try exercise(otherStore.open())
+            let otherThumbprint = try exercise(otherStore.open(), otherDeployment)
+            guard otherThumbprint == otherExpected else { throw Failure.changedIdentity }
             guard try otherCredentials.readVerified() == otherVerified else { throw Failure.invalidWalletState }
-            return nil
+            return (thumbprint, otherThumbprint)
         default:
             throw Failure.unknownPhase
         }
@@ -146,7 +155,7 @@ struct EnrollmentRuntimeApp: App {
         } catch EnrollmentIdentityStore.Failure.identityExists {}
     }
 
-    private func exercise(_ signer: EnrollmentSigner) throws -> String {
+    private func exercise(_ signer: EnrollmentSigner, _ deployment: EnrollmentDeployment) throws -> String {
         let keys = signer.publicKeys()
         let thumbprint = signer.thumbprint()
         guard keys.ed25519.count == 32, keys.mldsa.count == 1312,
@@ -155,7 +164,7 @@ struct EnrollmentRuntimeApp: App {
         }
         let issuer = "did:web:issuer.example"
         let issuerBase = Data(SHA256.hash(data: Data("https://issuer.example/enroll/".utf8)))
-        let audience = Data(repeating: 0x31, count: 32)
+        let audience = deployment.bytes
         let proof = try signer.credentialProof(
             issuerDid: issuer, nonce: "synthetic-challenge", deployment: audience, issuerBaseSha256: issuerBase
         )
@@ -172,7 +181,7 @@ struct EnrollmentRuntimeApp: App {
             "MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjI=\n" +
             "-----END NEBULA X25519 PUBLIC KEY-----\n"
         ).utf8)
-        let signed = try signer.authorizeNebulaHost(deployment: Data(repeating: 0x31, count: 32), publicPem: pem)
+        let signed = try signer.authorizeNebulaHost(deployment: audience, publicPem: pem)
         let other = try signer.authorizeNebulaHost(deployment: Data(repeating: 0x33, count: 32), publicPem: pem)
         guard !signed.isEmpty, signed != other else { throw Failure.invalidProof }
         return thumbprint.map { String(format: "%02x", $0) }.joined()
