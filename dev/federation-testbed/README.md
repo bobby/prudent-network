@@ -165,13 +165,21 @@ separately. Export that device's still-valid certificate fingerprints from
 the exact backup. Use the planned baseline time minus the approved clock
 uncertainty for the earliest baseline time, in Unix milliseconds.
 
+Use the full device thumbprint compared in person. Keep it in a private
+file as 64 lowercase hexadecimal characters with an optional final newline.
+The exporter derives the [deployment-scoped certificate name](../../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
+and writes that name as the roster's `subject`. Compare it with the name
+in the approved issuance manifest. If you already have this scoped name,
+`--subject` accepts it directly. Supplying a raw thumbprint to that option
+will look for the wrong inventory record.
+
 ```sh
 (
   umask 077
   python3 "$inventory" --inventory "$pre_withdrawal_backup" --deployment "$deployment_id" \
     pilot-credentials --reference-sha256 "$approved_backup_sha256" \
-    --subject "$withdrawn_device_thumbprint" --earliest-baseline-ms "$earliest_baseline_ms" \
-    > "$private_credential_roster"
+    --witnessed-device-stdin --earliest-baseline-ms "$earliest_baseline_ms" \
+    < "$private_witness_file" > "$private_credential_roster"
 )
 ```
 

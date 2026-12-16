@@ -751,7 +751,7 @@ The withdrawal plan contains the following fields.
 | `deployment` | The approved 64-digit lowercase hexadecimal deployment identifier. |
 | `publisher_deployment_sha256` | The SHA-256 binding computed from that deployment and the pinned publish key file. |
 | `credentials` | One object with an `id` such as `cred-01` and a full lowercase hexadecimal `fingerprint` for each certificate in the exported roster. |
-| `issuance_baseline` | An object with the roster export's exact `roster_sha256`, the test device's `subject` thumbprint, and the approved `earliest_baseline_ms` used for the export. |
+| `issuance_baseline` | An object with the roster export's exact `roster_sha256`, the deployment-scoped certificate name in the roster's `subject`, and the approved `earliest_baseline_ms` used for the export. |
 | `receipt_collections` | Map all five case names to distinct, freshly generated collection IDs. Generate each ID with `openssl rand -hex 32` before approving the plan. Use a fresh set for each drill. |
 | `limits` | One object per case, with positive integer `deadline_ms` and `watch_ms`. By the deadline the watch must start after acknowledgement and observed denial, and the retained-client probe must succeed during the watch. Set the minimum length of the sustained-denial watch. |
 
@@ -959,8 +959,11 @@ to witness device possession and keep both private key sets on the phone.
 Before approval, create `ios` and `android` directories under
 `$private_mobile_withdrawals`. For each original device, export its own
 `roster.json` and prepare `plan.json` using the
-[withdrawal format](#check-effective-nebula-withdrawal). Match the full
-roster subject to the thumbprint witnessed on that phone. Check the
+[withdrawal format](#check-effective-nebula-withdrawal). Pass the full thumbprint witnessed
+on that phone to the [roster exporter](../dev/federation-testbed/README.md#export-a-pilot-credential-roster)
+via `--witnessed-device-stdin`. Compare the resulting `subject` with the
+deployment-scoped certificate name in the issuance manifest. Keep the
+raw thumbprint out of both files. Check the
 publisher pin independently for its Site. Each plan must use the approved
 deployment, distinct subject and credentials, and a fresh receipt collection.
 Include the original certificate and every renewal in the issuance roster.
@@ -1036,7 +1039,12 @@ codes out of the worksheet.
 The worksheet lists every approved path on each receiver in the mobile
 trial. Record fresh denial for the retired device and successful delivery
 for the retained control. On TCP paths also record denial on a connection
-established before withdrawal. Keep the device witness, signed publication,
+established before withdrawal. After each profile switch send a distinct
+test message and check its receipt at the intended service and the reply
+on the phone. In the [Android rehearsal](https://github.com/bobby/prudent-network/issues/263#stock-android-vpn-withdrawal-rehearsal),
+Mobile Nebula still showed **Connected** after the receiver stopped
+accepting traffic. A previous reply can also remain on screen.
+Keep the device witness, signed publication,
 receiver receipts, traffic measurements and correspondent observations in
 restricted storage. For each phone complete `results.json` with the signed
 publication reference and timed observations per credential and path.
