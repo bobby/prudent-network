@@ -959,6 +959,19 @@ the old contact nor a fresh item addressed to that old contact during the
 post-restart observation. The signed drill reports `direct_ratchets` under
 `simplex`, `simplex.changed_app_key` and `simplex.replacement_after_withdrawal`
 for the original, changed and replacement connections respectively.
+The separate `simplex.active_contacts` samples cover two simultaneously
+reachable clients with the same display name on different Nebula nodes.
+The verifier rejects the original code for the new contact and verifies the
+new code independently. The drill exchanges text with both clients, restarts
+all three, and repeats the exchanges. It checks direct reply attribution,
+contact and code continuity, and both clients' ratchet states. Only the
+per-role ratchet outcomes appear in this section of the report.
+
+These clients use synthetic lab credentials. The [device addition
+trial](../../docs/pilot-field-acceptance.md#witness-a-second-active-device)
+also requires the original device's signed approval, witnessed possession of
+the new keys, and two concurrently current memberships.
+
 These direct results say nothing about private-group ratchets.
 The field trial still covers witnessed human and
 device enrollment and the mobile app workflow.

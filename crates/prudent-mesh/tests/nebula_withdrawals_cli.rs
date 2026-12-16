@@ -328,6 +328,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        for phase in ["before-restart", "after-restart"] {
+            for role in ["original", "additional"] {
+                assert_eq!(
+                    simplex["active_contacts"][phase][role],
+                    "enabled_in_both_directions_at_both_endpoints"
+                );
+            }
+        }
         let changed = &simplex["changed_app_key"];
         assert_eq!(changed["same_network_endpoint"], true);
         assert_eq!(changed["prior_verification_inherited"], false);

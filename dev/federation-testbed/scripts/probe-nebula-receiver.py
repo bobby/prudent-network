@@ -706,6 +706,15 @@ table inet prudent_lab {{
         )
         namesake.ready()
         alias = simplex_lab.verify_namesake_contact(alice, namesake)
+        prior, before = simplex_lab.active_contact_sample(alice, bob, namesake, alias, "before-restart")
+        alice = simplex_lab.restart_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp)
+        restart_bob()
+        namesake = simplex_lab.restart_chat(
+            namesake_stack, nodes[4], profile, chat, "Bob", smp, xftp,
+            api_port=simplex_lab.CHAT_API_PORT + 1,
+        )
+        reopened, after = simplex_lab.active_contact_sample(alice, bob, namesake, alias, "after-restart")
+        require(prior == reopened, "an active contact changed during client restart")
         group_online = simplex_lab.verify_group_removal(
             alice, bob, namesake, directory=application, namesake_alias=alias,
         )
@@ -722,6 +731,7 @@ table inet prudent_lab {{
     simplex_lab.exchange(bob, alice, "Alice", "synthetic-original-restarted-reply")
     resumed = simplex_lab.verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
     return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
+        "active_contacts": {"before-restart": before, "after-restart": after},
         "changed_app_key": changed,
         "direct_reported_pq_ratchet": direct_ratchet,
         "direct_ratchets": {"before-restart": direct_ratchet, "after-restart": resumed},

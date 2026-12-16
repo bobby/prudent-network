@@ -455,6 +455,28 @@ def verify_namesake_contact(owner, second):
     return alias
 
 
+def active_contact_sample(owner, original, additional, alias, phase):
+    """Exercise two independently verified, same-named contacts on live endpoints."""
+    identities = []
+    ratchets = {}
+    for role, client, name in (("original", original, "Bob"), ("additional", additional, alias)):
+        local = owner.command(f"/code {name}")
+        remote = client.command("/code Alice")
+        identities.append((local["contact"]["contactId"], remote["contact"]["contactId"], local["connectionCode"]))
+        exchange(owner, client, name, f"synthetic-{phase}-{role}-direct")
+        reply = f"synthetic-{phase}-{role}-reply"
+        client.command(f"@Alice {reply}")
+        event = owner.event("newChatItems", lambda update: has_message(update, reply))
+        matches = [item for item in event["chatItems"] if item["chatItem"]["meta"]["itemText"] == reply]
+        require(len(matches) == 1 and matches[0]["chatInfo"]["type"] == "direct"
+                and matches[0]["chatInfo"]["contact"]["contactId"] == local["contact"]["contactId"],
+                "direct reply was not attributed to the verified contact")
+        ratchets[role] = verify_direct_pq_ratchet(owner, client, "Alice", name)
+    require(identities[0][0] != identities[1][0] and identities[0][2] != identities[1][2],
+            "the two active contacts shared an identity or verification code")
+    return identities, ratchets
+
+
 def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp, restart_verifier):
     """Start with an empty chat database on Bob's unchanged network endpoint."""
     prior = alice.command("/code Bob")

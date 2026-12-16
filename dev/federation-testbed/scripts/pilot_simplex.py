@@ -5,14 +5,19 @@ from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields
 SITES = ("a", "b")
 SURFACES = ("direct", "private-group")
 PHASES = ("before-restart", "after-restart")
-DIRECT_CONTACTS = {"original": "original", "changed-app-key": "original", "replacement": "replacement"}
+DIRECT_CONTACTS = {
+    "original": "original", "changed-app-key": "original", "device-addition": "additional", "replacement": "replacement",
+}
 PEERS = ("first", "second")
 RATCHET_FIELDS = ("endpoints", "endpoint_states", "verified_connection", "evidence")
-PAIR_ROLES = ("verifier", "original", "replacement")
+PAIR_ROLES = ("verifier", "original", "additional", "replacement")
 VERIFICATION = ("witnessed_device", "independent_comparison", "verifier_confirmed", "peer_confirmed")
 VERIFICATION_CASES = {
     "original": VERIFICATION,
     "changed-app-key": (*VERIFICATION, "prior_verification_inapplicable"),
+    "device-addition": (*VERIFICATION, "prior_verification_inapplicable", "original_approval_verified",
+                        "independent_device_keys", "separate_status_slot", "both_devices_current",
+                        "original_contact_still_verified"),
     "replacement": (*VERIFICATION, "prior_verification_inapplicable"),
     "replacement-after-restart": ("current_contact_still_verified", "retired_contact_separate"),
 }

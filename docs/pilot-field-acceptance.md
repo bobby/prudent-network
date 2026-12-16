@@ -39,7 +39,7 @@ All durations are in integer milliseconds.
 | `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, the [static file digests](#verify-the-deployed-artifacts) in `configuration_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
 | `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both endpoints in every case and phase, or `observe` to record the result without making that condition part of the approved claim. |
-| `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
+| `simplex_correspondents` | Objects `a` and `b`, each with four distinct delivery-roster labels for `verifier`, `original`, `additional`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original, additional and replacement devices represent the same synthetic member. |
 | `simplex_groups` | Objects `a` and `b`. Each contains `endpoints` with distinct delivery-roster labels for `owner`, `retained`, and `excluded`, plus the approved `minimum_observation_ms`. Place the excluded device behind a separate router. |
 | `simplex_impairment` | The exact private impairment configuration digest `policy_sha256`, approved `endpoints` with labels for Sites `a` and `b`, and positive `deadlines_ms` for `text` and `file`. The endpoint pair must already have approved Nebula delivery routes in both directions. |
 | `private_record` | Up to 65,536 characters of private notes for the candidate and fallback releases, roster, operating and stop conditions, and recovery responsibilities in the table above. |
@@ -279,7 +279,7 @@ the pilot's human and device enrollment.
 
 Generate `simplex-worksheet` with the Site approval arguments. In its
 `correspondents` section, use the approved endpoint roles for each Site.
-The verifier stays the same for the three comparisons. Collect the
+The verifier stays the same for all four comparisons. Collect the
 observations below on the actual devices. Retain witnessed enrollment and
 participant confirmation under the worksheet's opaque evidence reference.
 
@@ -287,18 +287,40 @@ participant confirmation under the worksheet's opaque evidence reference.
 | --- | --- |
 | `original` | A witness checks the original device. Both app users independently compare the currently displayed verification code and each confirms the current correspondent. |
 | `changed-app-key` | Set up a new SimpleX profile on the original enrolled device. Verify that the prior confirmation does not apply and both users complete the new comparison. |
+| `device-addition` | While the original device is still authorized, enroll the additional device for the same member. Verify its own SimpleX connection independently. Check that the original still works. |
 | `replacement` | Witness enrollment on the approved replacement device for the same synthetic member. Verify that the old confirmation does not apply and both users confirm the replacement independently, including when it presents the same display name. |
 | `replacement-after-restart` | Restart both apps. Confirm the replacement verification persists, and the retired device remains a distinct contact whose verification cannot be used for the current device. |
 
-In the first three rows record `witnessed_device`, `independent_comparison`,
-`verifier_confirmed`, and `peer_confirmed` as booleans. For the changed key
-and replacement, also record `prior_verification_inapplicable`. After
+In the first four rows record `witnessed_device`, `independent_comparison`,
+`verifier_confirmed`, and `peer_confirmed` as booleans. For the changed key,
+addition and replacement, also record `prior_verification_inapplicable`. After
 restart record `current_contact_still_verified` and `retired_contact_separate`.
 Record observed failures as false. Leave all fields null for an unobserved
 case. Keep the codes and actual contact identifiers on the endpoints.
 The joint review checks both Sites' coverage and reports aggregate
 outcomes. The operators confirm the witnesses and the comparison channel
 from the restricted evidence.
+
+### Witness a second active device
+
+Run this case before retiring the original. Use the Site enrollment
+service's **Authorize an additional device** procedure. Have the original
+device sign the addition approval, then have the new device complete its own
+wallet challenge. Do not copy a wallet, a SimpleX database or private keys.
+Retain the issuer and endpoint observations under the restricted `evidence`
+reference. Record these additional booleans in `device-addition`.
+
+| Field | Required observation |
+| --- | --- |
+| `original_approval_verified` | The Site accepted the signed addition approval for the current original credential, deployment, witnessed new keys and unused status slot. |
+| `independent_device_keys` | The witness observed local generation on the additional device and confirmed its full thumbprint differs from the original and matches its own issued credential. |
+| `separate_status_slot` | The two signed credentials refer to distinct status slots and the additional device received the one approved for it. |
+| `both_devices_current` | After enrollment both devices pass fresh membership checks and each independently reaches the approved service while both grants are active. |
+| `original_contact_still_verified` | After the new comparison and client restart, exchange fresh messages with the original on its still-verified current profile. Check the added contact separately using `direct.device-addition`. |
+
+A replacement trial cannot supply these observations. If the approved
+roster predates the additional device, regenerate the approval and worksheets
+and obtain both Sites' approval before testing.
 
 ## Record one result per expected receiver
 
@@ -1188,6 +1210,7 @@ approved synthetic labels in `endpoints` in the order shown.
 |---|---|---|
 | `direct.original` | verifier | original |
 | `direct.changed-app-key` | verifier | original device with the new profile |
+| `direct.device-addition` | verifier | additional device |
 | `direct.replacement` | verifier | replacement |
 | `private-group` | owner | retained |
 
@@ -1195,7 +1218,7 @@ Complete a fresh code comparison for each new direct connection before
 exchanging messages. For each row, exchange synthetic messages both ways
 and check both endpoints for `before-restart`. Restart both clients with
 their existing databases, then repeat for `after-restart`. Preserve the
-pair and order across restart. The two Sites together supply 12 direct
+pair and order across restart. The two Sites together supply 16 direct
 observations and four private-group observations.
 
 Set `verified_connection` to true only when the participants confirm the

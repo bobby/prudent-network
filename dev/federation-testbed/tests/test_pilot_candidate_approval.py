@@ -118,7 +118,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             },
             "simplex_correspondents": {
                 site: {"verifier": f"{site}-ios-02", "original": f"{site}-linux-01",
-                       "replacement": f"{site}-android-04"} for site in ("a", "b")
+                       "additional": f"{site}-android-02", "replacement": f"{site}-android-04"} for site in ("a", "b")
             },
             "simplex_groups": {
                 site: {"endpoints": {"owner": f"{site}-android-01", "retained": f"{site}-ios-03",
@@ -904,10 +904,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             pair = self.candidate["simplex_correspondents"][site]
             group = self.candidate["simplex_groups"][site]["endpoints"]
             direct = surfaces["direct"]
-            self.assertEqual(set(direct), {"original", "changed-app-key", "replacement"})
+            self.assertEqual(set(direct), {"original", "changed-app-key", "device-addition", "replacement"})
             for phases, first, second, receive in (
                 (direct["original"], pair["verifier"], pair["original"], "on"),
                 (direct["changed-app-key"], pair["verifier"], pair["original"], "on"),
+                (direct["device-addition"], pair["verifier"], pair["additional"], "on"),
                 (direct["replacement"], pair["verifier"], pair["replacement"], "on"),
                 (surfaces["private-group"], group["owner"], group["retained"], "unreported"),
             ):
@@ -922,7 +923,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         for site, observation in self.simplex["correspondents"].items():
             self.assertEqual(observation["endpoints"], self.candidate["simplex_correspondents"][site])
             self.assertEqual(set(observation["cases"]),
-                             {"original", "changed-app-key", "replacement", "replacement-after-restart"})
+                             {"original", "changed-app-key", "device-addition", "replacement", "replacement-after-restart"})
             for row in observation["cases"].values():
                 self.assertTrue(all(value is None for value in row.values()))
                 row.update(dict.fromkeys(row, True), evidence="ev-9604")
@@ -996,10 +997,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["artifacts"]["pass"],
                          sum(len(components) for components in self.candidate["artifacts"].values()))
         self.assertTrue(summary["simplex"]["simplex_profile_checks_pass"])
-        self.assertEqual(summary["simplex"]["correspondents"]["pass"], 8)
+        self.assertEqual(summary["simplex"]["correspondents"]["pass"], 10)
         self.assertEqual(summary["simplex"]["private_groups"]["pass"], 8)
         self.assertTrue(summary["simplex"]["impairment"]["impairment_checks_pass"])
-        self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 12)
+        self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 16)
         self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
@@ -1748,6 +1749,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         pair = self.candidate["simplex_correspondents"]["a"]
         for changes, message in (
             ({"original": "a-ios-03"}, "behind a router"),
+            ({"additional": "a-android-04"}, "distinct approved endpoints"),
+            ({"additional": "b-android-02"}, "distinct approved endpoints"),
             ({"replacement": "a-linux-01"}, "distinct approved endpoints"),
             ({"replacement": "b-android-04"}, "distinct approved endpoints"),
         ):
@@ -1758,6 +1761,30 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn(message, result.stderr)
                 self.assertNotIn(next(iter(changes.values())), result.stderr)
+
+    def test_device_addition_requires_independent_keys_and_continued_original_access(self):
+        options, _, _ = self.prepare_review()
+        cases = self.simplex["correspondents"]["a"]["cases"]
+        addition = cases["device-addition"]
+        for check in ("prior_verification_inapplicable", "original_approval_verified", "independent_device_keys",
+                      "separate_status_slot", "both_devices_current", "original_contact_still_verified"):
+            with self.subTest(check=check):
+                cases["device-addition"] = addition | {check: False}
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertEqual(report["simplex"]["correspondents"]["verification-failed"], 1)
+                self.assertNotIn("ev-9604", result.stdout + result.stderr)
+        cases["device-addition"] = addition
+        direct = self.simplex["sites"]["a"]["direct"]
+        direct["device-addition"]["after-restart"] = direct["replacement"]["after-restart"]
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("ratchet endpoints differ", result.stderr)
+        self.assertNotIn("a-android-04", result.stdout + result.stderr)
 
     def test_simplex_correct_ratchet_state_cannot_cover_failed_correspondent_checks(self):
         options, _, _ = self.prepare_review()
@@ -1978,7 +2005,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(report["review_checks_pass"])
                 self.assertFalse(report["simplex"]["simplex_profile_checks_pass"])
                 counts = report["simplex"]["surfaces"]["direct"]
-                self.assertEqual((counts["active"], counts["mixed"], counts["pq-gap"]), (11, 1, 1))
+                self.assertEqual((counts["active"], counts["mixed"], counts["pq-gap"]), (15, 1, 1))
                 self.assertNotIn("ev-9603", result.stdout + result.stderr)
                 self.assertNotIn("endpoint_states", result.stdout + result.stderr)
                 endpoint["receive"] = "on"
@@ -1986,7 +2013,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def test_review_requires_each_new_contact_even_with_a_verified_original(self):
         options, _, _ = self.prepare_review()
         direct = self.simplex["sites"]["b"]["direct"]
-        for case in ("changed-app-key", "replacement"):
+        for case in ("changed-app-key", "device-addition", "replacement"):
             with self.subTest(case=case):
                 original = direct.pop(case)
                 self.write_simplex()
