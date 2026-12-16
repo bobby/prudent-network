@@ -16,7 +16,9 @@ ROLLOUT_PATH_CHECKS = ("retired_denied", "control_delivered")
 MOBILE_CHECKS = (
     "same_device_host_key_verified", "different_host_key_rejected", "different_deployment_rejected",
     "certificate_imported", "renewal_delivered", "retired_certificate_otherwise_valid",
-    "replacement_delivered_after_restart", "replacement_correspondent_reverified",
+    "original_membership_current", "revoked_membership_refused",
+    "replacement_delivered_after_restart", "replacement_membership_current",
+    "replacement_correspondent_reverified",
 )
 
 

@@ -1415,6 +1415,32 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertIn("mobile trial requires", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_mobile_membership_is_required_independently_of_tunnel_and_contact_checks(self):
+        options, _, _ = self.prepare_review()
+        for platform in ("ios", "android"):
+            checks = self.artifacts["mobile_enrollment"][platform]["observed"]
+            for field in ("original_membership_current", "revoked_membership_refused",
+                          "replacement_membership_current"):
+                with self.subTest(platform=platform, field=field):
+                    self.assertIs(checks[field], True)
+                    checks[field] = False
+                    self.write_artifacts()
+                    result = self.invoke("review", *options)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    report = json.loads(result.stdout)
+                    self.assertFalse(report["review_checks_pass"])
+                    self.assertTrue(report["withdrawal"]["withdrawal_checks_pass"])
+                    self.assertTrue(report["simplex"]["correspondents"]["correspondent_checks_pass"])
+                    self.assertEqual(report["artifacts"]["mobile_enrollment"]["unexpected-outcome"], 1)
+                    self.assertNotIn("ev-9502", result.stdout + result.stderr)
+                    checks[field] = True
+
+        del checks["revoked_membership_refused"]
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("mobile enrollment checks", result.stderr)
+
     def test_mobile_enrollment_requires_stock_handoff_and_retired_traffic_denial(self):
         options, _, _ = self.prepare_review()
         phone = self.artifacts["mobile_enrollment"]["ios"]

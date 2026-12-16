@@ -958,6 +958,31 @@ its tested certificates are still otherwise valid. Use fresh keys on the
 replacement, observe traffic after restart, and reverify its SimpleX
 correspondent from the participating endpoint.
 
+Use the witness builds from [#372](https://github.com/bobby/prudent-network/pull/372)
+or a successor with explicit revocation reporting. Regenerate the artifact
+worksheet if it lacks the three observations below. Keep the phone used to
+simulate loss under witness control. On each platform use **Recheck
+membership** in the witness app with the full device
+thumbprint visible to the witness. Review the network disclosure before
+selecting **Check now**. Record these booleans separately from tunnel access.
+
+| Observation | When to record true |
+| --- | --- |
+| `original_membership_current` | After renewal the original phone passes a fresh membership check against the approved Site before withdrawal. |
+| `revoked_membership_refused` | After the Site publishes revocation, the same phone reports “The Site revoked this device credential” on a fresh check of the otherwise valid saved credential. |
+| `replacement_membership_current` | After restart the replacement passes a fresh check with its own signer and credential before the SimpleX comparison. |
+
+For the refusal, keep the approved status and checkpoint services reachable
+independently of the retired tunnel. Confirm the Site has served the updated
+signed bucket for the original slot and a current checkpoint is available.
+Repeat with a retained member as a positive control. A generic error,
+an outage, an expired credential or denial at the Nebula receiver alone
+cannot establish this outcome. Record false for a failed trial. If the
+checks cannot be observed, leave the platform observation unfilled and
+repeat under controlled conditions. Opening a saved credential offline
+does not establish current membership. Keep identifiers and the comparison
+codes out of the worksheet.
+
 The worksheet lists every approved path on each receiver in the mobile
 trial. Record fresh denial for the retired device and successful delivery
 for the retained control. On TCP paths also record denial on a connection
