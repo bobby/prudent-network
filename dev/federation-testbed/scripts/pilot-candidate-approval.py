@@ -221,6 +221,12 @@ def main(argv=None):
                         help="list required outage observations for the approved run")
     commands.add_parser("privacy-worksheet", parents=[files, approvals],
                         help="list required privacy observations for the approved run")
+    packages = commands.add_parser("verify-artifacts", parents=[files, approvals],
+                                   help="check staged files for one approved target or receiver rollout phase")
+    packages.add_argument("--target", required=True)
+    packages.add_argument("--component", metavar="NAME=FILE", action="append", required=True)
+    packages.add_argument("--rollout-phase", choices=pilot_artifacts.ROLLOUT_PHASES)
+    packages.add_argument("--runbook", type=Path)
     commands.add_parser("artifact-worksheet", parents=[files, approvals],
                         help="list required artifact and mobile enrollment observations")
     commands.add_parser("simplex-worksheet", parents=[files, approvals],
@@ -270,6 +276,15 @@ def main(argv=None):
                 status, report = 0, pilot_outage.worksheet(binding["approval_sha256"])
             elif args.command == "privacy-worksheet":
                 status, report = 0, pilot_privacy.worksheet(binding["approval_sha256"], candidate["site_privacy"])
+            elif args.command == "verify-artifacts":
+                measured = pilot_artifacts.verify_files(
+                    candidate, args.target, args.component, args.rollout_phase, args.runbook,
+                )
+                status, report = 0, {
+                    "version": 1, "approval_sha256": binding["approval_sha256"],
+                    "target": args.target, "rollout_phase": args.rollout_phase,
+                    "file_sha256": measured,
+                }
             elif args.command == "artifact-worksheet":
                 status, report = 0, pilot_artifacts.worksheet(
                     binding["approval_sha256"], candidate["artifacts"], candidate["mobile_enrollment"], receivers,

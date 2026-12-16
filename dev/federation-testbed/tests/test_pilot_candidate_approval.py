@@ -3,6 +3,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -183,6 +184,91 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                 self.assertIn("differs from the jointly approved version", result.stderr)
                 self.assertEqual(result.stdout, "")
                 path.write_bytes(content)
+
+    def artifact_command(self, target, *components):
+        approval = self.prepare()["approval_sha256"]
+        options = ["--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval,
+                   "--target", target]
+        for name in components:
+            path = self.directory / f"private={name}"
+            path.write_bytes(name.encode())
+            options.extend(["--component", f"{name}={path}"])
+        return options
+
+    def test_verify_artifacts_checks_actual_phone_packages_and_both_approvals(self):
+        package = b"x" * (1024**2 + 1)
+        approved = self.candidate["artifacts"]["a-ios-01"]
+        approved["witness"]["sha256"] = hashlib.sha256(package).hexdigest()
+        self.write_candidate()
+        options = self.artifact_command("a-ios-01", "witness", "simplex", "nebula")
+        path = self.directory / "private=witness"
+        path.write_bytes(package)
+        result = self.invoke("verify-artifacts", *options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "version": 1, "target": "a-ios-01", "rollout_phase": None,
+            "approval_sha256": options[1],
+            "file_sha256": {name: release["sha256"] for name, release in approved.items()},
+        })
+        self.assertNotIn(str(path), result.stdout)
+        for arguments in (options[:-2], options[:-2] + options[-4:-2],
+                          options + ["--runbook", path], options[:3] + ["ab" * 32] + options[4:],
+                          options[:5] + ["a-issuer"] + options[6:]):
+            result = self.invoke("verify-artifacts", *arguments)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+        path.write_bytes(package[:-1] + b"y")
+        result = self.invoke("verify-artifacts", *options)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("artifact differs", result.stderr)
+        self.assertEqual(result.stdout, "")
+        for value in (str(path), "a-ios-01", approved["witness"]["sha256"]):
+            self.assertNotIn(value, result.stderr)
+
+    def test_verify_artifacts_rejects_missing_empty_fifo_and_oversized_files(self):
+        options = self.artifact_command("b-smp", "smp")
+        path = self.directory / "private=smp"
+        path.unlink()
+        for kind in ("missing", "empty", "oversized", "fifo"):
+            with self.subTest(kind=kind):
+                if kind == "empty":
+                    path.touch()
+                elif kind == "oversized":
+                    with path.open("wb") as stream:
+                        stream.truncate(2 * 1024**3 + 1)
+                elif kind == "fifo":
+                    path.unlink()
+                    os.mkfifo(path)
+                result = self.invoke("verify-artifacts", *options)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(str(path), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_verify_artifacts_limits_fallback_to_approved_receiver_phase_and_runbook(self):
+        runbook = self.directory / "private-runbook"
+        runbook.write_bytes(b"approved procedure")
+        self.candidate["receiver_rollout"]["a"]["runbook_sha256"] = hashlib.sha256(runbook.read_bytes()).hexdigest()
+        self.write_candidate()
+        options = self.artifact_command("a-r01", "nebula", "time-guard")
+        def check(phase, expected):
+            result = self.invoke("verify-artifacts", *options, "--runbook", runbook, "--rollout-phase", phase)
+            self.assertEqual(result.returncode, expected, result.stderr)
+            if expected:
+                self.assertEqual(result.stdout, "")
+                self.assertNotIn(str(runbook), result.stderr)
+            else:
+                self.assertEqual(json.loads(result.stdout)["rollout_phase"], phase)
+        check("candidate-installed", 0)
+        check("fallback-installed", 2)
+        for name in ("nebula", "time-guard"):
+            (self.directory / f"private={name}").write_bytes(f"fallback-{name}".encode())
+        check("fallback-installed", 0)
+        check("candidate-restored", 2)
+        self.assertEqual(self.invoke("verify-artifacts", *options).returncode, 2)
+        self.assertEqual(self.invoke("verify-artifacts", *options, "--rollout-phase", "fallback-installed").returncode, 2)
+        runbook.write_bytes(b"replaced")
+        check("fallback-installed", 2)
 
     def test_authority_source_command_hashes_the_actual_files_for_the_approved_phase(self):
         approval = self.prepare()["approval_sha256"]

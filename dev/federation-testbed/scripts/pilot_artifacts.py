@@ -1,6 +1,9 @@
 """Check observed deployment artifacts against the jointly approved roster."""
 
+import hashlib
+import os
 import re
+import stat
 
 from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields, read_json, text_pattern, version_one
 
@@ -77,6 +80,68 @@ def validate_receiver_rollout(rollout, artifacts, receivers):
             validate_release(release)
         if all(fallback[name]["sha256"] == release["sha256"] for name, release in candidate.items()):
             raise InputError("receiver rollout requires a distinct approved fallback artifact")
+
+
+# Stage packages on a local filesystem. Bound both total I/O and memory per file.
+MAX_PACKAGE_BYTES = 2 * 1024**3
+MAX_RUNBOOK_BYTES = 8 * 1024**2
+
+
+def file_digest(path, limit):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NONBLOCK)) as source:
+            before = os.fstat(source.fileno())
+            if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= limit:
+                raise InputError("expected a nonempty regular file within the size limit")
+            remaining = before.st_size
+            while remaining:
+                block = source.read(min(remaining, 1024**2))
+                if not block:
+                    raise InputError("artifact file truncated during verification")
+                digest.update(block)
+                remaining -= len(block)
+            after = os.fstat(source.fileno())
+            if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
+                    before.st_size, before.st_mtime_ns, before.st_ctime_ns):
+                raise InputError("artifact file changed during verification")
+    except InputError:
+        raise
+    except (OSError, ValueError) as error:
+        raise InputError("unable to read deployment file") from error
+    return digest.hexdigest()
+
+
+def verify_files(candidate, target, components, phase, runbook):
+    releases = candidate["artifacts"].get(target)
+    if releases is None:
+        raise InputError("target outside approved artifact roster")
+    plan = None
+    if phase is not None:
+        plan = next((item for item in candidate["receiver_rollout"].values()
+                     if item["receiver"] == target), None)
+        if plan is None or runbook is None:
+            raise InputError("rollout requires an approved trial receiver and runbook")
+        if phase == "fallback-installed":
+            releases = plan["fallback"]
+    elif runbook is not None:
+        raise InputError("runbook requires a rollout phase")
+
+    if len(components) != len(releases):
+        raise InputError("expected the complete approved component roster")
+    paths = {}
+    for entry in components:
+        name, _, path = entry.partition("=")
+        if not path or name not in releases or name in paths:
+            raise InputError("expected each approved component exactly once")
+        paths[name] = path
+
+    if plan and file_digest(runbook, MAX_RUNBOOK_BYTES) != plan["runbook_sha256"]:
+        raise InputError("runbook differs from the approved procedure")
+    measured = {name: file_digest(path, MAX_PACKAGE_BYTES) for name, path in paths.items()}
+    if any(measured[name] != release["sha256"] for name, release in releases.items()):
+        raise InputError("artifact differs from the approved deployment")
+    return measured
 
 
 def mobile_traffic(trial, receivers):

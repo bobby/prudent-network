@@ -836,6 +836,35 @@ the observation. The checker compares the observations with the approved
 values. Artifact provenance, installation and the reported versions require
 operator verification.
 
+Before installing, run `verify-artifacts` for each target with every approved
+component. Use the exact package, executable or image that the candidate
+digest covers. For example, stage the first receiver installation with the
+following command.
+
+```sh
+python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-artifacts \
+  --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
+  --issuance-roster "$private_credential_roster" \
+  --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
+  --target "$trial_receiver" --rollout-phase candidate-installed --runbook "$private_runbook" \
+  --component "nebula=$staged_nebula" --component "time-guard=$staged_time_guard"
+```
+
+For the other trial phases, select `fallback-installed` or `candidate-restored`
+and supply the corresponding files. Only the approved trial receiver at
+each Site can use the fallback roster. For ordinary deployments omit both
+`--rollout-phase` and `--runbook`. For example, an iOS endpoint requires
+`simplex`, `nebula` and `witness`. Use nonempty local regular files up to
+2 GiB per component and 8 MiB for the runbook.
+
+Stop on a nonzero exit. Keep the successful JSON with the restricted
+installation record. It identifies the approval, target, phase and measured
+component digests. The check covers the bytes read at staging time. Protect
+the staged files against changes through installation and repeat the check
+if they move or change. Verify package signatures and update authority
+separately. Observe the installed software again before crediting a match.
+
 Use `artifact-worksheet` with the same approval arguments used for
 `outage-worksheet`. It lists every target and component with `observed` and
 `evidence` set to null. Replace `observed` with the measured values using the

@@ -9,7 +9,13 @@ record and compares observations before either Site signs off.
 ## Stage and check the deployment
 
 1. Record the pinned commit, release digests, installed versions and fallback
-   versions. Run the [Consumer evidence workflow](../.github/workflows/consumer-evidence.yml)
+   versions. For each component, identify the trusted release signer or
+   platform update authority and its approved verification procedure.
+   Verify provenance independently of the package download. Run
+   [`verify-artifacts`](pilot-field-acceptance.md#verify-the-deployed-artifacts)
+   on the local files and keep the measured digests with the signature
+   verification and installation records. Stop on missing or conflicting
+   evidence. Run the [Consumer evidence workflow](../.github/workflows/consumer-evidence.yml)
    on the candidate commit. Keep binaries, configuration and recovery tools
    available on each local network before disconnecting any uplink.
 2. Assign the LAN, the local DNS and the Nebula endpoint addresses. Record the
@@ -61,7 +67,10 @@ record and compares observations before either Site signs off.
 At each Site use a synthetic trial receiver from the approved roster. Have
 the second operator follow the pinned deployment and rollback procedure with
 local console access. Verify the digests of the candidate, its approved
-fallback and the procedure before changing installed software. Preserve the
+fallback and the procedure before changing installed software. Repeat
+`verify-artifacts` with the appropriate rollout phase and runbook before
+each change. Only the approved fallback may replace the candidate.
+Preserve the
 configured pins, receiver state and startup guards throughout the exercise.
 Stop if the fallback cannot preserve the authenticated time check or apply
 the current signed withdrawal.
