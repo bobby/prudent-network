@@ -81,11 +81,12 @@ versions, witness and sign one synthetic enrollment, and verify the
 certificate import and reconnect after restart. Repeat with a replacement
 key and certificate, then measure effective denial for the retired device
 at every reachable ingress while its certificate remains valid. Approve
-the phone setup only after actual delivery and denial are observed. The
-Linux rehearsal exercised the pinned mobile backend's key generation and
-certificate match against a synthetic Nebula 1.12.0 certificate. The phone
-app, VPN integration and same-device Prudent authorization still require
-verification.
+the phone setup only after actual delivery and denial are observed. A
+[synthetic Android rehearsal](https://github.com/bobby/prudent-network/issues/263)
+verified stock Mobile Nebula v0.12.0 certificate import and replacement
+through the [Android enrollment app](../crates/prudent-mobile/platform/android/witness-app/README.md#witness-the-phone-and-authorize-its-vpn-key).
+Both certificates survived app restarts. Physical phones, VPN traffic and
+withdrawal at each receiver still need field verification.
 [Pinned mobile backend](https://github.com/DefinedNet/mobile_nebula/blob/17f882a2b95b2f79cf97e05b5b36ac955f0cd5f5/nebula/mobileNebula.go#L486-L521)
 · [Field acceptance](pilot-field-acceptance.md)
 
@@ -121,7 +122,12 @@ Generate and authorize the host key on the enrolled device and keep both
 sets of private keys there. Transfer only the authorization and enrollment
 presentation to the issuer. Use a separately generated host key for each
 deployment. The issuer verifies both member signatures and can use the
-authorization again for renewal with current membership.
+authorization again for renewal with current membership only if the host
+key stays the same. In the stock Android v0.12.0 **Replace certificate**
+flow the app generated a new public key. Compare it with the previous
+one. When it changes, repeat the witnessed host authorization and issue
+against the new key. After confirming replacement access, follow
+[host key retirement](#retire-the-old-nebula-host-key).
 [Host key authorization](../decisions/ADR-0159-nebula-host-key-authorization.md)
 
 Obtain the [current issuer Delta approval](delta-revocation.md#witnessed-nebula-enrollment)

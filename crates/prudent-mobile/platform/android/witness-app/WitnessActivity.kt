@@ -105,8 +105,18 @@ class WitnessActivity : Activity() {
         }
         approveDevice = content.button("Approve another device") { enterApproval(EnrollmentDeviceApproval.ADD) }
         rotateDevice = content.button("Approve device rotation") { enterApproval(EnrollmentDeviceApproval.ROTATE) }
-        importKey = content.button("Authorize Mobile Nebula public key") {
-            launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_KEY)
+        val sharing = intent.action == Intent.ACTION_SEND
+        importKey = content.button(if (sharing) "Review shared Mobile Nebula key" else "Authorize Mobile Nebula public key") {
+            if (sharing) {
+                val uri = sharedPublicKey()
+                if (uri == null) {
+                    status.text = "Use Share Public Key from the original Mobile Nebula setup."
+                } else {
+                    reviewKey(uri)
+                }
+            } else {
+                launchPicker(Intent.ACTION_OPEN_DOCUMENT, PICK_KEY)
+            }
         }
         updateButtons()
         status.text = "Open your existing identity or create one with your witness present."
@@ -163,7 +173,7 @@ class WitnessActivity : Activity() {
         super.onActivityResult(request, result, data)
         val uri = data?.data
         when (request) {
-            PICK_KEY -> if (result == RESULT_OK && uri != null) authorize(uri)
+            PICK_KEY -> if (result == RESULT_OK && uri != null) reviewKey(uri)
             PICK_OFFER -> if (result == RESULT_OK && uri != null) enterPin(uri)
             SAVE_CREDENTIAL -> if (result == RESULT_OK && uri != null && thumbprint != null) {
                 val expected = thumbprint ?: return
@@ -312,12 +322,42 @@ class WitnessActivity : Activity() {
         output.use { it.write(bytes) }
     }
 
-    private fun authorize(uri: Uri) {
+    // Restrict reads to the stock Android share provider. The URI and the
+    // chooser do not attest to the key. Compare the actual bytes before signing.
+    @Suppress("DEPRECATION")
+    private fun sharedPublicKey(): Uri? = runCatching {
+        intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.takeIf {
+            it.scheme == "content" && it.authority == "net.defined.mobile_nebula.flutter.share_provider" &&
+                it.lastPathSegment == "device.pub"
+        }
+    }.getOrNull()
+
+    private fun reviewKey(uri: Uri) {
         val expected = thumbprint ?: return
         if (!hasCredential) return
-        runOperation("Could not authorize the selected file. Export the original Mobile Nebula public key or ask your Site operator for help.", {
+        runOperation("Could not read the public key. Share the original Mobile Nebula public key again.", {
             val pem = contentResolver.openInputStream(uri)?.use { it.readBounded(MAX_IMPORT_BYTES) }
                 ?: throw IOException("Could not open selected file")
+            // Display only an unambiguous public PEM. Rust verifies the same
+            // bytes, including the decoded key, at the signing boundary.
+            val lines = pem.toString(Charsets.US_ASCII).removeSuffix("\n").removeSuffix("\r").lines()
+            require(lines.size == 3 && lines[0] == "-----BEGIN NEBULA X25519 PUBLIC KEY-----" &&
+                lines[1].matches(Regex("[A-Za-z0-9+/]{43}=")) &&
+                lines[2] == "-----END NEBULA X25519 PUBLIC KEY-----")
+            Pair(pem, lines[1])
+        }) { (pem, key) ->
+            AlertDialog.Builder(this)
+                .setTitle("Authorize this VPN key?")
+                .setMessage("Compare the entire public key with the original Mobile Nebula setup. Cancel if any character differs.\n\n$key\n\nDeployment\n${profile.deployment.hex}")
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Authorize") { _, _ -> authorize(expected, pem) }
+                .show()
+        }
+    }
+
+    private fun authorize(expected: String, pem: ByteArray) {
+        if (!hasCredential || expected != thumbprint) return
+        runOperation("Could not authorize the key. Ask your Site operator for help.", {
             store.open().use { signer ->
                 check(signer.thumbprint().hex() == expected)
                 profile.readCredential(signer)

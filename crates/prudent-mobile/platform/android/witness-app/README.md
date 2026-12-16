@@ -77,7 +77,8 @@ to create witnessed offers and present the approved HTTPS wallet routes.
 ## Witness the phone and authorize its VPN key
 
 1. Keep the Mobile Nebula manual Site setup open after it generates the host
-   key. Save its public PEM to local storage through the phone's share sheet.
+   key. Stay on the original **Certificate** page. Starting a new setup
+   generates a different key. Never share the private key.
 2. With the witness present, open an existing Prudent identity or choose
    **Create identity with witness** for a fresh phone. The witness compares
    and records the full thumbprint shown on the device.
@@ -89,14 +90,38 @@ to create witnessed offers and present the approved HTTPS wallet routes.
    in private storage outside backups. It restores the response into the current
    wallet and checks its device, Site and log binding before refreshing authority. A verified save clears the pending
    copy. Discard it explicitly to request a new offer.
-4. Choose **Save verified member credential**. Then choose **Authorize Mobile
-   Nebula public key**, select the original public PEM, and save the signed
-   authorization. Send both artifacts to the operator through the approved
-   private channel. Delete temporary local copies after the approved handoff.
-5. The operator builds the normal credential presentation and runs
+4. Choose **Save verified member credential**. Return to Mobile Nebula,
+   tap **Share Public Key** and select **Prudent Enrollment**. Choose
+   **Open existing identity**, check the device and deployment again,
+   then tap **Review shared Mobile Nebula key**. If the phone supports
+   saving a public PEM locally, you can instead open Prudent Enrollment
+   from the launcher and use **Authorize Mobile Nebula public key** to
+   select that file. Avoid mail, cloud storage and other share targets.
+5. Compare all 44 characters of the public key with the middle line shown
+   by Mobile Nebula. Check the deployment against the approved Site record.
+   Cancel if either differs or the original setup is gone. Choose **Authorize**
+   and save the signed authorization. Send both artifacts to the operator
+   through the approved private channel. Delete temporary local copies
+   after the approved handoff.
+6. The operator builds the normal credential presentation and runs
    `project-nebula-enrollment` with it, the signed host authorization, and the
    independently witnessed thumbprint. Install the issued certificate in the
    original Mobile Nebula setup.
+
+## Check installation and replacement
+
+For a synthetic trial, cancel the confirmation once and check that no save
+picker opens. Repeat the review and confirm. Back in the same Mobile Nebula
+setup choose **File**, import the issued client certificate and save it.
+Install the approved CA separately. Save the Site, restart Mobile Nebula
+and compare the full public key and certificate fingerprint in **Details**
+→ **Configuration** → **Certificate** with the issuance record.
+
+In v0.12.0 **Replace certificate** can generate another key. If the key
+changes, repeat steps 4–6 with the new key. Keep the old certificate in
+the issuer inventory and follow the [retirement procedure](../../../../../docs/pilot-operator-runbook.md#retire-the-old-nebula-host-key).
+Check both certificates at every receiver. Saving the replacement on the
+phone leaves the old certificate valid until expiry or effective withdrawal.
 
 After restart, reopen the same identity to export a previously verified
 credential. The wallet checks the saved credential against the device keys,
