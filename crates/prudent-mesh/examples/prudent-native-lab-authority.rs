@@ -28,20 +28,44 @@ const HTTPS_BUCKET_URL: &str = "https://192.0.2.4:5444/status/0.cbor";
 const ORIGIN: &str = "native-fixture.example/log";
 const LIFETIME_MS: u64 = 3_600_000;
 
+const SHORT_STATUS_LIFETIME_MS: u64 = 150_000;
+
+#[derive(Clone, Copy)]
+enum Publication {
+    Initial,
+    Expiring,
+    Recovery(u64),
+    Withdrawal(u64),
+}
+
+impl Publication {
+    fn valid_until(self, start: u64) -> u64 {
+        start
+            + if matches!(self, Self::Expiring) {
+                SHORT_STATUS_LIFETIME_MS
+            } else {
+                LIFETIME_MS
+            }
+    }
+}
+
 fn publish(
     directory: &Path,
     issuer: &DidUri,
     keys: &SecretKeyBundle,
     pin: &PinnedContentLog,
     start: u64,
-    withdrawal: Option<u64>,
+    publication: Publication,
     https: bool,
 ) {
     let bucket_url = if https { HTTPS_BUCKET_URL } else { BUCKET_URL };
-    let now = withdrawal.unwrap_or(start);
+    let (now, generation, bits) = match publication {
+        Publication::Initial | Publication::Expiring => (start, 1, 0),
+        Publication::Recovery(now) => (now, 2, 0),
+        Publication::Withdrawal(now) => (now, 3, 0x40),
+    };
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
-    gzip.write_all(&[if withdrawal.is_some() { 0x40 } else { 0 }])
-        .expect("write status bits");
+    gzip.write_all(&[bits]).expect("write status bits");
     let status = StatusListBucket {
         bucket: 0,
         bucket_url: bucket_url.to_owned(),
@@ -49,8 +73,8 @@ fn publish(
         size: 8,
         frozen: false,
         issued_at: now,
-        valid_until: start + LIFETIME_MS,
-        generation: if withdrawal.is_some() { 2 } else { 1 },
+        valid_until: publication.valid_until(start),
+        generation,
         bitstring: gzip.finish().expect("compress status bits"),
     };
     let envelope = Ed25519Envelope::sign(
@@ -65,7 +89,7 @@ fn publish(
         let stage = directory.join("status.next");
         fs::write(&stage, &envelope).expect("stage signed HTTPS status");
         fs::rename(stage, directory.join("status.cose")).expect("publish signed HTTPS status");
-        if withdrawal.is_some() {
+        if generation != 1 {
             return;
         }
     }
@@ -94,7 +118,7 @@ fn write_checkpoint(path: &Path, signer: &signed_note::Ed25519NoteSigner, head: 
     fs::write(path, note.to_bytes()).expect("write model checkpoint");
 }
 
-fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool, https: bool) {
+fn prepare(directory: &Path, start: u64, publication: Publication, gateways: bool, https: bool) {
     let bucket_url = if https { HTTPS_BUCKET_URL } else { BUCKET_URL };
     let issuer = DidUri::new("did:web:native-fixture.example").expect("fixture issuer");
     let (issuer_public, issuer_keys) = derive_keyset_from_seed([0x51; 32]);
@@ -105,7 +129,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
     let pin = PinnedContentLog::new(ORIGIN.into(), verifier_key.clone()).expect("fixture log pin");
     let audience = AdmissionAudience::new([0x53; 32]).expect("fixture audience");
     let member_context = audience.context(CosePurpose::MemberVc);
-    if let Some(now) = withdrawal {
+    if let Publication::Withdrawal(now) | Publication::Recovery(now) = publication {
         assert!(now > start && now < start + LIFETIME_MS);
         publish(
             directory,
@@ -113,7 +137,7 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
             &issuer_keys,
             &pin,
             start,
-            Some(now),
+            publication,
             https,
         );
         return;
@@ -191,11 +215,20 @@ fn prepare(directory: &Path, start: u64, withdrawal: Option<u64>, gateways: bool
         }
         fs::write(directory.join("checkpoint-tile.bin"), tile).expect("write partial model tile");
     }
-    publish(directory, &issuer, &issuer_keys, &pin, start, None, https);
+    publish(
+        directory,
+        &issuer,
+        &issuer_keys,
+        &pin,
+        start,
+        publication,
+        https,
+    );
     println!(
         "{}",
         serde_json::json!({
             "origin": ORIGIN,
+            "status_valid_until_ms": publication.valid_until(start),
             "verifier_key": verifier_key,
             "audience": hex::encode(audience.as_bytes()),
         })
@@ -210,6 +243,13 @@ fn main() {
     if https {
         arguments.pop();
     }
+    let expiring = arguments
+        .last()
+        .is_some_and(|argument| argument == "--expiring");
+    if expiring {
+        assert!(https, "expiry requires HTTPS status");
+        arguments.pop();
+    }
     let parse_ms = |value: &std::ffi::OsStr| {
         value
             .to_str()
@@ -222,22 +262,29 @@ fn main() {
             prepare(
                 Path::new(path),
                 parse_ms(start),
-                None,
+                if expiring { Publication::Expiring } else { Publication::Initial },
                 action == "gateways",
                 https,
             );
         }
-        [action, path, start, now] if action == "withdraw" => {
+        [action, path, start, now] if !expiring && (action == "withdraw" || action == "recover") => {
+            let now = parse_ms(now);
+            let publication = if action == "recover" {
+                assert!(https && now >= parse_ms(start) + SHORT_STATUS_LIFETIME_MS);
+                Publication::Recovery(now)
+            } else {
+                Publication::Withdrawal(now)
+            };
             prepare(
                 Path::new(path),
                 parse_ms(start),
-                Some(parse_ms(now)),
+                publication,
                 false,
                 https,
             );
         }
         _ => panic!(
-            "expected initial|gateways OUTPUT START_MS or withdraw OUTPUT START_MS DECISION_MS"
+            "expected initial|gateways OUTPUT START_MS [--expiring] or withdraw|recover OUTPUT START_MS DECISION_MS, optionally followed by --https"
         ),
     }
 }

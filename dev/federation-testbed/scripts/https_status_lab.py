@@ -37,8 +37,12 @@ class StatusSource:
     def available(self):
         self.offline.unlink()
 
-    def count_responses(self, status, path=BUCKET_PATH):
-        return self.request_log.read_text().splitlines().count(f"{path} {status}")
+    def count_responses(self, status, path=BUCKET_PATH, *, node=None):
+        prefix = f"{path} {status} "
+        lines = self.request_log.read_text().splitlines()
+        if node is not None:
+            return lines.count(f"{prefix}192.0.2.{node}")
+        return sum(line.startswith(prefix) for line in lines)
 
     def serve_grown_checkpoint(self, grown):
         marker = self.directory / "serve-grown-checkpoint"
@@ -104,11 +108,15 @@ def serve(directory, cert, key, address=(SOURCE_HOST, SOURCE_PORT), port_file=No
                     data = (directory / "checkpoint-tile.bin").read_bytes()
             else:
                 status = 404
-            print(self.path, status, flush=True)
             self.send_response(status)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+            if port_file is None:
+                # Only the isolated bridge uses synthetic per-node addresses.
+                print(self.path, status, self.client_address[0], flush=True)
+            else:
+                print(self.path, status, flush=True)
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
