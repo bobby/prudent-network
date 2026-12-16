@@ -6,27 +6,17 @@ from collections import Counter
 import hashlib
 import json
 from pathlib import Path
-import re
 import stat
 import subprocess
 import sys
 
 from nebula_withdrawal_io import fields, inventory_digest, load, verified_snapshot
-from nebula_withdrawal_io import fingerprints as validated_fingerprints
+from pilot_withdrawal_plan import LIVE, MAX_RECEIPT_BYTES, PATHS, RECEIVER, expected_checks, verify_issuance_roster
 from pilot_evidence import (
     EVIDENCE, SHA256, InputError, approved_inputs, approved_plan, bounded_list, duration,
-    object_fields, observation_worksheet, read_json, text_pattern, version_one,
+    object_fields, observation_worksheet, read_json, text_pattern,
 )
 
-LIVE = ("ordinary", "delayed-apply", "failed-apply")
-RECOVERY = ("restart", "older-restore")
-CASES = LIVE + RECOVERY
-PATHS = ("ipv4-tcp", "ipv4-udp", "ipv6-tcp", "ipv6-udp")
-RECEIVER = re.compile(r"[ab]-r[0-9]{2}")
-CREDENTIAL = re.compile(r"cred-[0-9]{2}")
-MAX_RECEIVERS = 64
-MAX_CREDENTIALS = 16
-MAX_RECEIPT_BYTES = 4096
 # At most 64 receivers × 16 credentials × 5 cases × 4 paths.
 MAX_RESULTS_BYTES = 16 * 1024 * 1024
 ROW_FIELDS = {"receiver", "credential", "case", "path", "outcome"}
@@ -36,98 +26,6 @@ RECEIPT_FIELDS = {
     "reload_pending", "withdrawn_subjects_without_records", "inventory_sha256",
     "publisher_deployment_sha256",
 }
-
-
-def expected_checks(plan):
-    object_fields(plan, {"version", "receivers", "credentials", "limits", "deployment",
-                         "publisher_deployment_sha256", "receipt_collections", "issuance_baseline"},
-                  "withdrawal plan")
-    if not version_one(plan["version"]):
-        raise InputError("unsupported withdrawal plan version")
-    if (not all(text_pattern(plan[key], SHA256) for key in ("deployment", "publisher_deployment_sha256"))
-            or plan["deployment"] == "00" * 32):
-        raise InputError("invalid approved deployment or publisher binding")
-    collections = plan["receipt_collections"]
-    object_fields(collections, set(CASES), "receipt collections")
-    if (not all(text_pattern(value, SHA256) for value in collections.values())
-            or len(set(collections.values())) != len(CASES)):
-        raise InputError("approve a distinct receipt collection ID for each case")
-    credentials = {}
-    for row in bounded_list(plan["credentials"], MAX_CREDENTIALS, "credential"):
-        object_fields(row, {"id", "fingerprint"}, "credential")
-        if (not text_pattern(row["id"], CREDENTIAL) or row["id"] in credentials
-                or not text_pattern(row["fingerprint"], SHA256)):
-            raise InputError("invalid credential label or fingerprint")
-        credentials[row["id"]] = row["fingerprint"]
-    fingerprints = set(credentials.values())
-    if len(credentials) < 2 or len(fingerprints) != len(credentials):
-        raise InputError("list each distinct issued credential, including original and renewal")
-    limits = plan["limits"]
-    object_fields(limits, set(CASES), "case limits")
-    for limit in limits.values():
-        object_fields(limit, {"deadline_ms", "watch_ms"}, "case limit")
-        if not all(duration(value, minimum=1) for value in limit.values()):
-            raise InputError("case limits must be positive milliseconds")
-    receivers = {}
-    for row in bounded_list(plan["receivers"], MAX_RECEIVERS, "receiver"):
-        object_fields(row, {"id", "cases", "paths"}, "receiver")
-        label = row["id"]
-        cases = bounded_list(row["cases"], len(CASES), "receiver case")
-        if (not text_pattern(label, RECEIVER) or label in receivers
-                or any(not isinstance(case, str) or case not in CASES for case in cases)
-                or len(set(cases)) != len(cases) or "ordinary" not in cases):
-            raise InputError("invalid or duplicate receiver or receiver case")
-        paths = bounded_list(row["paths"], len(PATHS), "receiver path")
-        if (not paths or any(not isinstance(path, str) or path not in PATHS for path in paths)
-                or len(set(paths)) != len(paths)):
-            raise InputError("invalid or duplicate receiver path")
-        receivers[label] = (set(cases), paths)
-    if {label[0] for label in receivers} != {"a", "b"}:
-        raise InputError("include the expected receivers at both Sites")
-    if not any(set(LIVE + ("restart",)) <= cases for cases, _ in receivers.values()):
-        raise InputError("plan delayed apply, failed apply and restart for one receiver")
-    if not any("older-restore" in cases for cases, _ in receivers.values()):
-        raise InputError("include restoration from older receiver state")
-    checks = {
-        (receiver, credential, case, path)
-        for receiver, (cases, paths) in receivers.items()
-        for credential in credentials
-        for case in cases
-        for path in paths
-    }
-    receipt_roster = {
-        case: [receiver for receiver, (cases, _) in receivers.items() if case in cases]
-        for case in CASES
-    }
-    return checks, fingerprints, receipt_roster
-
-
-def verify_issuance_roster(path, plan, planned_fingerprints):
-    baseline = plan["issuance_baseline"]
-    object_fields(baseline, {"roster_sha256", "subject", "earliest_baseline_ms"}, "issuance baseline")
-    cutoff = baseline["earliest_baseline_ms"]
-    if (not all(text_pattern(baseline[key], SHA256) for key in ("roster_sha256", "subject"))
-            or not duration(cutoff, minimum=1) or cutoff >= 2**63):
-        raise InputError("invalid approved issuance baseline")
-    raw, roster = read_json(path, max_bytes=MAX_RECEIPT_BYTES)
-    if hashlib.sha256(raw).hexdigest() != baseline["roster_sha256"]:
-        raise InputError("credential roster differs from the approved digest")
-    object_fields(roster, {"version", "deployment", "subject", "earliest_baseline_ms",
-                          "inventory_sha256", "generation", "fingerprints"}, "credential roster")
-    if (not version_one(roster["version"])
-            or roster["deployment"] != plan["deployment"] or roster["subject"] != baseline["subject"]
-            or type(roster["earliest_baseline_ms"]) is not int or roster["earliest_baseline_ms"] != cutoff
-            or not text_pattern(roster["inventory_sha256"], SHA256)
-            or not duration(roster["generation"]) or roster["generation"] >= 2**63):
-        raise InputError("credential roster differs from the approved issuance scope")
-    try:
-        values = bounded_list(roster["fingerprints"], MAX_CREDENTIALS, "roster credential")
-        fingerprints = validated_fingerprints(values)
-    except ValueError as error:
-        raise InputError("invalid credential roster fingerprints") from error
-    if set(fingerprints) != planned_fingerprints:
-        raise InputError("planned credentials differ from the approved issuance roster")
-    return roster["generation"]
 
 
 def verify_publication(args, plan, results, baseline_generation):
@@ -234,7 +132,7 @@ def summarize(args):
         {"withdrawal_generation", "withdrawal_snapshot_sha256"},
         max_results_bytes=MAX_RESULTS_BYTES,
     )
-    expected, fingerprints, receipt_roster = expected_checks(plan)
+    expected, fingerprints, receipt_roster = expected_checks(plan, mobile=args.mobile_only)
     baseline_generation = verify_issuance_roster(args.issuance_roster, plan, fingerprints)
     target = verify_publication(args, plan, results, baseline_generation)
     generation = target["generation"]
@@ -259,7 +157,7 @@ def summarize(args):
         outcomes[key] = observation(row, plan["limits"][row["case"]], generation)
 
     cases = {}
-    for case in CASES:
+    for case in receipt_roster:
         findings = [(key[3], *outcomes.get(key, ("missing", None))) for key in expected if key[2] == case]
         counts = Counter(outcome for _, outcome, _ in findings)
         path_expected = Counter(path for path, _, _ in findings)
@@ -293,7 +191,7 @@ def summarize(args):
         }
     return {
         "version": 1,
-        "measurement": "observed-pilot-withdrawal",
+        "measurement": "observed-mobile-withdrawal" if args.mobile_only else "observed-pilot-withdrawal",
         **({"verified_rollout_reference": {"generation": generation,
                                           "inventory_sha256": expected_receipt["inventory_sha256"]}}
            if args.include_rollout_reference else {}),
@@ -312,7 +210,7 @@ def summarize(args):
 
 def worksheet(args):
     plan = approved_plan(args.plan, args.approved_plan_sha256, args.approval_sha256)
-    checks, fingerprints, _ = expected_checks(plan)
+    checks, fingerprints, _ = expected_checks(plan, mobile=args.mobile_only)
     verify_issuance_roster(args.issuance_roster, plan, fingerprints)
     by_case = sorted((case, receiver, credential, path) for receiver, credential, case, path in checks)
     rows = ({"receiver": receiver, "credential": credential, "case": case, "path": path}
@@ -324,6 +222,8 @@ def worksheet(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mobile-only", action="store_true",
+                        help="ordinary withdrawal for one retired phone, separate from the full trial")
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--approved-plan-sha256")
     parser.add_argument("--approval-sha256")
@@ -355,9 +255,9 @@ def main():
     try:
         if args.validate_plan:
             raw, plan = read_json(args.plan)
-            _, fingerprints, _ = expected_checks(plan)
+            _, fingerprints, _ = expected_checks(plan, mobile=args.mobile_only)
             verify_issuance_roster(args.issuance_roster, plan, fingerprints)
-            print(json.dumps({"measurement": "pilot-withdrawal-plan",
+            print(json.dumps({"measurement": "mobile-withdrawal-plan" if args.mobile_only else "pilot-withdrawal-plan",
                               "plan_sha256": hashlib.sha256(raw).hexdigest()}))
             return 0
         if args.worksheet:

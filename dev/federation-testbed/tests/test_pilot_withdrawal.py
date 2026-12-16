@@ -117,7 +117,8 @@ print(Path(__file__).with_name("verified.json").read_text())
         }
 
     def invoke(self, *, plan_digest=None, publication=True, result_fields=None,
-               receipts=True, receipt_changes=None, approved_run=APPROVAL_DIGEST, include_rollout_reference=False):
+               receipts=True, receipt_changes=None, approved_run=APPROVAL_DIGEST, include_rollout_reference=False,
+               mobile_only=False):
         if receipts:
             for row in self.plan["receivers"]:
                 for case in row["cases"]:
@@ -151,6 +152,8 @@ print(Path(__file__).with_name("verified.json").read_text())
         if publication:
             command.extend(("--snapshot", str(self.snapshot), "--publisher", str(self.publisher),
                             "--prudent-meshd", str(self.verifier)))
+        if mobile_only:
+            command.append("--mobile-only")
         if include_rollout_reference:
             command.append("--include-rollout-reference")
         process = subprocess.run(command, text=True, capture_output=True, timeout=20)
@@ -520,6 +523,24 @@ print(Path(__file__).with_name("verified.json").read_text())
         self.assertEqual(process.returncode, 2)
         self.assertIsNone(report)
         self.assertIn("unable to verify the retained signed withdrawal publication", process.stderr)
+
+        # One phone only reaches Site B. Its publication must still cover
+        # both issued certificates and cannot qualify the full trial.
+        self.plan["receivers"] = self.plan["receivers"][1:]
+        for field in ("limits", "receipt_collections"):
+            self.plan[field] = {"ordinary": self.plan[field]["ordinary"]}
+        self.observations = [row for row in self.observations if row["receiver"] == "b-r01"]
+        sign()
+        self.assertEqual(self.invoke()[0].returncode, 2)
+        process, report = self.invoke(mobile_only=True)
+        self.assertEqual(process.returncode, 0, process.stderr)
+        self.assertEqual(report["measurement"], "observed-mobile-withdrawal")
+        self.assertEqual(report["cases"]["ordinary"]["pass"], 2)
+        self.blocklist.pop()
+        sign()
+        process, report = self.invoke(mobile_only=True)
+        self.assertEqual(process.returncode, 1, process.stderr)
+        self.assertEqual(report["publication"]["missing_fingerprints"], 1)
 
     def test_unapproved_plan_or_single_site_is_invalid(self):
         self.assertEqual(self.invoke(plan_digest="0" * 64)[0].returncode, 2)

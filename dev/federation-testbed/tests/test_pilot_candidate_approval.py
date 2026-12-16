@@ -135,6 +135,25 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             },
             "private_record": "synthetic-private-topology",
         }
+        self.phones = self.directory / "phone-withdrawals"
+        for index, platform in enumerate(("ios", "android")):
+            folder = self.phones / platform
+            (folder / "receipts").mkdir(parents=True)
+            plan = deepcopy(self.withdrawal.plan)
+            labels = self.candidate["mobile_enrollment"][platform]["receivers"]
+            plan["receivers"] = [row | {"cases": ["ordinary"]} for row in plan["receivers"] if row["id"] in labels]
+            plan["limits"] = {"ordinary": plan["limits"]["ordinary"]}
+            plan["receipt_collections"] = {"ordinary": hashlib.sha256(platform.encode()).hexdigest()}
+            for row in plan["credentials"]:
+                row["fingerprint"] = hashlib.sha256((platform + row["id"]).encode()).hexdigest()
+            issued = sorted(row["fingerprint"] for row in plan["credentials"])
+            self.withdrawal.blocklist.extend(issued)
+            self.withdrawal.blocklist.sort()
+            subject = f"{index + 80:02x}" * 32
+            roster = json.dumps(self.withdrawal.roster | {"subject": subject, "fingerprints": issued}).encode()
+            (folder / "roster.json").write_bytes(roster)
+            plan["issuance_baseline"].update(subject=subject, roster_sha256=hashlib.sha256(roster).hexdigest())
+            (folder / "plan.json").write_text(json.dumps(plan))
         self.write_candidate()
         self.files["delivery-plan"].write_text(json.dumps(self.delivery.plan))
         self.files["withdrawal-plan"].write_text(json.dumps(self.withdrawal.plan))
@@ -146,7 +165,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         files = [argument for name, path in self.files.items() for argument in (f"--{name}", str(path))]
         return subprocess.run(
             [sys.executable, "-B", str(SCRIPT), command, "--run-id", self.run_id, *files,
-             "--issuance-roster", str(self.withdrawal.roster_file), *options],
+             "--issuance-roster", str(self.withdrawal.roster_file), "--mobile-withdrawals", self.phones, *options],
             check=False, capture_output=True, text=True, timeout=10,
         )
 
@@ -163,6 +182,10 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         expected = {"purpose": "two-site-pilot-candidate-approval", "version": 1, "run_id": self.run_id}
         for role, path in self.files.items():
             expected[f"{role.replace('-', '_')}_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        expected["mobile_withdrawal_plan_sha256"] = {
+            platform: hashlib.sha256((self.phones / platform / "plan.json").read_bytes()).hexdigest()
+            for platform in ("ios", "android")
+        }
         canonical = json.dumps(expected, separators=(",", ":"), sort_keys=True).encode("ascii")
         approval = hashlib.sha256(canonical).hexdigest()
         self.assertEqual(prepared, expected | {"approval_sha256": approval})
@@ -600,6 +623,21 @@ class PilotCandidateApprovalTests(unittest.TestCase):
             result = json.loads(evidence.results_file.read_bytes())
             evidence.results_file.write_text(json.dumps(result | {"approval_sha256": approval}))
         approved = ("--site-a-approved-sha256", approval, "--site-b-approved-sha256", approval)
+        for folder in self.phones.iterdir():
+            plan_bytes = (folder / "plan.json").read_bytes()
+            plan = json.loads(plan_bytes)
+            labels = [row["id"] for row in plan["receivers"]]
+            for label in labels:
+                receipt = withdrawal.receipt("ordinary", label)
+                receipt["collection_id"] = plan["receipt_collections"]["ordinary"]
+                (folder / "receipts" / f"ordinary-{label}.json").write_text(json.dumps(receipt))
+            (folder / "publisher.cbor").write_bytes(withdrawal.publisher.read_bytes())
+            (folder / "snapshot.cose").write_bytes(withdrawal.snapshot.read_bytes())
+            results = json.loads(withdrawal.results_file.read_bytes())
+            results["plan_sha256"] = hashlib.sha256(plan_bytes).hexdigest()
+            results["observations"] = [row for row in results["observations"]
+                                       if row["case"] == "ordinary" and row["receiver"] in labels]
+            (folder / "results.json").write_text(json.dumps(results))
         worksheet = self.invoke("outage-worksheet", *approved)
         self.assertEqual(worksheet.returncode, 0, worksheet.stderr)
         self.outage = json.loads(worksheet.stdout)
@@ -839,6 +877,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         self.assertTrue(summary["review_checks_pass"])
+        self.assertEqual(summary["mobile_withdrawals"], {"expected": 2, "pass": 2, "withdrawal_checks_pass": True})
         self.assertTrue(summary["outage"]["outage_checks_pass"])
         self.assertEqual(summary["outage"]["sites"]["pass"], 2)
         self.assertEqual(summary["outage"]["time"]["pass"], 12)
@@ -1280,6 +1319,89 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertEqual(result.stdout, "")
         self.assertIn("artifact results do not refer to the jointly approved pilot run", result.stderr)
+
+    def test_mobile_worksheets_cover_issued_certificates_and_only_the_planned_ingresses(self):
+        binding = self.prepare()
+        for platform, trial in self.candidate["mobile_enrollment"].items():
+            folder = self.phones / platform
+            command = [
+                sys.executable, "-B", str(withdrawal_fixture.SCRIPT), "--mobile-only", "--worksheet",
+                "--plan", folder / "plan.json", "--issuance-roster", folder / "roster.json",
+                "--approved-plan-sha256", binding["mobile_withdrawal_plan_sha256"][platform],
+                "--approval-sha256", binding["approval_sha256"],
+            ]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertCountEqual(json.loads(result.stdout)["observations"], [
+                {"receiver": label, "credential": credential, "case": "ordinary",
+                 "path": "ipv4-tcp", "outcome": "missing", "evidence": None}
+                for label in trial["receivers"] for credential in ("cred-01", "cred-02")
+            ])
+            command.remove("--mobile-only")
+            result = subprocess.run(command, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(result.stdout, "")
+
+    def test_mobile_approval_pins_each_roster_plan_path_collection_and_limit(self):
+        approval = self.prepare()["approval_sha256"]
+        ios = self.phones / "ios"
+        for name in ("plan.json", "roster.json"):
+            path = ios / name
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            self.assertEqual(self.verify(approval, approval).returncode, 2)
+            path.write_bytes(original)
+        plan = json.loads((ios / "plan.json").read_bytes())
+        for change in (
+            {"receivers": plan["receivers"][:1]},
+            {"receivers": [row | {"paths": ["ipv4-udp"]} for row in plan["receivers"]]},
+            {"receipt_collections": {"ordinary": self.withdrawal.plan["receipt_collections"]["ordinary"]}},
+            {"limits": {"ordinary": {"deadline_ms": 1501, "watch_ms": 8000}}},
+            {"limits": {"ordinary": {"deadline_ms": 1500, "watch_ms": 7999}}},
+        ):
+            with self.subTest(change=change):
+                (ios / "plan.json").write_text(json.dumps(plan | change))
+                result = self.invoke("prepare")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+        android = self.phones / "android"
+        reused = json.loads((android / "plan.json").read_bytes())
+        reused.update(receivers=plan["receivers"], receipt_collections=plan["receipt_collections"])
+        (ios / "plan.json").write_text(json.dumps(reused))
+        (ios / "roster.json").write_bytes((android / "roster.json").read_bytes())
+        self.assertIn("distinct credentials", self.invoke("prepare").stderr)
+
+    def test_mobile_review_needs_timed_renewal_denial_and_receipts_even_with_positive_witness(self):
+        options, _, withdrawal = self.prepare_review()
+        folder = self.phones / "android"
+        results = folder / "results.json"
+        observed = json.loads(results.read_bytes())
+        renewal = observed["observations"][-1]
+        self.assertEqual(renewal["credential"], "cred-02")
+        for change in ({"established_denial_ms": 1600}, {"credential_valid_for_ms": 9500},
+                       {"applied_generation": 2}, {"control_delivered_ms": None}):
+            with self.subTest(change=change):
+                observed["observations"][-1] = renewal | change
+                results.write_text(json.dumps(observed))
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertFalse(summary["review_checks_pass"])
+                self.assertTrue(summary["withdrawal"]["withdrawal_checks_pass"])
+                self.assertTrue(summary["artifacts"]["mobile_enrollment"]["mobile_checks_pass"])
+                self.assertEqual(summary["mobile_withdrawals"]["pass"], 1)
+        observed["observations"][-1] = renewal
+        results.write_text(json.dumps(observed))
+        receipt = folder / "receipts/ordinary-b-r01.json"
+        receipt.write_bytes((withdrawal.receipt_dir / receipt.name).read_bytes())
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout)["mobile_withdrawals"]["pass"], 1)
+        (folder / "snapshot.cose").write_bytes(b"substituted")
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn(str(folder), result.stderr)
 
     def test_mobile_enrollment_approval_rejects_wrong_platform_and_unknown_ingress(self):
         trial = self.candidate["mobile_enrollment"]["ios"]

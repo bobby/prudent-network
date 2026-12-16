@@ -14,6 +14,7 @@ import pilot_outage
 import pilot_privacy
 import pilot_simplex
 import pilot_time
+import pilot_withdrawal_plan
 from pilot_evidence import (
     SHA256, InputError, duration, invalid_constant, object_fields, read_json,
     text_pattern, unique_object, version_one,
@@ -83,6 +84,9 @@ def candidate_binding(args):
         "candidate_record_sha256": hashlib.sha256(candidate_bytes).hexdigest(),
         "delivery_plan_sha256": delivery_digest,
         "withdrawal_plan_sha256": withdrawal_digest,
+        "mobile_withdrawal_plan_sha256": mobile_plans(
+            args.mobile_withdrawals, candidate["mobile_enrollment"], withdrawal,
+        ),
     }
     encoded = json.dumps(binding, sort_keys=True, separators=(",", ":")).encode("ascii")
     binding["approval_sha256"] = hashlib.sha256(encoded).hexdigest()
@@ -136,6 +140,53 @@ def validated_plan(kind, path, *arguments):
     return digest, plan
 
 
+def mobile_plans(directory, trials, withdrawal):
+    digests = {}
+    collections = set(withdrawal["receipt_collections"].values())
+    subjects = set()
+    fingerprints = set()
+    paths = {row["id"]: set(row["paths"]) for row in withdrawal["receivers"]}
+    for platform in pilot_artifacts.MOBILE_PLATFORMS:
+        folder = directory / platform
+        raw, plan = read_json(folder / "plan.json")
+        _, issued, _ = pilot_withdrawal_plan.expected_checks(plan, mobile=True)
+        pilot_withdrawal_plan.verify_issuance_roster(folder / "roster.json", plan, issued)
+        digests[platform] = hashlib.sha256(raw).hexdigest()
+        expected = {label: paths[label] for label in trials[platform]["receivers"]}
+        actual = {row["id"]: set(row["paths"]) for row in plan["receivers"]}
+        if actual != expected or plan["deployment"] != withdrawal["deployment"]:
+            raise InputError("mobile withdrawal differs from approved ingress or deployment")
+        limit = plan["limits"]["ordinary"]
+        approved = withdrawal["limits"]["ordinary"]
+        if limit["deadline_ms"] > approved["deadline_ms"] or limit["watch_ms"] < approved["watch_ms"]:
+            raise InputError("mobile withdrawal weakens the approved timing limits")
+        subject = plan["issuance_baseline"]["subject"]
+        collection = plan["receipt_collections"]["ordinary"]
+        if subject in subjects or fingerprints.intersection(issued) or collection in collections:
+            raise InputError("each phone requires distinct credentials, subject and receipt collection")
+        collections.add(collection)
+        subjects.add(subject)
+        fingerprints.update(issued)
+    return digests
+
+
+def review_mobile_withdrawals(args, binding):
+    passed = 0
+    for platform, digest in binding["mobile_withdrawal_plan_sha256"].items():
+        folder = args.mobile_withdrawals / platform
+        valid, _ = check_report(
+            "withdrawal", "observed-mobile-withdrawal", "--mobile-only",
+            "--plan", folder / "plan.json", "--approved-plan-sha256", digest,
+            "--approval-sha256", binding["approval_sha256"], "--results", folder / "results.json",
+            "--issuance-roster", folder / "roster.json", "--snapshot", folder / "snapshot.cose",
+            "--publisher", folder / "publisher.cbor", "--prudent-meshd", args.prudent_meshd,
+            "--receipt-directory", folder / "receipts", description="mobile withdrawal evidence",
+        )
+        passed += valid
+    return {"expected": len(pilot_artifacts.MOBILE_PLATFORMS), "pass": passed,
+            "withdrawal_checks_pass": passed == len(pilot_artifacts.MOBILE_PLATFORMS)}
+
+
 def review_evidence(args, binding, limits, candidate, receivers):
     approval = binding["approval_sha256"]
     outage = pilot_outage.summarize(
@@ -168,7 +219,8 @@ def review_evidence(args, binding, limits, candidate, receivers):
         args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,
         candidate["receiver_rollout"], publication,
     )
-    passed = (delivery_pass and withdrawal_pass and outage["outage_checks_pass"]
+    mobile = review_mobile_withdrawals(args, binding)
+    passed = (delivery_pass and withdrawal_pass and mobile["withdrawal_checks_pass"] and outage["outage_checks_pass"]
               and privacy["privacy_checks_pass"] and artifacts["artifact_checks_pass"]
               and artifacts["mobile_enrollment"]["mobile_checks_pass"]
               and artifacts["receiver_rollout"]["receiver_rollout_checks_pass"]
@@ -186,6 +238,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
         "simplex": simplex,
         "delivery": delivery,
         "withdrawal": withdrawal,
+        "mobile_withdrawals": mobile,
     }
 
 
@@ -202,6 +255,8 @@ def main(argv=None):
     files.add_argument("--candidate-record", type=Path, required=True)
     files.add_argument("--delivery-plan", type=Path, required=True)
     files.add_argument("--withdrawal-plan", type=Path, required=True)
+    files.add_argument("--mobile-withdrawals", type=Path, required=True,
+                       help="private directory with ios and android withdrawal records")
     files.add_argument("--issuance-roster", type=Path, required=True)
     commands.add_parser("prepare", parents=[files], help="compute the digest to review at both Sites")
     approvals = argparse.ArgumentParser(add_help=False)

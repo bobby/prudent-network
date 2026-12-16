@@ -81,28 +81,32 @@ still records the empty policy. Retain any supporting rationale in the
 restricted candidate notes.
 
 Save the completed candidate record, the [delivery plan](#check-foreground-delivery-coverage),
-and the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
+the [withdrawal plan and its issuance roster](#check-effective-nebula-withdrawal)
+and [one withdrawal plan and roster per phone platform](#witness-stock-mobile-nebula-enrollment-and-withdrawal)
 in restricted storage. Generate a fresh run identifier for each drill,
 including reruns with identical files. The approval digest binds that run,
-the candidate record and both plans. The withdrawal plan binds the exact
-issuance roster digest.
+the candidate record and all four plans. Each withdrawal plan binds its own
+issuance roster digest. Earlier approvals without the two phone plans must
+be renewed. Set `private_mobile_withdrawals` to the parent directory of the
+restricted `ios` and `android` records.
 
 ```sh
 pilot_run_id=$(openssl rand -hex 32)
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py prepare \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
   --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster"
 ```
 
 Preflight checks the candidate record, planned delivery routes, receiver
-coverage and exact issuance roster before producing an approval digest. The
+coverage and exact issuance rosters before producing an approval digest. The
 candidate and withdrawal plan must name the same deployment. The isolation
 observation window and the delivery deadlines after an outage restart must
 fit within the planned outage. At the Site, verify that the declared time
 source, actual authority bounds and running source and release artifacts
 match the approved record. Each Site operator reviews the
-candidate record, plans and roster and retains the same
+candidate record, plans and rosters and retains the same
 `approval_sha256` with their confirmation through the agreed authenticated
 channel. Keep each operator's confirmation and its digest in the restricted
 approval record. Before the drill, compare the independently retained approvals
@@ -112,11 +116,12 @@ with the exact files the Sites intend to use.
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
   --delivery-plan "$private_delivery_plan" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
   --withdrawal-plan "$private_withdrawal_plan" --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest"
 ```
 
-A successful verification supplies the approval digest and both plan digests
+A successful verification supplies the approval digest and all plan digests
 for the evidence checkers. Keep the output with the restricted approval record.
 If any candidate details, roster, route or limit changes, have both operators
 review and approve the updated files before collecting evidence for the new run.
@@ -156,6 +161,7 @@ For example, run this check for Site A's initial HTTPS configuration:
 ```sh
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-authority-sources \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
@@ -303,6 +309,7 @@ Site approvals.
   set -C
   python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py outage-worksheet \
     --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+    --mobile-withdrawals "$private_mobile_withdrawals" \
     --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
     --issuance-roster "$private_credential_roster" \
     --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
@@ -549,6 +556,7 @@ Generate the worksheet after both Sites approve the run.
   set -C
   python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py privacy-worksheet \
     --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+    --mobile-withdrawals "$private_mobile_withdrawals" \
     --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
     --issuance-roster "$private_credential_roster" \
     --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
@@ -844,6 +852,7 @@ following command.
 ```sh
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py verify-artifacts \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --issuance-roster "$private_credential_roster" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
@@ -908,6 +917,38 @@ record all reachable ingress receivers before approval. Use the
 [phone enrollment runbook](pilot-operator-runbook.md#qualify-the-phone-enrollment-path)
 to witness device possession and keep both private key sets on the phone.
 
+Before approval, create `ios` and `android` directories under
+`$private_mobile_withdrawals`. For each original device, export its own
+`roster.json` and prepare `plan.json` using the
+[withdrawal format](#check-effective-nebula-withdrawal). Match the full
+roster subject to the thumbprint witnessed on that phone. Check the
+publisher pin independently for its Site. Each plan must use the approved
+deployment, distinct subject and credentials, and a fresh receipt collection.
+Include the original certificate and every renewal in the issuance roster.
+
+Use only `ordinary` in the phone plan's receiver cases, limits and receipt
+collections. List exactly the receivers approved for that platform, with all
+their paths from the full withdrawal plan. The deadline may be shorter and
+the watch longer than the full plan's ordinary limits. The full two-Site
+plan still requires all five cases.
+
+After both approvals, generate the two private worksheets. Set
+`approved_phone_digest` to the corresponding entry in
+`mobile_withdrawal_plan_sha256` from the verified approval. Run this once
+with `platform=ios` and once with `platform=android`.
+
+```sh
+(
+  umask 077
+  set -C
+  phone="$private_mobile_withdrawals/$platform"
+  python3 -B dev/federation-testbed/scripts/check-pilot-withdrawal.py --mobile-only \
+    --plan "$phone/plan.json" --approved-plan-sha256 "$approved_phone_digest" \
+    --approval-sha256 "$approved_run_digest" --issuance-roster "$phone/roster.json" \
+    --worksheet > "$phone/results.json"
+)
+```
+
 Complete each platform's `mobile_enrollment` entry from `artifact-worksheet`.
 Confirm that the Site accepts the signed authorization for the exact Mobile
 Nebula public key generated on the original device and rejects a different
@@ -922,11 +963,15 @@ trial. Record fresh denial for the retired device and successful delivery
 for the retained control. On TCP paths also record denial on a connection
 established before withdrawal. Keep the device witness, signed publication,
 receiver receipts, traffic measurements and correspondent observations in
-restricted storage. Use the withdrawal procedure above to verify the exact
-publication and denial timing for each retired phone, using a separate
-issuance roster when the subject differs. Add the opaque evidence reference
-after the observations are complete. The joint review counts outcomes for
-both platforms and keeps the roster and evidence references private.
+restricted storage. For each phone complete `results.json` with the signed
+publication reference and timed observations per credential and path.
+Save the exact publication as `snapshot.cose`, the pinned publisher file as
+`publisher.cbor` and each collected receipt as
+`receipts/ordinary-<receiver>.json` in that phone's directory. Add the
+opaque evidence reference to the artifact worksheet after the observations
+are complete. Joint review invokes the production verifier for each phone
+and reports only aggregate phone counts. The witnesses still establish
+device possession, receipt provenance and actual network reachability.
 
 ## Verify the SimpleX ratchet observations
 
@@ -1025,12 +1070,13 @@ exercise separately.
 Use the recorded Site approvals to check deployed artifacts, SimpleX
 correspondents, group access, ratchets and impaired-link delivery, privacy, the measured outage,
 delivery, and withdrawal together.
-The command verifies the candidate and both plans again
+The command verifies the candidate and all four plans again
 and supplies the plan and run digests to the individual evidence checkers.
 
 ```sh
 python3 -B dev/federation-testbed/scripts/pilot-candidate-approval.py review \
   --run-id "$pilot_run_id" --candidate-record "$private_candidate_record" \
+  --mobile-withdrawals "$private_mobile_withdrawals" \
   --delivery-plan "$private_delivery_plan" --withdrawal-plan "$private_withdrawal_plan" \
   --site-a-approved-sha256 "$site_a_approved_digest" --site-b-approved-sha256 "$site_b_approved_digest" \
   --artifact-results "$private_artifact_observations" --simplex-results "$private_simplex_observations" \
@@ -1045,7 +1091,8 @@ The command returns 0 if deployed artifacts, SimpleX correspondents,
 group access and ratchets, privacy, outage and time behavior, authority scope,
 rotation and restore, delivery, and withdrawal pass. It returns 1 for incomplete or failed
 observations and 2 for invalid approvals or inputs. For valid inputs the
-summary contains six aggregate reports. Use the worksheets and individual
+summary contains seven aggregate reports, including a separate count of
+passing mobile withdrawals. Use the worksheets and individual
 checkers to diagnose invalid evidence. Recovery and independent review still
 require their own records.
 
