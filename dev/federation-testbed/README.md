@@ -857,8 +857,11 @@ hit its deny counter. The counter must then stay flat through link loss,
 withdrawal, and restart. Only aggregate TCP and UDP counts are retained.
 Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
-removal twice. The first member stays online. In the second case, the routed
-member's link is down when the owner removes it and the remaining members
+removal twice. In each group the departing and retained members share a
+display name. The owner checks that the two verified contacts each sent one
+copy of the same text, then removes the routed member. The first removal
+occurs online. In the second case, the routed member's link is down when
+the owner removes it and the remaining members
 exchange messages. After the link returns, the client receives the removal
 notice. The probe stops that client, reopens its original database, and checks
 that fresh group sends are still rejected and that no post-removal messages
@@ -870,8 +873,8 @@ for byte after online removal, during the routed link cut, and after the
 removed client restarts. The removed client receives no matching attachment
 offer during the eight-second watches after removal, reconnection, and
 restart. The removed client still verifies a direct attachment of the
-same size in each phase. The drill also verifies sender attribution for
-the same-named profiles. The additional profile runs on a retained Nebula endpoint.
+same size in each phase. The same-named retained profile runs on a
+separate Nebula endpoint.
 
 The signed Nebula drill queues two attachments on the XFTP relay while the
 departing client is still admitted. It attempts one download after withdrawal

@@ -6,6 +6,7 @@ SITES = ("a", "b")
 SURFACES = ("direct", "private-group")
 PHASES = ("before-restart", "after-restart")
 PEERS = ("first", "second")
+RATCHET_FIELDS = ("endpoints", "endpoint_states", "verified_connection", "evidence")
 PAIR_ROLES = ("verifier", "original", "replacement")
 VERIFICATION = ("witnessed_device", "independent_comparison", "verifier_confirmed", "peer_confirmed")
 VERIFICATION_CASES = {
@@ -22,6 +23,14 @@ GROUP_EXPECTED = {
     "excluded_received_attachment_offer": False,
     "retained_group_delivery": True,
     "excluded_direct_delivery": True,
+}
+# Check both senders before removal, while both are still members.
+ATTRIBUTION_EXPECTED = {
+    "same_display_name": True,
+    "separately_verified_contacts": True,
+    "identical_messages": True,
+    "retained_sender_matched": True,
+    "excluded_sender_matched": True,
 }
 GROUP_CASES = ("uninvited", "removed-online", "after-reconnect", "after-restart")
 DIRECTIONS = ("a-to-b", "b-to-a")
@@ -87,8 +96,10 @@ def validate_impairment(policy, delivery):
 def group_checks(case):
     if case == "uninvited":
         return GROUP_EXPECTED | {"uninvited_join_rejected": True}
+    if case == "removed-online":
+        return GROUP_EXPECTED | ATTRIBUTION_EXPECTED
     if case == "after-reconnect":
-        return GROUP_EXPECTED | {"removal_during_link_outage": True}
+        return GROUP_EXPECTED | ATTRIBUTION_EXPECTED | {"removal_during_link_outage": True}
     return GROUP_EXPECTED
 
 
@@ -115,18 +126,22 @@ def worksheet(approval, pairs, groups, impairment):
         },
         "sites": {
             site: {
-                surface: {phase: {"endpoint_states": None, "evidence": None} for phase in PHASES}
+                surface: {phase: dict.fromkeys(RATCHET_FIELDS) for phase in PHASES}
                 for surface in SURFACES
             } for site in SITES
         },
     }
 
 
-def ratchet_state(row):
-    object_fields(row, {"endpoint_states", "evidence"}, "SimpleX ratchet observation")
-    states = row["endpoint_states"]
-    if states is None and row["evidence"] is None:
+def ratchet_state(row, allowed):
+    object_fields(row, set(RATCHET_FIELDS), "SimpleX ratchet observation")
+    if all(value is None for value in row.values()):
         return "missing"
+    if row["endpoints"] not in allowed:
+        raise InputError("SimpleX ratchet endpoints differ from the approved roster")
+    if type(row["verified_connection"]) is not bool:
+        raise InputError("invalid SimpleX verified connection observation")
+    states = row["endpoint_states"]
     if not text_pattern(row["evidence"], EVIDENCE):
         raise InputError("invalid SimpleX observation evidence reference")
     object_fields(states, set(PEERS), "SimpleX endpoint states")
@@ -238,15 +253,30 @@ def summarize(path, approval, profiles, pairs, groups, impairment):
         raise InputError("SimpleX results do not refer to the jointly approved pilot run")
     sites = results["sites"]
     object_fields(sites, set(SITES), "observed SimpleX Sites")
-    totals = {surface: dict.fromkeys(("active", "mixed", "classical", "unreported", "missing", "pq-gap"), 0)
-              for surface in SURFACES}
+    outcomes = ("active", "mixed", "classical", "unreported", "missing", "pq-gap", "connection-failed")
+    totals = {surface: dict.fromkeys(outcomes, 0) for surface in SURFACES}
     for site, surfaces in sites.items():
         object_fields(surfaces, set(SURFACES), "observed SimpleX surfaces")
         for surface, phases in surfaces.items():
             object_fields(phases, set(PHASES), "SimpleX observation phases")
             counts = totals[surface]
-            for row in phases.values():
-                state = ratchet_state(row)
+            if surface == "direct":
+                pair = pairs[site]
+                allowed = [{"first": pair["verifier"], "second": pair[role]}
+                           for role in ("original", "replacement")]
+            else:
+                group = groups[site]["endpoints"]
+                allowed = [{"first": group["owner"], "second": group["retained"]}]
+            sampled = None
+            for phase in PHASES:
+                row = phases[phase]
+                state = ratchet_state(row, allowed)
+                if state != "missing":
+                    if sampled is not None and row["endpoints"] != sampled:
+                        raise InputError("SimpleX ratchet endpoints changed across restart")
+                    sampled = row["endpoints"]
+                    if not row["verified_connection"]:
+                        counts["connection-failed"] += 1
                 counts[state] += 1
                 if profiles[site][surface] == "require-pq" and state != "active":
                     counts["pq-gap"] += 1
@@ -255,6 +285,6 @@ def summarize(path, approval, profiles, pairs, groups, impairment):
         "correspondents": check_correspondents(results["correspondents"], pairs),
         "private_groups": check_group_access(results["private_groups"], groups),
         "impairment": check_impairment(results["impairment"], impairment),
-        "simplex_profile_checks_pass": all(not (counts["missing"] or counts["pq-gap"])
+        "simplex_profile_checks_pass": all(not (counts["missing"] or counts["pq-gap"] or counts["connection-failed"])
                                            for counts in totals.values()),
     }

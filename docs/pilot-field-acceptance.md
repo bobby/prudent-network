@@ -1008,15 +1008,27 @@ synthetic messages in both directions before checking each endpoint, then
 restart the clients and repeat the exchange and checks. Verify the endpoint
 versions against the approved artifacts.
 
-Each row has `endpoint_states` and `evidence`. Record an opaque restricted
-evidence reference and an object with `first` and `second`. Each endpoint
-object contains `send` and `receive`, with values `on`, `off`, or `unreported`.
+Use a fresh worksheet for these checks. Older worksheets lack the sampled
+pair and sender observations. Do not infer them from successful delivery.
+
+In each row, fill `endpoints` with the approved synthetic labels for
+`first` and `second`. For direct chat use the Site's `verifier` and either
+the `original` or `replacement` correspondent. For the private group use
+the `owner` and `retained` member. Keep the same order and pair in both
+phases. Set `verified_connection` to true only when the participants
+confirm the current connection against their witnessed verification.
+After restart they must also confirm that the verified connection persisted.
+Record false if the app opened a new or unverified connection. This fails
+the check even under `observe` or when all ratchet directions report active.
+
+Record an opaque restricted reference in `evidence`. In `endpoint_states`
+use the same `first` and `second` ordering. Each endpoint object contains `send` and `receive`, with values `on`, `off`, or `unreported`.
 The pinned Linux client exposes `pqSndEnabled` and `pqRcvEnabled` on the active
 connection in its direct contact or group member output. Record only those
 states. If the actual client cannot expose a direction, record `unreported`.
 Keep the participant confirmation and provenance in restricted storage.
 Keep contact codes, message bodies and raw client output out of the worksheet
-and shared report. Leave both row fields null when the check was not run.
+and shared report. Leave every row field null when the check was not run.
 
 The summary distinguishes active, classical, mixed, unreported and missing
 paired samples. A `require-pq` surface fails if any phase lacks active state
@@ -1039,6 +1051,24 @@ throughout these cases. Run the following trials.
 | `removed-online` | First verify group delivery while the third device is invited. Remove it while all three can communicate. Observe the removed client's access to fresh content. |
 | `after-reconnect` | Invite the third device to a fresh synthetic group. Interrupt its routed link, apply removal while the link is unavailable, and check access to fresh content when the device reconnects. |
 | `after-restart` | Restart the removed client's app from its existing state. Reconnect it and repeat the checks with fresh content. |
+
+Before each removal in `removed-online` and `after-reconnect`, run the
+[sender attribution check](../dev/federation-testbed/scripts/simplex_lab.py)
+on the actual clients while all three endpoints are connected. Have the
+retained and soon-to-be-excluded members use the same synthetic display
+name. The owner verifies each contact independently with the participant
+and checks that each group identity links to the right verified contact.
+Have each member send one copy of the same synthetic message. At the
+owner's endpoint inspect the sender on each received group item without
+using arrival order or message text to identify the sender.
+
+Record `same_display_name`, `separately_verified_contacts` and
+`identical_messages` for the setup. Set `retained_sender_matched` and
+`excluded_sender_matched` independently for the two items. Each must map
+to its own verified contact exactly once. Record a failed comparison as
+false. If the app cannot establish the link, leave the case incomplete.
+Use the case evidence reference for the comparison and removal. Keep all
+contact identifiers, codes and names on the endpoints.
 
 In every case, attempt a private-group send from the excluded device and
 record `excluded_send_rejected`. Send fresh text and a synthetic attachment

@@ -664,17 +664,12 @@ table inet prudent_lab {{
     relay_integrity = simplex_lab.verify_remote_relay_integrity(application, bob, carol, "Bob", "Carol")
     check_routed_member_outage(router, alice, bob, carol)
     separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
-    group_online = simplex_lab.verify_group_removal(alice, bob, carol, directory=application)
 
     def restart_bob():
         nonlocal bob
         bob = simplex_lab.restart_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
         return bob
 
-    group_during_outage = simplex_lab.verify_group_removal(
-        alice, bob, carol, directory=application, name="PartitionGroup", member_outage=routed_link_outage(router),
-        restart_removed_client=restart_bob,
-    )
     profile = application / "same-name-group-sender"
     profile.mkdir(mode=0o700)
     with ExitStack() as namesake_stack:
@@ -683,11 +678,18 @@ table inet prudent_lab {{
             api_port=simplex_lab.CHAT_API_PORT + 1,
         )
         namesake.ready()
-        sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
+        alias = simplex_lab.verify_namesake_contact(alice, namesake)
+        group_online = simplex_lab.verify_group_removal(
+            alice, bob, namesake, directory=application, namesake_alias=alias,
+        )
+        group_during_outage = simplex_lab.verify_group_removal(
+            alice, bob, namesake, directory=application, name="PartitionGroup",
+            member_outage=routed_link_outage(router), restart_removed_client=restart_bob, namesake_alias=alias,
+        )
     return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
         "direct_reported_pq_ratchet": direct_ratchet,
         "separate_group": separate_group,
-        "group_sender_attribution": sender_attribution,
+        "group_sender_attribution": group_online["sender_attribution"],
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,

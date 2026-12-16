@@ -410,7 +410,7 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
 
 
 
-def verify_group_sender_attribution(owner, first, second):
+def verify_namesake_contact(owner, second):
     original = owner.command("/code Bob")["contact"]
     newcomer, _ = invite_contact(owner, second)
     alias = newcomer["localDisplayName"]
@@ -420,9 +420,24 @@ def verify_group_sender_attribution(owner, first, second):
     reject_other_contact_code(owner, alias, "Bob")
     verify_contact(owner, second, "Alice", alias)
 
+    return alias
+
+
+def verify_group_sender_attribution(owner, first, second):
+    alias = verify_namesake_contact(owner, second)
     _, group_ids, joined = create_private_group(
         owner, "SenderAttributionGroup", ((first, "Bob"), (second, alias)),
     )
+    return check_group_senders(owner, first, second, alias, group_ids, joined)
+
+
+def check_group_senders(owner, first, second, alias, group_ids, joined):
+    original = owner.command("/code Bob")["contact"]
+    newcomer = owner.command(f"/code {alias}")["contact"]
+    require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
+            and newcomer["contactId"] != original["contactId"]
+            and all("connectionCode" in contact["activeConn"] for contact in (original, newcomer)),
+            "expected two verified contacts with one display name")
     expected = {}
     for contact, joined_member in ((original, joined["Bob"]), (newcomer, joined[alias])):
         require(joined_member["memberContactId"] == contact["contactId"],
@@ -462,8 +477,15 @@ def verify_group_sender_attribution(owner, first, second):
     }
 
 def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", member_outage=None,
-                         restart_removed_client=None):
-    group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
+                         restart_removed_client=None, namesake_alias=None):
+    group, member_group_ids, joined = create_private_group(
+        alice, name, ((bob, "Bob"), (carol, namesake_alias or "Carol")),
+    )
+    report = {}
+    if namesake_alias is not None:
+        report["sender_attribution"] = check_group_senders(
+            alice, bob, carol, namesake_alias, member_group_ids, joined,
+        )
 
     all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")
@@ -503,7 +525,7 @@ def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", mem
         directory, alice, "@Bob", f"{name}-direct-after-removal", (("departing", bob),),
     )
     require_no_group_delivery(bob, (after, reply), (after_file,))
-    report = {
+    report.update({
         "all_members_received_before_removal": True,
         "all_members_downloaded_attachment_before_removal": True,
         "retained_group_attachment_bytes_verified": verified_bytes,
@@ -513,7 +535,7 @@ def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", mem
         "remaining_members_group_delivery": "delivered_both_directions",
         "removed_member_direct_delivery": "delivered_both_directions",
         "removed_member_direct_attachment_bytes_verified": direct_bytes,
-    }
+    })
     if restart_removed_client is not None:
         prior_code = bob.command("/code Alice")["connectionCode"]
         bob = restart_removed_client()

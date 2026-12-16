@@ -386,6 +386,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         let routed_outage = &simplex["group_removal_during_routed_outage"];
         let restarted_client = &routed_outage["removed_client_restart"];
         for group in [online, routed_outage] {
+            assert_eq!(&group["sender_attribution"], sender);
             assert_eq!(group["all_members_received_before_removal"], true);
             assert_eq!(
                 group["all_members_downloaded_attachment_before_removal"],

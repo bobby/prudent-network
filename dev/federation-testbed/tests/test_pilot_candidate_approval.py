@@ -813,11 +813,16 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.simplex = json.loads(worksheet.stdout)
         self.simplex_file = self.directory / "simplex-observations.json"
         self.assertEqual(self.simplex["approval_sha256"], approval)
-        for surfaces in self.simplex["sites"].values():
+        for site, surfaces in self.simplex["sites"].items():
             for surface, phases in surfaces.items():
                 for row in phases.values():
-                    self.assertEqual(row, {"endpoint_states": None, "evidence": None})
-                    row.update(endpoint_states={
+                    fields = ("endpoints", "endpoint_states", "verified_connection", "evidence")
+                    self.assertEqual(row, dict.fromkeys(fields))
+                    pair = self.candidate["simplex_correspondents"][site]
+                    group = self.candidate["simplex_groups"][site]["endpoints"]
+                    endpoints = ({"first": pair["verifier"], "second": pair["replacement"]} if surface == "direct"
+                                 else {"first": group["owner"], "second": group["retained"]})
+                    row.update(endpoints=endpoints, verified_connection=True, endpoint_states={
                         "first": {"send": "on", "receive": "on"},
                         "second": {"send": "on", "receive": "on" if surface == "direct" else "unreported"},
                     }, evidence="ev-9603")
@@ -1579,6 +1584,57 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertIn("differs from the approved roster", mismatch.stderr)
         self.assertNotIn("b-linux-02", mismatch.stderr)
 
+    def test_same_name_sender_attribution_is_required_before_both_removals(self):
+        options, _, _ = self.prepare_review()
+        cases = self.simplex["private_groups"]["a"]["cases"]
+        for name in ("removed-online", "after-reconnect"):
+            row = cases[name]
+            for field in ("same_display_name", "separately_verified_contacts", "identical_messages",
+                          "retained_sender_matched", "excluded_sender_matched"):
+                self.assertIs(row[field], True)
+        cases["removed-online"]["retained_sender_matched"] = False
+        cases["after-reconnect"]["excluded_sender_matched"] = False
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(report["simplex"]["private_groups"]["unexpected-outcome"], 2)
+        self.assertTrue(report["simplex"]["correspondents"]["correspondent_checks_pass"])
+        self.assertNotIn("ev-9605", result.stdout + result.stderr)
+
+        del cases["removed-online"]["same_display_name"]
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("ev-9605", result.stdout + result.stderr)
+
+    def test_simplex_ratchet_samples_require_the_same_approved_verified_connection(self):
+        options, _, _ = self.prepare_review()
+        surfaces = self.simplex["sites"]["a"]
+        row = surfaces["direct"]["after-restart"]
+        for label in ("a-linux-01", "b-android-04", "private-contact"):
+            with self.subTest(label=label):
+                row["endpoints"]["second"] = label
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("ratchet endpoints", result.stderr)
+                self.assertNotIn(label, result.stdout + result.stderr)
+        row["endpoints"]["second"] = "a-android-04"
+        row["verified_connection"] = False
+        surfaces["private-group"]["after-restart"]["verified_connection"] = False
+        self.write_simplex()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        for counts in report["simplex"]["surfaces"].values():
+            self.assertEqual(counts["connection-failed"], 1)
+            self.assertEqual(counts["pq-gap"], 0)
+        for private in ("a-android-04", "ev-9603", "endpoint_states"):
+            self.assertNotIn(private, result.stdout + result.stderr)
+
     def test_prepare_rejects_group_without_a_routed_excluded_device(self):
         self.candidate["simplex_groups"]["a"]["endpoints"]["excluded"] = "a-linux-02"
         self.write_candidate()
@@ -1655,7 +1711,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
 
     def test_review_requires_observation_even_for_observe_policy(self):
         options, _, _ = self.prepare_review()
-        self.simplex["sites"]["b"]["private-group"]["before-restart"] = {"endpoint_states": None, "evidence": None}
+        row = self.simplex["sites"]["b"]["private-group"]["before-restart"]
+        row.update(dict.fromkeys(row))
         self.write_simplex()
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 1, result.stderr)
