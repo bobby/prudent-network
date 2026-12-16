@@ -217,7 +217,7 @@ def review_evidence(args, binding, limits, candidate, receivers):
     object_fields(publication, {"generation", "inventory_sha256"}, "verified rollout publication")
     artifacts = pilot_artifacts.summarize(
         args.artifact_results, approval, candidate["artifacts"], candidate["mobile_enrollment"], receivers,
-        candidate["receiver_rollout"], publication,
+        candidate["receiver_rollout"], publication, candidate["operating_limits"]["retained_authority_max_age_ms"],
     )
     mobile = review_mobile_withdrawals(args, binding)
     passed = (delivery_pass and withdrawal_pass and mobile["withdrawal_checks_pass"] and outage["outage_checks_pass"]

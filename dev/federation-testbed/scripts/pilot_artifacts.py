@@ -16,7 +16,8 @@ ROLLOUT_PATH_CHECKS = ("retired_denied", "control_delivered")
 MOBILE_CHECKS = (
     "same_device_host_key_verified", "different_host_key_rejected", "different_deployment_rejected",
     "certificate_imported", "renewal_delivered", "retired_certificate_otherwise_valid",
-    "original_membership_current", "revoked_membership_refused",
+    "original_membership_current", "aged_status_refused_after_restart", "fresh_status_restored",
+    "revoked_membership_refused",
     "replacement_delivered_after_restart", "replacement_membership_current",
     "replacement_correspondent_reverified",
 )
@@ -180,12 +181,18 @@ def rollout_worksheet(rollout, receivers):
     }
 
 
+def observation_fields(component):
+    if component == "witness":
+        return ("observed", "evidence", "status_max_age_ms")
+    return ("observed", "evidence")
+
+
 def worksheet(approval, artifacts, mobile, receivers, rollout):
     return {
         "version": 1,
         "approval_sha256": approval,
         "targets": {
-            target: {component: {"observed": None, "evidence": None} for component in components}
+            target: {component: dict.fromkeys(observation_fields(component)) for component in components}
             for target, components in artifacts.items()
         },
         "receiver_rollout": rollout_worksheet(rollout, receivers),
@@ -282,7 +289,7 @@ def check_receiver_rollout(observed, rollout, artifacts, receivers, publication)
                      "receiver_rollout_checks_pass": operator_pass == len(SITES) and counts["pass"] == expected}
 
 
-def summarize(path, approval, artifacts, mobile, receivers, rollout, publication):
+def summarize(path, approval, artifacts, mobile, receivers, rollout, publication, authority_age):
     _, results = read_json(path)
     object_fields(results, {"version", "approval_sha256", "targets", "mobile_enrollment", "receiver_rollout"}, "artifact results")
     if not version_one(results["version"]) or results["approval_sha256"] != approval:
@@ -295,14 +302,23 @@ def summarize(path, approval, artifacts, mobile, receivers, rollout, publication
         object_fields(observations, set(components), "observed artifact component roster")
         for component, approved in components.items():
             row = observations[component]
-            object_fields(row, {"observed", "evidence"}, "artifact observation")
-            if row["observed"] is None and row["evidence"] is None:
+            object_fields(row, set(observation_fields(component)), "artifact observation")
+            if all(value is None for value in row.values()):
                 totals["missing"] += 1
                 continue
             validate_release(row["observed"])
             if not text_pattern(row["evidence"], EVIDENCE):
                 raise InputError("invalid artifact observation evidence reference")
-            totals["pass" if row["observed"] == approved else "mismatch"] += 1
+            matches = row["observed"] == approved
+            if component == "witness":
+                age = row["status_max_age_ms"]
+                if age is None:
+                    totals["missing"] += 1
+                    continue
+                if type(age) is not int or not 1 <= age <= 86_400_000:
+                    raise InputError("invalid observed witness status age")
+                matches = matches and age == authority_age
+            totals["pass" if matches else "mismatch"] += 1
     return {"expected": sum(totals.values()), **totals, "artifact_checks_pass": not (totals["missing"] or totals["mismatch"]),
             "mobile_enrollment": check_mobile(results["mobile_enrollment"], mobile, receivers),
             "receiver_rollout": check_receiver_rollout(

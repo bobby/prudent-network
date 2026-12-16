@@ -787,7 +787,11 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(set(self.artifacts["targets"]), set(self.candidate["artifacts"]))
         for target, components in self.artifacts["targets"].items():
             for component, row in components.items():
-                self.assertEqual(row, {"observed": None, "evidence": None})
+                if component == "witness":
+                    self.assertEqual(row, {"observed": None, "evidence": None, "status_max_age_ms": None})
+                    row["status_max_age_ms"] = self.candidate["operating_limits"]["retained_authority_max_age_ms"]
+                else:
+                    self.assertEqual(row, {"observed": None, "evidence": None})
                 row.update(observed=self.candidate["artifacts"][target][component].copy(), evidence="ev-9501")
         for platform, row in self.artifacts["mobile_enrollment"].items():
             self.assertEqual(row["trial"], self.candidate["mobile_enrollment"][platform])
@@ -1370,6 +1374,25 @@ class PilotCandidateApprovalTests(unittest.TestCase):
                       row["observed"]["sha256"], row["evidence"]):
             self.assertNotIn(value, result.stdout + result.stderr)
 
+    def test_each_witness_build_must_show_the_jointly_approved_status_age(self):
+        options, _, _ = self.prepare_review()
+        targets = self.artifacts["targets"]
+        targets["a-android-05"]["witness"]["status_max_age_ms"] = 30_001
+        targets["b-ios-05"]["witness"]["status_max_age_ms"] = None
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertFalse(report["review_checks_pass"])
+        self.assertEqual(report["artifacts"]["mismatch"], 1)
+        self.assertEqual(report["artifacts"]["missing"], 1)
+        self.assertNotIn("a-android-05", result.stdout)
+        targets["a-android-05"]["witness"]["status_max_age_ms"] = True
+        self.write_artifacts()
+        result = self.invoke("review", *options)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("invalid observed witness status age", result.stderr)
+
     def test_review_rejects_mixed_run_artifact_results(self):
         options, _, _ = self.prepare_review()
         self.artifacts["approval_sha256"] = "99" * 32
@@ -1478,7 +1501,8 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         options, _, _ = self.prepare_review()
         for platform in ("ios", "android"):
             checks = self.artifacts["mobile_enrollment"][platform]["observed"]
-            for field in ("original_membership_current", "revoked_membership_refused",
+            for field in ("original_membership_current", "aged_status_refused_after_restart",
+                          "fresh_status_restored", "revoked_membership_refused",
                           "replacement_membership_current"):
                 with self.subTest(platform=platform, field=field):
                     self.assertIs(checks[field], True)

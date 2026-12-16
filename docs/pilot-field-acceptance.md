@@ -30,7 +30,7 @@ All durations are in integer milliseconds.
 | `version` | `1` |
 | `candidate_tree` | The lowercase 40-digit Git tree ID for the exact source under test. Record the corresponding commit in the private record. |
 | `deployment` | The lowercase 64-digit deployment ID used in the withdrawal plan and issuance roster. |
-| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age applies to Site issuance and Nebula projection and must fit within the signed-status age bound. Signed expiry can require earlier denial. |
+| `operating_limits` | `planned_outage_ms`, `signed_status_max_age_ms`, `retained_authority_max_age_ms` and `max_clock_uncertainty_ms`. The first three must be positive. The retained authority age applies to Site issuance, phone wallet verification and Nebula projection and must fit within the signed-status age bound. Signed expiry can require earlier denial. |
 | `site_time_sources` | Objects `a` and `b`, each with the lowercase `policy_sha256` of that Site’s private time policy and a positive `max_holdover_ms` for the maximum approved age of its time evidence. |
 | `site_authority_sources` | Objects `a` and `b`, each with `initial` and `restored` maps from the authority file labels below to approved SHA-256 digests. Both phases can use the same files when the approval calls for no configuration change. |
 | `authority_exercise` | The `policy_sha256` of the restricted grant and recovery policy, `site_roots` with the initial Prudent root thumbprints for `a` and `b`, `single_root_site` and `rotation_site` each set to `a` or `b`, and the distinct `unapproved_root` and `successor_root` thumbprints. |
@@ -912,7 +912,12 @@ Use `artifact-worksheet` with the same approval arguments used for
 `outage-worksheet`. It lists every target and component with `observed` and
 `evidence` set to null. Replace `observed` with the measured values using the
 same three fields, and set `evidence` to the restricted `ev-` reference. Leave
-both null when the observation is missing. Sample the running software when
+both null when the observation is missing. For every phone's `witness` entry,
+also record `status_max_age_ms` alongside `observed` and `evidence`. Read the
+integer **Maximum status age** directly from the installed app and compare
+the deployment ID with the approved deployment. Check again after restart.
+A missing age or a difference from `retained_authority_max_age_ms` prevents
+acceptance. Sample the running software when
 qualifying the deployment, including the software used after restart. Keep
 the worksheet and version details private. The shared summary shows only the
 number of matches, mismatches and missing observations.
@@ -993,8 +998,8 @@ replacement, observe traffic after restart, and reverify its SimpleX
 correspondent from the participating endpoint.
 
 Use the witness builds from [#372](https://github.com/bobby/prudent-network/pull/372)
-or a successor with explicit revocation reporting. Regenerate the artifact
-worksheet if it lacks the three observations below. Keep the phone used to
+or a successor with explicit revocation reporting and the approved status
+age in the signed profile. Regenerate older artifact worksheets. Keep the phone used to
 simulate loss under witness control. On each platform use **Recheck
 membership** in the witness app with the full device
 thumbprint visible to the witness. Review the network disclosure before
@@ -1003,10 +1008,21 @@ selecting **Check now**. Record these booleans separately from tunnel access.
 | Observation | When to record true |
 | --- | --- |
 | `original_membership_current` | After renewal the original phone passes a fresh membership check against the approved Site before withdrawal. |
+| `aged_status_refused_after_restart` | Restart the original app and repeat the check at or beyond the approved age while the same clear bucket is still served. The phone cannot confirm membership. |
+| `fresh_status_restored` | After a fresh signed publication for the same clear slot, the original phone confirms membership again without a new offer. |
 | `revoked_membership_refused` | After the Site publishes revocation, the same phone reports “The Site revoked this device credential” on a fresh check of the otherwise valid saved credential. |
 | `replacement_membership_current` | After restart the replacement passes a fresh check with its own signer and credential before the SimpleX comparison. |
 
-For the refusal, keep the approved status and checkpoint services reachable
+For the age trial, keep the member and checkpoint current and both sources
+reachable. Record the signed issue and expiry times, phone time, uncertainty,
+and service responses privately. If the configured limit precedes signed
+expiry, finish the aged check before expiry. Otherwise check at signed
+expiry. Keep the phone on a working connection independent of the tunnel
+and verify that the original phone still holds the same credential. A
+failed connection cannot establish this result. Repeat with the fresh
+publication before revoking the slot.
+
+For the revocation refusal, keep the approved status and checkpoint services reachable
 independently of the retired tunnel. Confirm the Site has served the updated
 signed bucket for the original slot and a current checkpoint is available.
 Repeat with a retained member as a positive control. A generic error,
