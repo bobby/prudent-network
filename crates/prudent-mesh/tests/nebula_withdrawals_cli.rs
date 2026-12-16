@@ -221,12 +221,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             receiver["older_receiver_config_restore"],
             "denies_preserved"
         );
-        let ipv6 = &receiver["ipv6"];
-        assert_eq!(ipv6["tcp_and_udp_before_withdrawal"], "delivered");
-        assert_eq!(ipv6["established_tcp_after_withdrawal"], "denied");
-        assert_eq!(ipv6["fresh_tcp_and_udp_after_withdrawal"], "denied");
-        assert_eq!(ipv6["fresh_tcp_and_udp_after_restart"], "denied");
-        assert_eq!(ipv6["retained_tcp_and_udp"], "delivered");
+        for family in ["ipv4", "ipv6"] {
+            let paths = &receiver[family];
+            assert_eq!(paths["tcp_and_udp_before_withdrawal"], "delivered");
+            assert_eq!(paths["established_tcp_after_withdrawal"], "denied");
+            assert_eq!(paths["fresh_tcp_and_udp_after_withdrawal"], "denied");
+            assert_eq!(paths["fresh_tcp_and_udp_after_restart"], "denied");
+            assert_eq!(paths["retained_tcp_and_udp"], "delivered");
+        }
         let times = [
             report["issuer_decision_observation_window_ms"]
                 .as_u64()
@@ -326,6 +328,23 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
     }
     if simplex_dir.is_some() {
         let simplex = &report["simplex"];
+        for phase in ["before-restart", "after-restart"] {
+            for role in ["original", "additional"] {
+                assert_eq!(
+                    simplex["active_contacts"][phase][role],
+                    "enabled_in_both_directions_at_both_endpoints"
+                );
+            }
+        }
+        let changed = &simplex["changed_app_key"];
+        assert_eq!(changed["same_network_endpoint"], true);
+        assert_eq!(changed["prior_verification_inherited"], false);
+        assert_eq!(changed["prior_code_rejected_at_both_endpoints"], true);
+        assert_eq!(changed["fresh_verification_preserved_after_restart"], true);
+        assert_eq!(
+            changed["direct_delivery_after_restart"],
+            "delivered_both_directions"
+        );
         let separate_group = &simplex["separate_group"];
         assert_eq!(separate_group["uninvited_join"], "rejected");
         assert_eq!(
@@ -349,6 +368,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             2
         );
         let replacement = &simplex["replacement_after_withdrawal"];
+        for contact in [simplex, changed, replacement] {
+            for phase in ["before-restart", "after-restart"] {
+                assert_eq!(
+                    contact["direct_ratchets"][phase],
+                    "enabled_in_both_directions_at_both_endpoints"
+                );
+            }
+        }
         assert_eq!(replacement["fresh_admission_at_both_receivers"], true);
         assert_eq!(
             replacement["withdrawn_device_still_denied_at_both_receivers"],
@@ -386,6 +413,7 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
         let routed_outage = &simplex["group_removal_during_routed_outage"];
         let restarted_client = &routed_outage["removed_client_restart"];
         for group in [online, routed_outage] {
+            assert_eq!(&group["sender_attribution"], sender);
             assert_eq!(group["all_members_received_before_removal"], true);
             assert_eq!(
                 group["all_members_downloaded_attachment_before_removal"],

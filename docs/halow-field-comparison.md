@@ -41,9 +41,76 @@ a forwarder helps diagnose that path but only the Android app confirms
 application delivery. Use an observer or a common elapsed-time reference
 when comparing delivery times across devices.
 
-| Configuration and phase | Event and sender labels | Expected recipient | App result | Elapsed time and duplicate count | Restricted evidence |
-| --- | --- | --- | --- | --- | --- |
-| — | — | — | Delivered / failed / missing | — | — |
+| Configuration and phase | Event and sender labels | Expected recipient | App result | Send, first arrival, and end of watch | Duplicate count | Restricted evidence |
+| --- | --- | --- | --- | --- | --- | --- |
+| — | — | — | Delivered / failed / missing | — | — | — |
+
+## Check the separate field record
+
+Write a private JSON plan and freeze it before testing. Include these fields.
+
+| Field | Value |
+| --- | --- |
+| `version` | Integer 1. |
+| `run_id` | Fresh 64-character hexadecimal identifier for each comparison, including reruns. Generate it with `openssl rand -hex 32`. |
+| `bench_sha256` | SHA-256 of the exact private bench record. Include installed versions, test profiles, link to interrupt, configurations for the three modes, and observation windows for queued events and duplicates. |
+| `nodes` | Unique synthetic labels such as `node-01` for the participating radios. |
+| `clients` | An object that maps Android ATAK-CIV labels such as `android-01` to their attached nodes. A forwarding node can have no client. |
+| `routes` | Approved cross-node `sender` and `recipient` objects. Include each client as sender and recipient. |
+| `trials` | Repetitions per route, event kind and phase, from 1 through 10. Use a distinct synthetic event for each worksheet row. |
+| `limits` | Integer milliseconds for `baseline_ms` and `recovered_ms` from send to app delivery, `interruption_ms` and `interruption_tolerance_ms` for the planned link cut, `queued_watch_ms` to watch interruption events after link restoration, and `first_fresh_after_restore_ms` from link restoration to first fresh app delivery. Set `duplicates` to the maximum extra app deliveries per event. |
+
+Use the validated plan digest recorded by the reviewer to generate the
+private worksheet. Keep the plan, bench record, and worksheet restricted.
+
+```sh
+checker=dev/federation-testbed/scripts/check-halow-comparison.py
+python3 -B "$checker" --plan "$private_halow_plan" --validate-plan
+(
+  umask 077
+  set -C
+  python3 -B "$checker" --plan "$private_halow_plan" \
+    --approved-plan-sha256 "$approved_halow_digest" --worksheet > "$private_halow_results"
+)
+```
+
+For each run, confirm `no_uplink`, `no_cellular`, `path_verified` and
+`comparable` from observations of the actual setup. Record the digest of
+the approved bench record only if the observed setup matches it. If there
+was a deviation, record the digest of the observed bench record and retain
+it for review. Use one elapsed-time origin per mode. Set
+`interruption_started_ms` to the measured start of the link cut relative
+to that origin. Set `interruption_ms` to the measured duration. Link the
+restricted run record with an opaque `evidence` reference.
+
+For each event, record `sent_ms` and `watch_until_ms` relative to the run
+origin. For baseline and recovery, watch the recipient at least through the
+approved send-to-delivery limit. Complete the baseline watch by the start of
+the cut. For interruption events, send during the cut and watch the recipient
+through the approved `queued_watch_ms` after restoration. For fresh recovery
+events, send at or after restoration.
+
+Use `delivered` for an event received during its phase, `queued-and-delivered`
+for an interruption event arriving after restoration, and `not-delivered`
+for a confirmed absence through the approved watch. An interruption event
+arriving at the restoration boundary counts as queued. For a delivery, set
+`elapsed_ms` from send to first arrival and `duplicates` to the number of
+extra app deliveries during the watch. Use null elapsed time and zero
+duplicates for confirmed absence. Keep missing observations blank and use an
+opaque reference such as `ev-8101` for observations you could verify.
+```sh
+python3 -B "$checker" --plan "$private_halow_plan" \
+  --approved-plan-sha256 "$approved_halow_digest" --results "$private_halow_results"
+```
+
+The summary reports coverage, delivery outcomes, maximum elapsed time and
+duplicates by phase and transport. It computes the first fresh recovery time
+from the earliest app arrival of an event sent after restoration. Exit status
+0 means the comparison is complete. Status 1 indicates incomplete or
+incomparable runs, including a short watch or an unproven phase, and status 2
+indicates invalid input.
+The unicast result applies to the tested workload and requires a complete
+comparison and a fan-out run within the approved limits.
 
 ## Record the decision
 

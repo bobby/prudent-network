@@ -1,6 +1,6 @@
 """Reusable SimpleX clients and relays for isolated synthetic drills."""
 
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 import hashlib
 import ipaddress
 import json
@@ -8,11 +8,13 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import subprocess
 import sys
 import time
 
 from lab_network import eventually, namespace, run, start
+from pilot_simplex import paired_state
 
 ASSETS = {
     "simplex-chat-ubuntu-24_04-x86_64":
@@ -171,7 +173,7 @@ def prepare_relay(node, binary, directory, protocol, host, port, env):
     settings.write_text(changed)
 
 
-def relay(stack, node, binary, directory, protocol, host, port, *, restart=False):
+def relay(stack, node, binary, directory, protocol, host, port, *, restart=False, expiry_clock=None):
     config_dir = directory / f"{protocol}-config"
     prefix = protocol.upper()
     env = os.environ | {
@@ -184,8 +186,24 @@ def relay(stack, node, binary, directory, protocol, host, port, *, restart=False
     require(re.fullmatch(r"[a-zA-Z0-9_-]{43}=", fingerprint), f"invalid {protocol} fingerprint")
     auth = ":synthetic-lab" if protocol == "smp" else ""
     log = stack.enter_context((directory / f"{protocol}.log").open("ab"))
-    process = start(stack, *namespace(node, binary, "start", *RTS), env=env,
+    prefix_args = ()
+    if expiry_clock is not None:
+        library, hours = expiry_clock
+        allowed = {"smp": (480, 528), "xftp": (24, 50)}
+        require(restart and hours in allowed[protocol], f"invalid {protocol} expiry trial")
+        # Only the disposable relay process sees the shifted wall clock.
+        prefix_args = ("env", f"LD_PRELOAD={library}", f"FAKETIME=+{hours}h", "FAKETIME_DONT_FAKE_MONOTONIC=1")
+    process = start(stack, *namespace(node, *prefix_args, binary, "start", *RTS), env=env,
                     stdout=log, stderr=log)
+    if protocol == "smp":
+        # The pinned in-memory SMP server saves pending messages on SIGINT.
+        # ExitStack still runs the generic stop fallback if graceful shutdown fails.
+        def save_messages():
+            require(process.poll() is None, "SMP exited before planned shutdown")
+            process.send_signal(signal.SIGINT)
+            process.wait(timeout=10)
+
+        stack.callback(save_messages)
     eventually(lambda: process.poll() is None and f":{port} " in
                run(*namespace(node, "ss", "-H", "-lnt")),
                f"{protocol} did not start", seconds=12)
@@ -202,23 +220,38 @@ def verify_contact(first, second, first_name, second_name):
                 "SimpleX did not confirm contact verification")
 
 
-def reported_pq_ratchet(first_connection, second_connection):
-    # In the pinned client, these are the active send and receive states.
-    # The separate pqSupport field only indicates capability.
-    states = [connection.get(direction)
-              for connection in (first_connection, second_connection)
-              for direction in ("pqSndEnabled", "pqRcvEnabled")]
-    if all(state is True for state in states):
-        return "enabled_in_both_directions_at_both_endpoints"
-    if all(state is False for state in states):
-        return "disabled_in_both_directions_at_both_endpoints"
-    return "mixed_or_unreported"
+def reported_flag(value):
+    if value is None:
+        return "unreported"
+    require(type(value) is bool, "invalid SimpleX PQ flag")
+    return "on" if value else "off"
+
+
+def endpoint_states(first_connection, second_connection):
+    return {
+        peer: {"send": reported_flag(connection.get("pqSndEnabled")),
+               "receive": reported_flag(connection.get("pqRcvEnabled"))}
+        for peer, connection in (("first", first_connection), ("second", second_connection))
+    }
+
+
+def reported_pq_ratchet(states):
+    # Preserve the lab's explicit descriptions for fully reported uniform pairs.
+    state = paired_state(states)
+    return {
+        "active": "enabled_in_both_directions_at_both_endpoints",
+        "classical": "disabled_in_both_directions_at_both_endpoints",
+    }.get(state, state)
 
 
 def verify_direct_pq_ratchet(first, second, first_name, second_name):
-    first_connection = first.command(f"/code {second_name}")["contact"]["activeConn"]
-    second_connection = second.command(f"/code {first_name}")["contact"]["activeConn"]
-    observed = reported_pq_ratchet(first_connection, second_connection)
+    left = first.command(f"/code {second_name}")
+    right = second.command(f"/code {first_name}")
+    connections = [side["contact"]["activeConn"] for side in (left, right)]
+    require(left["connectionCode"] == right["connectionCode"]
+            and all("connectionCode" in connection for connection in connections),
+            "direct ratchet observation requires a mutually verified contact")
+    observed = reported_pq_ratchet(endpoint_states(*connections))
     require(observed == "enabled_in_both_directions_at_both_endpoints",
             f"pinned direct chat did not report bidirectional PQ ratcheting: {observed}")
     return observed
@@ -241,11 +274,11 @@ def open_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_
     return ChatClient(stack, node, command, api_port)
 
 
-def restart_chat(stack, node, directory, binary, name, smp, xftp):
+def restart_chat(stack, node, directory, binary, name, smp, xftp, *, api_port=CHAT_API_PORT):
     stack.close()
     listeners = run(*namespace(node, "ss", "-H", "-lnt"))
-    require(f":{CHAT_API_PORT} " not in listeners, "the original SimpleX client is still listening")
-    client = open_chat(stack, node, directory, binary, name, smp, xftp)
+    require(f":{api_port} " not in listeners, "the original SimpleX client is still listening")
+    client = open_chat(stack, node, directory, binary, name, smp, xftp, api_port=api_port)
     client.ready()
     return client
 
@@ -306,6 +339,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
             "independent verification did not preserve both distinct contacts")
     exchange(alice, replacement, alias, "synthetic-replacement-direct-message")
     exchange(replacement, alice, "Alice", "synthetic-replacement-direct-reply")
+    before = verify_direct_pq_ratchet(alice, replacement, "Alice", alias)
     require(replacement.observe(
         "newChatItems", lambda event: has_message(event, queued), seconds=8,
     ) is None, "the old conversation's queued item reached the replacement profile")
@@ -326,6 +360,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
             "the retired conversation did not accept the post-restart test item")
     exchange(alice, replacement, alias, "synthetic-replacement-message-after-restart")
     exchange(replacement, alice, "Alice", "synthetic-replacement-reply-after-restart")
+    after = verify_direct_pq_ratchet(alice, replacement, "Alice", alias)
     require(replacement.observe(
         "newChatItems", lambda event: any(has_message(event, text) for text in (queued, queued_after_restart)),
         seconds=8,
@@ -334,6 +369,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
         "same_display_name_separate_contact": True,
         "prior_verification_inherited": False,
         "prior_contact_code": "rejected",
+        "direct_ratchets": {"before-restart": before, "after-restart": after},
         "replacement_contact_code": "verified_on_both_endpoints",
         "replacement_direct_delivery": "delivered_both_directions",
         "old_contact_delivery_to_replacement": "not_observed_for_8_seconds",
@@ -365,9 +401,27 @@ def create_private_group(owner, name, members):
     return group, member_group_ids, joined_members
 
 
+SEPARATE_PRIVATE_GROUP = "SeparatePrivateGroup"
+
+
+def private_group_pq_ratchet(first, second, group, first_name, second_name):
+    left = first.command(f"/info {group} @{second_name}")["member"]["activeConn"]
+    right = second.command(f"/info {group} @{first_name}")["member"]["activeConn"]
+    states = endpoint_states(left, right)
+    return {
+        "sampled_group_pair_reported_pq_ratchet": reported_pq_ratchet(states),
+        "sampled_group_pair_endpoint_states": states,
+        # Capability alone says nothing about either active direction.
+        "sampled_group_pair_pq_support": {
+            "first": reported_flag(left.get("pqSupport")),
+            "second": reported_flag(right.get("pqSupport")),
+        },
+    }
+
+
 def verify_group_separation(alice, bob, carol, *, relay_directory):
     control, _, _ = create_private_group(alice, "AccessControlGroup", ((bob, "Bob"),))
-    private, private_ids, _ = create_private_group(alice, "SeparatePrivateGroup", ((carol, "Carol"),))
+    private, private_ids, _ = create_private_group(alice, SEPARATE_PRIVATE_GROUP, ((carol, "Carol"),))
     outbound = "synthetic-private-group-only-outbound"
     reply = "synthetic-private-group-only-reply"
     alice.command(f"{private} {outbound}")
@@ -375,11 +429,7 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
     carol.command(f"/_send #{private_ids['Carol']} text {reply}")
     alice.event("newChatItems", lambda event: has_message(event, reply))
 
-    private_connections = (
-        alice.command(f"/info {private} @Carol")["member"]["activeConn"],
-        carol.command(f"/info {private} @Alice")["member"]["activeConn"],
-    )
-    private_ratchet = reported_pq_ratchet(*private_connections)
+    private_ratchet = private_group_pq_ratchet(alice, carol, private, "Alice", "Carol")
 
     # The direct connection and a different private group both remain live.
     bob.command(f"/j {private}", expect_rejection=True)
@@ -396,7 +446,7 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
         "relay_files_without_group_fixture_plaintext": relay_files,
         "uninvited_join": "rejected",
         "private_delivery": "delivered_both_directions",
-        "sampled_group_pair_reported_pq_ratchet": private_ratchet,
+        **private_ratchet,
         "private_delivery_to_uninvited_contact": "not_observed_for_8_seconds",
         "other_group_delivery_to_contact": "delivered",
         "direct_contact_delivery": "delivered",
@@ -404,19 +454,106 @@ def verify_group_separation(alice, bob, carol, *, relay_directory):
 
 
 
-def verify_group_sender_attribution(owner, first, second):
+def verify_namesake_contact(owner, second):
     original = owner.command("/code Bob")["contact"]
     newcomer, _ = invite_contact(owner, second)
     alias = newcomer["localDisplayName"]
     require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
             and newcomer["contactId"] != original["contactId"] and alias != "Bob",
             "the same-named profile did not receive a distinct contact identity")
-    reject_other_contact_code(owner, alias, "Bob")
+    prior = owner.command("/code Bob")["connectionCode"]
+    for client, peer in ((owner, alias), (second, "Alice")):
+        current = client.command(f"/code {peer}")
+        require(current["connectionCode"] != prior and "connectionCode" not in current["contact"]["activeConn"],
+                "the new profile inherited the old contact code or verification")
+        rejected = client.command(f"/verify {peer} {prior}")
+        require(rejected["type"] == "connectionVerified" and rejected["verified"] is False
+                and "connectionCode" not in client.command(f"/code {peer}")["contact"]["activeConn"],
+                "the new profile accepted the prior contact code")
     verify_contact(owner, second, "Alice", alias)
 
+    return alias
+
+
+def active_contact_sample(owner, original, additional, alias, phase):
+    """Exercise two independently verified, same-named contacts on live endpoints."""
+    identities = []
+    ratchets = {}
+    for role, client, name in (("original", original, "Bob"), ("additional", additional, alias)):
+        local = owner.command(f"/code {name}")
+        remote = client.command("/code Alice")
+        identities.append((local["contact"]["contactId"], remote["contact"]["contactId"], local["connectionCode"]))
+        exchange(owner, client, name, f"synthetic-{phase}-{role}-direct")
+        reply = f"synthetic-{phase}-{role}-reply"
+        client.command(f"@Alice {reply}")
+        event = owner.event("newChatItems", lambda update: has_message(update, reply))
+        matches = [item for item in event["chatItems"] if item["chatItem"]["meta"]["itemText"] == reply]
+        require(len(matches) == 1 and matches[0]["chatInfo"]["type"] == "direct"
+                and matches[0]["chatInfo"]["contact"]["contactId"] == local["contact"]["contactId"],
+                "direct reply was not attributed to the verified contact")
+        ratchets[role] = verify_direct_pq_ratchet(owner, client, "Alice", name)
+    require(identities[0][0] != identities[1][0] and identities[0][2] != identities[1][2],
+            "the two active contacts shared an identity or verification code")
+    return identities, ratchets
+
+
+def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp, restart_verifier):
+    """Start with an empty chat database on Bob's unchanged network endpoint."""
+    prior = alice.command("/code Bob")
+    previous = bob.command("/code Alice")
+    require(prior["connectionCode"] == previous["connectionCode"]
+            and all("connectionCode" in result["contact"]["activeConn"] for result in (prior, previous)),
+            "the original correspondent was not verified at both endpoints")
+    profile = directory / "changed-app-key"
+    profile.mkdir(mode=0o700)
+    with ExitStack() as stack:
+        args = (stack, node, profile, binary, "Bob", smp, xftp)
+        changed = open_chat(*args, api_port=CHAT_API_PORT + 1)
+        changed.ready()
+        alias = verify_namesake_contact(alice, changed)
+        current = alice.command(f"/code {alias}")
+        exchange(alice, changed, alias, "synthetic-new-profile-message")
+        exchange(changed, alice, "Alice", "synthetic-new-profile-reply")
+        before = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
+        alice = restart_verifier()
+        changed = restart_chat(*args, api_port=CHAT_API_PORT + 1)
+        for client, peer, expected in (
+            (alice, alias, current), (changed, "Alice", current),
+            (alice, "Bob", prior), (bob, "Alice", previous),
+        ):
+            result = client.command(f"/code {peer}")
+            require(result["connectionCode"] == expected["connectionCode"]
+                    and "connectionCode" in result["contact"]["activeConn"],
+                    "verification did not persist separately across the profile restart")
+        exchange(alice, bob, "Bob", "synthetic-original-profile-message")
+        exchange(alice, changed, alias, "synthetic-reopened-profile-message")
+        exchange(changed, alice, "Alice", "synthetic-reopened-profile-reply")
+        after = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
+    return alice, {
+        "same_network_endpoint": True,
+        "prior_verification_inherited": False,
+        "prior_code_rejected_at_both_endpoints": True,
+        "fresh_verification_preserved_after_restart": True,
+        "direct_delivery_after_restart": "delivered_both_directions",
+        "direct_ratchets": {"before-restart": before, "after-restart": after},
+    }
+
+
+def verify_group_sender_attribution(owner, first, second):
+    alias = verify_namesake_contact(owner, second)
     _, group_ids, joined = create_private_group(
         owner, "SenderAttributionGroup", ((first, "Bob"), (second, alias)),
     )
+    return check_group_senders(owner, first, second, alias, group_ids, joined)
+
+
+def check_group_senders(owner, first, second, alias, group_ids, joined):
+    original = owner.command("/code Bob")["contact"]
+    newcomer = owner.command(f"/code {alias}")["contact"]
+    require(newcomer["profile"]["displayName"] == original["profile"]["displayName"]
+            and newcomer["contactId"] != original["contactId"]
+            and all("connectionCode" in contact["activeConn"] for contact in (original, newcomer)),
+            "expected two verified contacts with one display name")
     expected = {}
     for contact, joined_member in ((original, joined["Bob"]), (newcomer, joined[alias])):
         require(joined_member["memberContactId"] == contact["contactId"],
@@ -456,8 +593,15 @@ def verify_group_sender_attribution(owner, first, second):
     }
 
 def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", member_outage=None,
-                         restart_removed_client=None):
-    group, member_group_ids, _ = create_private_group(alice, name, ((bob, "Bob"), (carol, "Carol")))
+                         restart_removed_client=None, namesake_alias=None):
+    group, member_group_ids, joined = create_private_group(
+        alice, name, ((bob, "Bob"), (carol, namesake_alias or "Carol")),
+    )
+    report = {}
+    if namesake_alias is not None:
+        report["sender_attribution"] = check_group_senders(
+            alice, bob, carol, namesake_alias, member_group_ids, joined,
+        )
 
     all_members = f"synthetic-{name}-before-removal"
     alice.command(f"{group} {all_members}")
@@ -497,7 +641,7 @@ def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", mem
         directory, alice, "@Bob", f"{name}-direct-after-removal", (("departing", bob),),
     )
     require_no_group_delivery(bob, (after, reply), (after_file,))
-    report = {
+    report.update({
         "all_members_received_before_removal": True,
         "all_members_downloaded_attachment_before_removal": True,
         "retained_group_attachment_bytes_verified": verified_bytes,
@@ -507,7 +651,7 @@ def verify_group_removal(alice, bob, carol, *, directory, name="PilotGroup", mem
         "remaining_members_group_delivery": "delivered_both_directions",
         "removed_member_direct_delivery": "delivered_both_directions",
         "removed_member_direct_attachment_bytes_verified": direct_bytes,
-    }
+    })
     if restart_removed_client is not None:
         prior_code = bob.command("/code Alice")["connectionCode"]
         bob = restart_removed_client()

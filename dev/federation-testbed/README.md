@@ -56,17 +56,21 @@ still publishes during a full status outage. Two isolated Linux receivers
 then apply those signed publications. Each receiver first accepts traffic from
 two overlapping certificates for one admitted device. The certificates use
 independently authorized host keys and two trusted CAs. The retirement
-publication stops the old key's traffic while the replacement stays
-connected. A subsequent device withdrawal also stops the replacement. For each
-receiver, the report records the acknowledgement, established IPv4 and IPv6
-tunnel denial, and the observation time of fresh IPv4 and IPv6 denial. Missing
+publication stops the old key's established TCP stream and fresh IPv4 TCP
+and UDP probes while the replacement and control still deliver. A subsequent
+device withdrawal also stops the replacement. Both receivers check that
+the old key stays blocked on both transports.
+
+The separate dual-stack withdrawal drill records each receiver's
+acknowledgement, established IPv4 and IPv6 TCP denial and the time when
+fresh TCP and UDP probes on both address families have all failed. Missing
 and outdated acknowledgements keep the fleet result incomplete.
 [Measurement contract](../../docs/consumer-enforcement.md#nebula-measurement-evidence)
 
 The signed enrollment drill also runs the production receiver time guard
 with a private synthetic time publisher. After observing guard readiness, the
 lab starts stock Nebula and checks its retained withdrawals. It tests
-established and fresh IPv4 and IPv6 TCP traffic and IPv6 UDP during holdover
+established TCP and fresh TCP and UDP over IPv4 and IPv6 during holdover
 and after it shuts down the receiver on guard exit. The sibling stays
 reachable. Restart requires usable time and the same withdrawal checks.
 The lab launcher handles process stop. The deployed units use systemd for
@@ -165,13 +169,21 @@ separately. Export that device's still-valid certificate fingerprints from
 the exact backup. Use the planned baseline time minus the approved clock
 uncertainty for the earliest baseline time, in Unix milliseconds.
 
+Use the full device thumbprint compared in person. Keep it in a private
+file as 64 lowercase hexadecimal characters with an optional final newline.
+The exporter derives the [deployment-scoped certificate name](../../decisions/ADR-0157-nebula-enrollment-withdrawal-record.md)
+and writes that name as the roster's `subject`. Compare it with the name
+in the approved issuance manifest. If you already have this scoped name,
+`--subject` accepts it directly. Supplying a raw thumbprint to that option
+will look for the wrong inventory record.
+
 ```sh
 (
   umask 077
   python3 "$inventory" --inventory "$pre_withdrawal_backup" --deployment "$deployment_id" \
     pilot-credentials --reference-sha256 "$approved_backup_sha256" \
-    --subject "$withdrawn_device_thumbprint" --earliest-baseline-ms "$earliest_baseline_ms" \
-    > "$private_credential_roster"
+    --witnessed-device-stdin --earliest-baseline-ms "$earliest_baseline_ms" \
+    < "$private_witness_file" > "$private_credential_roster"
 )
 ```
 
@@ -679,7 +691,7 @@ turn this report into projection or enforcement evidence. No output claims that
 a consumer applied a configuration. The JSON Schema also describes the explicit
 failed/incomplete report used when collection cannot produce a full summary.
 
-Run the actual shell/CLI regression fixtures without Docker:
+Run the shell and CLI regression fixtures with Python 3.11 or newer. The fixtures run without Docker.
 
 ```sh
 python3 -m unittest discover -s dev/federation-testbed/tests -v
@@ -771,7 +783,42 @@ samples. This checks on-disk exposure in the selected configuration. It
 leaves in-memory behavior, network metadata and field retention to the
 independent review and field trial.
 
-Use `--restart-check` to stop both local relays and one client. The
+To exercise both relay retention checks, add
+`--relay-expiry-check /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1`
+on Ubuntu x86-64 with the distribution's `libfaketime` package installed.
+Supply only a trusted local library. The isolated lab advances one relay's
+wall clock at a time and verifies the timestamp on each startup sweep.
+Clients and the host stay on normal time. The Consumer evidence workflow
+runs both checks. Use `--xftp-expiry-check` with the same path for XFTP alone.
+
+For SMP, Alice sends a message while Bob is offline. After the sender
+reports completion, Alice stops too. The pinned in-memory SMP server
+saves pending messages on SIGINT. In a separate SIGTERM trial the queued
+message was lost even though fresh delivery worked after restart.
+
+The `smp_expiry` check exercises the 21-day startup policy with separate
+batches of pending records for the same contact. At 20 simulated days the
+relay must restore the records. At 22 days it must expire them all. After
+each sweep the drill restores normal time, restarts both clients, checks
+their contact code and delivers a fresh message. Bob must receive the
+early queued text. The late text must remain absent through eight seconds
+of observation after fresh delivery. After each simulated sweep the
+`smp-server-messages.log.bak` file still matches the saved input byte for
+byte, even when the active queue is empty. Treat backups as retained data.
+
+The XFTP drill keeps the pinned server's 48-hour setting.
+With the XFTP clock advanced 24 hours it
+checks the queued chunks and downloads a 128 KiB attachment. At 50 hours
+the payload directory must be empty. After restarting on normal time, the
+second pending offer must return an explicit XFTP refusal without writing
+attachment bytes. The same clients must then transfer a fresh file. The
+report includes aggregate `xftp_expiry` results.
+
+This exercises startup cleanup at two simulated ages. It leaves the precise
+deletion deadline, unattended cleanup on a running service, metadata, backups
+and client copies for the [Site retention trial](../../docs/pilot-field-acceptance.md#record-privacy-and-retention-at-each-site).
+
+Use `--restart-check` to stop both local relays and the original clients. The
 probe restarts from the same relay configuration and client database, checks
 that the listeners actually stopped and that the relay identities and
 correspondent code stay the same, then exchanges fresh text and verifies a
@@ -779,6 +826,18 @@ fresh file transfer. The namespace never has an internet route. The hosted
 Consumer evidence job runs the restart and group checks together. This
 exercise covers orderly local process restarts. The two-site drill also
 needs powered physical links and recovery from unexpected interruption.
+
+The LAN restart drill and the signed Nebula drill also exercise
+`changed-app-key` from the field worksheet. A second, empty SimpleX database
+runs alongside the original on the same network node with the same display
+name. In the Nebula drill both use the same running tunnel and certificate.
+Both endpoints must reject the previous contact code and verify the new
+one before the probe sends text. The probe restarts both clients,
+checks both contacts still have their own verified codes, and sends fresh
+messages to each. The `changed_app_key.direct_ratchets` results cover send
+and receive at both endpoints before and after restart.
+This models a profile reset. The original profile stays online as a control.
+The field trial still requires people to compare codes on their devices.
 
 Use `--egress-check` on Linux with nftables to check where the pinned
 clients and local relays attempt to send traffic. A separate isolated bridge
@@ -829,15 +888,16 @@ verifies a healthy attachment in the reverse direction. The contact code
 remains stable through both transfers.
 
 
-The signed drill also checks ordinary IPv6 unicast independently of SimpleX.
+The signed drill also checks ordinary dual-stack unicast independently of SimpleX.
 Its v2 Nebula host certificates carry approved IPv4 and IPv6 overlay addresses.
 The underlay remains IPv4. Linux endpoints send TCP echo traffic and UDP
-datagrams to a literal IPv6 address at each receiver. Both overlapping
+datagrams to literal IPv4 and IPv6 addresses at each receiver. Both overlapping
 certificates and a retained control must work before withdrawal. After each
-receiver applies the signed withdrawal, an established IPv6 TCP connection
-must stop carrying traffic, and both withdrawn certificates must lose fresh
-IPv6 TCP and UDP access. The lab repeats fresh denial after restart and
-requires the retained control to deliver on both transports at each checkpoint.
+receiver applies the signed withdrawal, established TCP streams on both
+address families must stop carrying traffic. Both withdrawn certificates
+must lose fresh TCP and UDP access on each address family. The lab repeats
+fresh denial after restart and requires the retained control to deliver
+on both transports at each checkpoint.
 Physical dual-stack client and site configuration still need field evidence.
 
 Use the same staged SimpleX assets and virtual environment for the live
@@ -859,8 +919,11 @@ hit its deny counter. The counter must then stay flat through link loss,
 withdrawal, and restart. Only aggregate TCP and UDP counts are retained.
 Before withdrawing network access, the probe checks the same
 separation with an enrolled Nebula client and then exercises SimpleX group
-removal twice. The first member stays online. In the second case, the routed
-member's link is down when the owner removes it and the remaining members
+removal twice. In each group the departing and retained members share a
+display name. The owner checks that the two verified contacts each sent one
+copy of the same text, then removes the routed member. The first removal
+occurs online. In the second case, the routed member's link is down when
+the owner removes it and the remaining members
 exchange messages. After the link returns, the client receives the removal
 notice. The probe stops that client, reopens its original database, and checks
 that fresh group sends are still rejected and that no post-removal messages
@@ -872,8 +935,8 @@ for byte after online removal, during the routed link cut, and after the
 removed client restarts. The removed client receives no matching attachment
 offer during the eight-second watches after removal, reconnection, and
 restart. The removed client still verifies a direct attachment of the
-same size in each phase. The drill also verifies sender attribution for
-the same-named profiles. The additional profile runs on a retained Nebula endpoint.
+same size in each phase. The same-named retained profile runs on a
+separate Nebula endpoint.
 
 The signed Nebula drill queues two attachments on the XFTP relay while the
 departing client is still admitted. It attempts one download after withdrawal
@@ -895,7 +958,24 @@ The probe reopens both clients from the original databases, checks that the
 verified contacts retain their separate identities, then exchanges fresh text
 both ways. The replacement receives neither the earlier test item queued for
 the old contact nor a fresh item addressed to that old contact during the
-post-restart observation. The field trial still covers witnessed human and
+post-restart observation. The signed drill reports `direct_ratchets` under
+`simplex`, `simplex.changed_app_key` and `simplex.replacement_after_withdrawal`
+for the original, changed and replacement connections respectively.
+The separate `simplex.active_contacts` samples cover two simultaneously
+reachable clients with the same display name on different Nebula nodes.
+The verifier rejects the original code for the new contact and verifies the
+new code independently. The drill exchanges text with both clients, restarts
+all three, and repeats the exchanges. It checks direct reply attribution,
+contact and code continuity, and both clients' ratchet states. Only the
+per-role ratchet outcomes appear in this section of the report.
+
+These clients use synthetic lab credentials. The [device addition
+trial](../../docs/pilot-field-acceptance.md#witness-a-second-active-device)
+also requires the original device's signed approval, witnessed possession of
+the new keys, and two concurrently current memberships.
+
+These direct results say nothing about private-group ratchets.
+The field trial still covers witnessed human and
 device enrollment and the mobile app workflow.
 
 ```sh

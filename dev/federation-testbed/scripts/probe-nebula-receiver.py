@@ -108,22 +108,27 @@ class Server(socketserver.ThreadingTCPServer):
 with Server((sys.argv[1], int(sys.argv[2])), Echo) as server:
     server.serve_forever()
 """
-UDP6_SERVICE = """
+UDP_SERVICE = """
 import socket
 import sys
 
-with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as server:
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as server, open(sys.argv[3], "xb", buffering=0) as receipts:
     server.bind((sys.argv[1], int(sys.argv[2])))
-    while True:
+    for _ in range(512):
         data, sender = server.recvfrom(64)
+        if len(data) != 16 or receipts.write(data) != 16:
+            raise RuntimeError("invalid synthetic UDP receipt")
         server.sendto(data, sender)
+    raise RuntimeError("synthetic UDP receipt limit reached")
 """
-UDP6_CLIENT = """
+UDP_CLIENT = """
 import socket
 import sys
 
-marker = b"synthetic-ipv6-datagram"
-with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as client:
+marker = bytes.fromhex(sys.argv[3])
+family = socket.AF_INET6 if ":" in sys.argv[1] else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as client:
     client.settimeout(1.5)
     try:
         client.connect((sys.argv[1], int(sys.argv[2])))
@@ -267,30 +272,52 @@ def echo_once(node, receiver=1, *, ipv6=False):
         return read_line(process) == "connected" and ping(process) == "echo"
 
 
-def udp6_echo(node, receiver):
-    outcome = run(*namespace(node, sys.executable, "-c", UDP6_CLIENT, overlay_ipv6(receiver), str(SERVICE_PORT)))
-    require(outcome in ("echo", "denied"), "IPv6 UDP probe returned unexpected data")
+def check_udp_receipts(process, receipts, replies):
+    # The service records a request before replying. A dropped reply or a late
+    # delivery must never turn into evidence that the receiver denied access.
+    require(process.poll() is None, "UDP service stopped before the end of the trial")
+    stop(process)
+    require(receipts.read_bytes() == replies.read_bytes(), "UDP deliveries differ from observed replies")
+
+
+def start_echo_services(stack, directory, node, receiver):
+    for address in (f"10.252.0.{receiver}", overlay_ipv6(receiver)):
+        start(stack, *namespace(node, sys.executable, "-c", SERVICE, address, str(SERVICE_PORT)))
+        receipts = directory / f"udp-{address}.received"
+        replies = directory / f"udp-{address}.echoed"
+        replies.touch(exist_ok=False)
+        process = start(stack, *namespace(node, sys.executable, "-c", UDP_SERVICE,
+                                          address, str(SERVICE_PORT), receipts))
+        stack.callback(check_udp_receipts, process, receipts, replies)
+
+
+def udp_echo(directory, node, receiver, *, ipv6=False):
+    address = overlay_ipv6(receiver) if ipv6 else f"10.252.0.{receiver}"
+    marker = token_hex(16)
+    outcome = run(*namespace(node, sys.executable, "-c", UDP_CLIENT, address, str(SERVICE_PORT), marker))
+    require(outcome in ("echo", "denied"), "UDP probe returned unexpected data")
+    if outcome == "echo":
+        with (directory / f"udp-{address}.echoed").open("ab") as replies:
+            replies.write(bytes.fromhex(marker))
     return outcome == "echo"
 
 
-def check_ipv6_withdrawal(nodes, receiver):
-    for index in (2, 3):
-        require(not echo_once(nodes[index], receiver, ipv6=True)
-                and not udp6_echo(nodes[index], receiver),
-                "withdrawn certificate still carried fresh IPv6 TCP or UDP")
-    require(echo_once(nodes[4], receiver, ipv6=True) and udp6_echo(nodes[4], receiver),
-            "retained certificate lost IPv6 TCP or UDP access")
+def check_fresh_withdrawal(directory, nodes, receiver):
+    for ipv6 in (False, True):
+        for index in (2, 3):
+            require(not echo_once(nodes[index], receiver, ipv6=ipv6)
+                    and not udp_echo(directory, nodes[index], receiver, ipv6=ipv6),
+                    f"withdrawn node {index} retained TCP or UDP at receiver {receiver} (ipv6={ipv6})")
+        require(echo_once(nodes[4], receiver, ipv6=ipv6) and udp_echo(directory, nodes[4], receiver, ipv6=ipv6),
+                f"retained certificate lost TCP or UDP at receiver {receiver} (ipv6={ipv6})")
 
 
-def observe_receiver_denial(nodes, receiver, ipv6_session):
+def observe_receiver_denial(directory, nodes, receiver, ipv6_session):
     eventually(lambda: ping(ipv6_session) == "denied",
                "receiver did not end the established IPv6 TCP session")
     ipv6_denied_at = time.monotonic()
-    require(all(not echo_once(nodes[index], receiver) for index in (2, 3)),
-            "a withdrawn certificate retained fresh IPv4 access")
-    check_ipv6_withdrawal(nodes, receiver)
+    check_fresh_withdrawal(directory, nodes, receiver)
     fresh_denied_at = time.monotonic()
-    require(echo_once(nodes[4], receiver), "retained certificate lost IPv4 access")
     return ipv6_denied_at, fresh_denied_at
 
 
@@ -555,7 +582,7 @@ def install_routed_egress_guard(nodes):
     echo_ipv4 = ", ".join(f"10.252.0.{index}" for index in (1, PARTITIONED_RECEIVER))
     echo_ipv6 = ", ".join(overlay_ipv6(index) for index in (1, PARTITIONED_RECEIVER))
     api = simplex_lab.CHAT_API_PORT
-    # Only the fixture's Nebula peers, application relays, loopback API
+    # Only the fixture's Nebula peers, application relays, loopback APIs
     # and expected TCP/UDP lab probes need to leave the routed client.
     rules = f"""
 table inet {EGRESS_TABLE} {{
@@ -563,8 +590,8 @@ table inet {EGRESS_TABLE} {{
     chain output {{
         type filter hook output priority 0; policy accept;
         meta l4proto != {{ tcp, udp }} return
-        oifname "lo" ip daddr 127.0.0.1 tcp dport {api} accept
-        oifname "lo" ip daddr 127.0.0.1 tcp sport {api} ct state established accept
+        oifname "lo" ip daddr 127.0.0.1 tcp dport {{ {api}, {api + 1} }} accept
+        oifname "lo" ip daddr 127.0.0.1 tcp sport {{ {api}, {api + 1} }} ct state established accept
         oifname "upstream" ip daddr {{ {peers} }} udp sport 4242 udp dport 4242 accept
         oifname "nebula0" ip daddr 10.252.0.1 tcp dport {{ {SMP_PORT}, {XFTP_PORT} }} accept
         oifname "nebula0" ip daddr {{ {echo_ipv4} }} meta l4proto {{ tcp, udp }} th dport {SERVICE_PORT} accept
@@ -664,17 +691,12 @@ table inet prudent_lab {{
     relay_integrity = simplex_lab.verify_remote_relay_integrity(application, bob, carol, "Bob", "Carol")
     check_routed_member_outage(router, alice, bob, carol)
     separate_group = simplex_lab.verify_group_separation(alice, bob, carol, relay_directory=application)
-    group_online = simplex_lab.verify_group_removal(alice, bob, carol, directory=application)
 
     def restart_bob():
         nonlocal bob
         bob = simplex_lab.restart_chat(bob_stack, nodes[2], application, chat, "Bob", smp, xftp)
         return bob
 
-    group_during_outage = simplex_lab.verify_group_removal(
-        alice, bob, carol, directory=application, name="PartitionGroup", member_outage=routed_link_outage(router),
-        restart_removed_client=restart_bob,
-    )
     profile = application / "same-name-group-sender"
     profile.mkdir(mode=0o700)
     with ExitStack() as namesake_stack:
@@ -683,11 +705,38 @@ table inet prudent_lab {{
             api_port=simplex_lab.CHAT_API_PORT + 1,
         )
         namesake.ready()
-        sender_attribution = simplex_lab.verify_group_sender_attribution(alice, bob, namesake)
+        alias = simplex_lab.verify_namesake_contact(alice, namesake)
+        prior, before = simplex_lab.active_contact_sample(alice, bob, namesake, alias, "before-restart")
+        alice = simplex_lab.restart_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp)
+        restart_bob()
+        namesake = simplex_lab.restart_chat(
+            namesake_stack, nodes[4], profile, chat, "Bob", smp, xftp,
+            api_port=simplex_lab.CHAT_API_PORT + 1,
+        )
+        reopened, after = simplex_lab.active_contact_sample(alice, bob, namesake, alias, "after-restart")
+        require(prior == reopened, "an active contact changed during client restart")
+        group_online = simplex_lab.verify_group_removal(
+            alice, bob, namesake, directory=application, namesake_alias=alias,
+        )
+        group_during_outage = simplex_lab.verify_group_removal(
+            alice, bob, namesake, directory=application, name="PartitionGroup",
+            member_outage=routed_link_outage(router), restart_removed_client=restart_bob, namesake_alias=alias,
+        )
+    alice, changed = simplex_lab.verify_changed_app_key(
+        alice, bob, nodes[2], application, chat, smp, xftp,
+        lambda: simplex_lab.restart_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp),
+    )
+    # Both original clients have now restarted, each from its own database.
+    simplex_lab.exchange(alice, bob, "Bob", "synthetic-original-restarted")
+    simplex_lab.exchange(bob, alice, "Alice", "synthetic-original-restarted-reply")
+    resumed = simplex_lab.verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
     return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
+        "active_contacts": {"before-restart": before, "after-restart": after},
+        "changed_app_key": changed,
         "direct_reported_pq_ratchet": direct_ratchet,
+        "direct_ratchets": {"before-restart": direct_ratchet, "after-restart": resumed},
         "separate_group": separate_group,
-        "group_sender_attribution": sender_attribution,
+        "group_sender_attribution": group_online["sender_attribution"],
         "group_removal_online": group_online,
         "group_removal_during_routed_outage": group_during_outage,
         "routed_member_verified_end_to_end": True,
@@ -853,7 +902,7 @@ def verify_cold_receiver(stack, directory, nebula, nodes, daemons,
                 "offline staging changed the managed fragment before startup")
         require_rejected("independent Nebula withdrawal state already exists", *recovery, "--state-lost")
         start_receiver(directory / "lost-continuity-receiver.log")
-        check_ipv6_withdrawal(nodes, receiver)
+        check_fresh_withdrawal(directory, nodes, receiver)
         prudent_meshd, _, publisher = signing_fixture
         ack = json.loads(run(*namespace(
             node, *applier, "apply-signed", "--nebula", nebula, "--snapshot", approved,
@@ -1220,13 +1269,9 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         sessions = {}
         ipv6_sessions = {}
         for receiver in receiver_indices:
-            start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
-                                    f"10.252.0.{receiver}", str(SERVICE_PORT)))
-            for program in (SERVICE, UDP6_SERVICE):
-                start(stack, *namespace(nodes[receiver], sys.executable, "-c", program,
-                                        overlay_ipv6(receiver), str(SERVICE_PORT)))
+            start_echo_services(stack, directory, nodes[receiver], receiver)
             for index in (2, 3, 4):
-                eventually(lambda: echo_once(nodes[index], receiver),
+                eventually(lambda: echo_once(nodes[index], receiver) and udp_echo(directory, nodes[index], receiver),
                            f"initial application probe failed for node {index} at receiver {receiver}")
             session = open_client(stack, nodes[2], receiver)
             require(read_line(session) == "connected" and ping(session) == "echo",
@@ -1235,7 +1280,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             # Exercise actual application sockets with IPv6 literals over the
             # same certificates and IPv4 underlay as the existing control.
             for index in (2, 3, 4):
-                eventually(lambda: echo_once(nodes[index], receiver, ipv6=True) and udp6_echo(nodes[index], receiver),
+                eventually(lambda: echo_once(nodes[index], receiver, ipv6=True) and udp_echo(directory, nodes[index], receiver, ipv6=True),
                            "certificate did not carry initial IPv6 TCP and UDP traffic")
             ipv6_sessions[receiver] = open_client(stack, nodes[2], receiver, ipv6=True)
             require(read_line(ipv6_sessions[receiver]) == "connected" and ping(ipv6_sessions[receiver]) == "echo",
@@ -1514,7 +1559,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
         first_ack_ms = round((acknowledged_at - decision_at) * 1000)
         observed_denial_ms = round((denied_at - reload_requested_at) * 1000)
         first_denial_ms = round((denied_at - decision_at) * 1000)
-        first_ipv6_denial, first_fresh_denial = observe_receiver_denial(nodes, 1, ipv6_sessions[1])
+        first_ipv6_denial, first_fresh_denial = observe_receiver_denial(directory, nodes, 1, ipv6_sessions[1])
         receiver_outcomes = {1: {
             "acknowledged_generation": 3,
             "decision_to_ack_ms": first_ack_ms,
@@ -1542,9 +1587,10 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                     and isolated_state["last_acknowledged_generation"] == 2
                     and not isolated_state["reload_pending"],
                     "an isolated receiver changed its acknowledged or pending generation")
-            require(ping(sessions[receiver]) == "echo" and echo_once(nodes[3], receiver),
+            require(ping(sessions[receiver]) == "echo" and echo_once(nodes[3], receiver)
+                    and udp_echo(directory, nodes[3], receiver),
                     "isolated receiver lost previously admitted application access")
-            require(ping(ipv6_sessions[receiver]) == "echo" and udp6_echo(nodes[3], receiver),
+            require(ping(ipv6_sessions[receiver]) == "echo" and udp_echo(directory, nodes[3], receiver, ipv6=True),
                     "isolated receiver lost previously admitted IPv6 access")
             healed_at = time.monotonic()
             run(*namespace(partitioned_node, "ip", "link", "set", "publication", "up"))
@@ -1556,7 +1602,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             eventually(lambda: ping(sessions[receiver]) == "denied",
                        "receiver kept established traffic after publisher link recovery", seconds=18)
             denied_at = time.monotonic()
-            ipv6_denied_at, fresh_denied_at = observe_receiver_denial(nodes, receiver, ipv6_sessions[receiver])
+            ipv6_denied_at, fresh_denied_at = observe_receiver_denial(directory, nodes, receiver, ipv6_sessions[receiver])
             receiver_outcomes[receiver] = {
                 "acknowledged_generation": 3,
                 "decision_to_ack_ms": round((acknowledged_at - decision_at) * 1000),
@@ -1655,17 +1701,16 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
                         and restart_status["last_acknowledged_generation"] == historical_ack
                         and restart_status["reload_pending"],
                         f"receiver {receiver} reported completion before its new process acknowledged the reload")
-            for index in (2, 3):
-                require(not echo_once(nodes[index], receiver), f"node {index} gained access after receiver {receiver} restarted")
             eventually(lambda: echo_once(nodes[4], receiver), "retained member failed to reconnect after restart")
-            check_ipv6_withdrawal(nodes, receiver)
-            receiver_outcomes[receiver]["ipv6"] = {
-                "tcp_and_udp_before_withdrawal": "delivered",
-                "established_tcp_after_withdrawal": "denied",
-                "fresh_tcp_and_udp_after_withdrawal": "denied",
-                "fresh_tcp_and_udp_after_restart": "denied",
-                "retained_tcp_and_udp": "delivered",
-            }
+            check_fresh_withdrawal(directory, nodes, receiver)
+            for family in ("ipv4", "ipv6"):
+                receiver_outcomes[receiver][family] = {
+                    "tcp_and_udp_before_withdrawal": "delivered",
+                    "established_tcp_after_withdrawal": "denied",
+                    "fresh_tcp_and_udp_after_withdrawal": "denied",
+                    "fresh_tcp_and_udp_after_restart": "denied",
+                    "retained_tcp_and_udp": "delivered",
+                }
             events = [json.loads(line) for line in
                       (directory / f"node-{receiver}-restart.log").read_text().splitlines()]
             rejected_addresses = {event["from"]["direct"] for event in events
@@ -1908,7 +1953,7 @@ def probe(nebula, certificate, directory, signing_fixture, authority_fixture, si
             report["cold_receiver_provisioning"] = verify_cold_receiver(
                 stack, directory, nebula, nodes, daemons, signing_fixture, initial_artifact, current,
             )
-        print(json.dumps(report))
+    print(json.dumps(report))
 
 
 @contextmanager
@@ -1981,7 +2026,7 @@ def probe_receiver_time(directory, guard_binary, nodes, receiver, sibling, contr
 
     def control_reachable():
         return (echo_once(nodes[control], receiver) and echo_once(nodes[control], receiver, ipv6=True)
-                and udp6_echo(nodes[control], receiver))
+                and all(udp_echo(directory, nodes[control], receiver, ipv6=ipv6) for ipv6 in (False, True)))
 
     with ExitStack() as stack:
         clock, available = stack.enter_context(time_observations(directory))
@@ -1998,7 +2043,8 @@ def probe_receiver_time(directory, guard_binary, nodes, receiver, sibling, contr
             require(ready.wait(6), "receiver guard did not report usable time")
             daemon = launch_receiver(stack, receiver, f"node-{receiver}-time-{round_name}.log")
             eventually(control_reachable, "receiver did not resume healthy IPv4 and IPv6 traffic")
-            require(all(not echo_once(nodes[index], receiver) for index in withdrawn),
+            require(all(not echo_once(nodes[index], receiver) and not udp_echo(directory, nodes[index], receiver)
+                        for index in withdrawn),
                     "receiver startup restored a withdrawn certificate")
             return process, daemon
 
@@ -2015,7 +2061,7 @@ def probe_receiver_time(directory, guard_binary, nodes, receiver, sibling, contr
         stop(daemon)
         require(all(ping(session) == "denied" for session in sessions)
                 and not any(echo_once(nodes[control], receiver, ipv6=ipv6) for ipv6 in (False, True))
-                and not udp6_echo(nodes[control], receiver),
+                and not any(udp_echo(directory, nodes[control], receiver, ipv6=ipv6) for ipv6 in (False, True)),
                 "IPv4 or IPv6 traffic stayed reachable after the stopped receiver lost time")
         require(echo_once(nodes[control], sibling), "time outage affected the other receiver")
         startup("recovery")
@@ -2091,15 +2137,11 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
             socket = config_path(directory, receiver) / "ctl.sock"
             eventually(socket.is_socket, f"receiver {receiver} did not open its control socket")
             apply(receiver, initial, 2)
-            start(stack, *namespace(nodes[receiver], sys.executable, "-c", SERVICE,
-                                    f"10.252.0.{receiver}", str(SERVICE_PORT)))
-            for program in (SERVICE, UDP6_SERVICE):
-                start(stack, *namespace(nodes[receiver], sys.executable, "-c", program,
-                                        overlay_ipv6(receiver), str(SERVICE_PORT)))
+            start_echo_services(stack, directory, nodes[receiver], receiver)
             eventually(lambda: echo_once(nodes[control], receiver),
                        f"control could not reach receiver {receiver}")
             for index in enrolled:
-                eventually(lambda: echo_once(nodes[index], receiver),
+                eventually(lambda: echo_once(nodes[index], receiver) and udp_echo(directory, nodes[index], receiver),
                            f"enrolled endpoint {index} could not reach receiver {receiver}")
                 session = open_client(stack, nodes[index], receiver)
                 require(read_line(session) == "connected" and ping(session) == "echo",
@@ -2113,14 +2155,17 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
                 client = open_client(fresh, nodes[index], receiver)
                 require(read_line(client) == "denied",
                         f"receiver {receiver} accepted a new withdrawn connection for {index}")
+            require(not udp_echo(directory, nodes[index], receiver),
+                    f"receiver {receiver} accepted withdrawn UDP from {index}")
 
         retired, retained = enrolled
         for receiver in receivers:
             apply(receiver, rotation, 3)
             require_denied(receiver, retired)
-            require(ping(sessions[receiver, retained]) == "echo" and echo_once(nodes[retained], receiver),
+            require(ping(sessions[receiver, retained]) == "echo" and echo_once(nodes[retained], receiver)
+                    and udp_echo(directory, nodes[retained], receiver),
                     f"receiver {receiver} denied the replacement key during rotation")
-            require(echo_once(nodes[control], receiver),
+            require(echo_once(nodes[control], receiver) and udp_echo(directory, nodes[control], receiver),
                     f"receiver {receiver} lost the unaffected control during rotation")
 
         for receiver in receivers:
@@ -2130,13 +2175,15 @@ def probe_production_issuance(nebula, nebula_cert, directory, fixture, prudent_m
                 client = open_client(fresh, nodes[retired], receiver)
                 require(read_line(client) == "denied",
                         f"receiver {receiver} restored a previously retired key")
-            require(echo_once(nodes[control], receiver),
+            require(not udp_echo(directory, nodes[retired], receiver), "previously retired key regained UDP access")
+            require(echo_once(nodes[control], receiver) and udp_echo(directory, nodes[control], receiver),
                     f"receiver {receiver} lost access for the unaffected control")
         if guard_binary is not None:
             first, second = receivers
             probe_receiver_time(directory, guard_binary, nodes, second, first, control,
                                 enrolled, daemons[second], launch_receiver)
-    result = {"receivers_confirmed": len(receivers), "certificates_withdrawn_per_receiver": len(enrolled)}
+    result = {"receivers_confirmed": len(receivers), "certificates_withdrawn_per_receiver": len(enrolled),
+              "enrolled_ipv4_paths": ["tcp", "udp"]}
     if guard_binary is not None:
         result["receiver_time_guard_confirmed"] = True
     print(json.dumps(result))

@@ -670,11 +670,21 @@ def check_recovery(database, inventory_path, reference_path, deployment, expecte
 
 
 def pilot_credentials(args, deployment):
-    subject = identifier(args.subject, HEX32, "pilot subject")
+    if args.witnessed_device_stdin:
+        # ADR-0157. Keep the raw witness out of process arguments and the roster.
+        line = sys.stdin.buffer.read(66)
+        if not re.fullmatch(rb"[0-9a-f]{64}\n?", line):
+            raise InvalidInput("expected one full lowercase device thumbprint on stdin")
+        subject = sha256(b"prudent-nebula-certificate-name-v1\0" + bytes.fromhex(deployment)
+                         + bytes.fromhex(line.decode("ascii"))).hexdigest()
+    else:
+        subject = identifier(args.subject, HEX32, "pilot subject")
     cutoff = args.earliest_baseline_ms
     if not 0 < cutoff < 2**63:
         raise InvalidInput("invalid pilot baseline time")
     generation, issued, withdrawn, _, _ = verified_reference_state(args.inventory, deployment, args.reference_sha256)
+    if not any(record[1] == subject for record in issued):
+        raise InvalidInput("pilot subject has no issuance record in this deployment")
     if subject in withdrawn:
         raise InvalidInput("pilot reference already records withdrawal for this subject")
     fingerprints = sorted(fingerprint for fingerprint, member, _, _, _, expiry in issued
@@ -728,7 +738,10 @@ def main():
     recovery.add_argument("--reference", type=Path, required=True)
     pilot = operations.add_parser("pilot-credentials")
     pilot.add_argument("--reference-sha256", required=True)
-    pilot.add_argument("--subject", required=True)
+    selector = pilot.add_mutually_exclusive_group(required=True)
+    selector.add_argument("--subject", help="deployment-scoped certificate name from the issuance manifest")
+    selector.add_argument("--witnessed-device-stdin", action="store_true",
+                          help="derive the certificate name from one witnessed device thumbprint on stdin")
     pilot.add_argument("--earliest-baseline-ms", type=int, required=True)
     for operation in (snapshot_operation, recovery):
         operation.add_argument("--reference-sha256", help="independently approved digest of the private reference backup")

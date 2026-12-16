@@ -1245,6 +1245,7 @@ fn exercise_enrollment(with_upstream_signer: bool, with_deltas: bool) {
     if let Some(source) = &https {
         verify_issuance(
             root,
+            member_keys.thumbprint().0,
             [(&output, &manifest), (&rotated_out, &rotated)],
             &marker,
             &source.directory.join("source-ca.crt"),
@@ -1491,6 +1492,7 @@ fn checked(output: Output) -> Vec<u8> {
 
 fn verify_issuance(
     root: &Path,
+    witnessed_device: [u8; 32],
     manifests: [(&Path, &serde_json::Value); 2],
     marker: &Path,
     status_ca: &Path,
@@ -1736,6 +1738,57 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         serde_json::from_slice(&checked(inventory().arg("snapshot").output().unwrap())).unwrap()
     };
     assert_eq!(snapshot()["generation"], 2);
+    // The witness has a full device thumbprint. Inventory records use the
+    // deployment-scoped certificate name, including across host key changes.
+    let archive = root.join("pilot-reference.sqlite");
+    let backup: serde_json::Value = serde_json::from_slice(&checked(
+        inventory()
+            .args(["backup", "--out"])
+            .arg(&archive)
+            .output()
+            .unwrap(),
+    ))
+    .unwrap();
+    let roster = |input: &str| {
+        let mut child = inventory()
+            .arg("--inventory")
+            .arg(&archive)
+            .args([
+                "pilot-credentials",
+                "--reference-sha256",
+                backup["sha256"].as_str().unwrap(),
+                "--earliest-baseline-ms",
+                &SystemClock.now_ms().to_string(),
+                "--witnessed-device-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let device = hex::encode(witnessed_device);
+    let exported = checked(roster(&format!("{device}\n")));
+    let selected: serde_json::Value = serde_json::from_slice(&exported).unwrap();
+    assert_eq!(selected["subject"], manifests[0].1["name"]);
+    assert_eq!(selected["fingerprints"], serde_json::json!(fingerprints));
+    assert!(!String::from_utf8(exported).unwrap().contains(&device));
+    for input in [
+        format!("{device}\n0"),
+        device[..62].to_owned(),
+        "ee".repeat(32),
+    ] {
+        let denied = roster(&input);
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&denied.stderr).contains(&input));
+    }
     let manifest_path = manifests[0].0;
     let retained_manifest = fs::read(manifest_path).unwrap();
     publish_reconciled_inventory(
@@ -1804,6 +1857,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
     let live = checked(command.output().unwrap());
     let result: serde_json::Value = serde_json::from_slice(&live).unwrap();
     assert_eq!(result["receivers_confirmed"], 2);
+    assert_eq!(
+        result["enrolled_ipv4_paths"],
+        serde_json::json!(["tcp", "udp"])
+    );
     assert_eq!(result["certificates_withdrawn_per_receiver"], 2);
     if guard.is_some() {
         assert_eq!(result["receiver_time_guard_confirmed"], true);
