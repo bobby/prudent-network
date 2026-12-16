@@ -29,7 +29,9 @@ fi
 export MADSIM_TEST_NUM=1
 export MADSIM_TEST_CHECK_DETERMINISM=1
 if (( $# == 0 )); then
-  set -- --workspace --release --features prudent-mesh/group
+  # Keep the signed status and disaster round restart tests in the same
+  # seeded runs as the in-memory policy tests (ADR-0141, L18, L22).
+  set -- --workspace --release --features prudent-mesh/group,prudent-admission/durable-status
 fi
 
 for (( offset=0; offset<seed_count; offset++ )); do

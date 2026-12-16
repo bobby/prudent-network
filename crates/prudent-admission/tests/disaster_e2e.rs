@@ -1877,9 +1877,10 @@ fn recovered_disaster_peer_is_retired_by_authenticated_partition_heal() {
         .is_err());
 }
 
-#[cfg(all(feature = "durable-status", unix, not(madsim)))]
-#[test]
-fn deployment_bound_disaster_round_survives_restart_and_reconciles_only_locally() {
+#[cfg(all(feature = "durable-status", unix))]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn deployment_bound_disaster_round_survives_restart_and_reconciles_only_locally() {
     use prudent_admission::disaster::{
         build_batch_scoped, reconcile_logged_batch_scoped, DisasterLogFloor, RetainedDisasterRound,
         SqliteDisasterLog,
@@ -2114,8 +2115,7 @@ fn deployment_bound_disaster_round_survives_restart_and_reconciles_only_locally(
     )
     .unwrap()
     .submit(&publisher, now_secs)
-    .now_or_never()
-    .unwrap()
+    .await
     .unwrap();
     let checkpoint = &logged.receipt.inclusion.checkpoint;
     cache
@@ -2152,4 +2152,140 @@ fn deployment_bound_disaster_round_survives_restart_and_reconciles_only_locally(
             DisasterIssuerError::RoundAlreadyClosed
         ))
     ));
+}
+
+// ADR-0141, #63. Only the status transport is partitioned. The log cache
+// remains an explicit model trust anchor. Reopen the real signed history
+// between decisions so a process-local cache cannot satisfy the assertions.
+#[cfg(all(feature = "durable-status", unix))]
+#[cfg_attr(madsim, madsim::test)]
+#[cfg_attr(not(madsim), tokio::test)]
+async fn partition_heal_preserves_remote_withdrawal_across_restart() {
+    use prudent_admission::verifier::{
+        InMemoryRawStatusProvider, RawStatusBucketProvider, SignedStatusProvider,
+        StatusBucketProvider, StatusError, StatusHistory, StatusHistoryId, StatusRollback,
+        VerifierInput,
+    };
+    use prudent_core::{capability::Scope, credentials::StatusListRef};
+    use std::num::NonZeroU64;
+
+    let w = support::World::scoped(0);
+    let site = &w.sites[0];
+    let reference = &w.vc.status_list_ref;
+    let url = &reference.bucket_url;
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("status.sqlite");
+    let id = StatusHistoryId::new([0x51; 32]).unwrap();
+    StatusHistory::initialize(&path, id).unwrap();
+    let local = InMemoryRawStatusProvider::new();
+    let status = || {
+        let pins = [(site.did.clone(), site.secret.ed25519.verifying_key())].into();
+        let history = StatusHistory::open_existing(&path, id, pins).unwrap();
+        SignedStatusProvider::new(local.clone(), history)
+    };
+    let reopen = || {
+        Verifier::new(
+            vec![site.root()],
+            Arc::new(status()),
+            w.cache.clone(),
+            support::LOG,
+        )
+        .with_admission_audience(support::rac_audience())
+        .with_status_max_age(NonZeroU64::new(1000).unwrap())
+    };
+    let clock = FixedClock::new(support::NOW);
+    let input = || {
+        VerifierInput::new(
+            w.evidence.envelope.clone(),
+            Scope::admission("mesh.peer").unwrap(),
+            clock.decision(),
+        )
+    };
+    let original = w.raw.fetch_envelope(url).unwrap();
+    local.insert(url, original.clone());
+    let claim = reopen().verify_async(input()).await.unwrap();
+    let deadline = support::NOW + 1000;
+    assert_eq!(claim.valid_until(), deadline);
+
+    local.remove(url).unwrap();
+    w.publish_status(
+        reference,
+        0,
+        Some(reference.bucket_index),
+        support::NOW + 100,
+    );
+    // The publisher has already revoked the member, but the transport
+    // cannot deliver the signed replacement until this partition heals.
+    let (heal, connected) = tokio::sync::oneshot::channel();
+    let receiver = local.clone();
+    let withdrawn = w.raw.fetch_envelope(url).unwrap();
+    let destination = url.clone();
+    let delivery = tokio::spawn(async move {
+        connected.await.unwrap();
+        receiver.insert(destination, withdrawn);
+    });
+    clock.set(deadline - 1);
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::NotFound(_)))
+    ));
+    // A second publication under the same issuer stays reachable.
+    let control = StatusListRef::new("https://site0.example/control", 0, 1).unwrap();
+    w.publish_status(&control, 0, None, deadline - 1);
+    local.insert(
+        &control.bucket_url,
+        w.raw.fetch_envelope(&control.bucket_url).unwrap(),
+    );
+    status().fetch(&site.did, &control, deadline - 1).unwrap();
+    let offline = reopen()
+        .for_disaster_mode()
+        .verify_async(input())
+        .await
+        .unwrap();
+    assert_eq!(offline.valid_until(), deadline);
+    clock.set(deadline);
+    for lease in [claim, offline] {
+        assert!(matches!(
+            lease.check_time(),
+            Err(VerifierError::DecisionTime(
+                DecisionTimeError::Expired { .. }
+            ))
+        ));
+    }
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::DecisionTime(
+            DecisionTimeError::Expired { .. }
+        ))
+    ));
+
+    // Heal, then regress the local clock and replay the previously valid
+    // generation. Neither action may erase a learned withdrawal.
+    heal.send(()).unwrap();
+    delivery.await.unwrap();
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::Revoked { .. })
+    ));
+    clock.set(deadline - 1);
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::Rollback(
+            StatusRollback::ObservationTime
+        )))
+    ));
+    clock.set(deadline + 1);
+    local.insert(url, original);
+    assert!(matches!(
+        reopen().verify_async(input()).await,
+        Err(VerifierError::StatusFetch(StatusError::Rollback(
+            StatusRollback::Generation
+        )))
+    ));
+    local.remove(url).unwrap();
+    assert!(matches!(
+        reopen().for_disaster_mode().verify_async(input()).await,
+        Err(VerifierError::Revoked { .. })
+    ));
+    status().fetch(&site.did, &control, deadline + 1).unwrap();
 }
