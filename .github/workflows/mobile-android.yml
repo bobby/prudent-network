@@ -122,7 +122,7 @@ jobs:
           path: ${{ runner.temp }}/android-apk/prudent-enrollment-runtime-test.apk
           if-no-files-found: error
           retention-days: 7
-      - name: Exercise Android enrollment across process restarts
+      - name: Exercise Android enrollment across an emulator reboot and app restart
         if: matrix.app == 'runtime-test' && matrix.abi == 'x86_64'
         timeout-minutes: 10
         shell: bash
@@ -156,7 +156,7 @@ jobs:
             if [[ $(timeout 5 adb -s "$serial" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; then
               adb -s "$serial" shell wm dismiss-keyguard
               crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
-                "$serial" "$RUNNER_TEMP/android-apk/prudent-enrollment-runtime-test.apk"
+                --reboot-emulator "$serial" "$RUNNER_TEMP/android-apk/prudent-enrollment-runtime-test.apk"
               exit 0
             fi
             sleep 2

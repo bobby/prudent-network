@@ -17,11 +17,14 @@ response keeps the previous verified credential.
 ## Continuous integration
 
 The [Android workflow](../../../../../.github/workflows/mobile-android.yml)
-runs the signed x86-64 runtime APK on a fresh API 34 emulator. The job uses
-the same device runner as the manual procedure below. Check the runtime
-step as well as the APK build result. The two deployments differ only in
-the last byte of their identifiers. The test verifies that damaging one
-identity leaves the other deployment and its wallet readable.
+runs the signed x86-64 runtime APK on a fresh API 34 emulator. It requests
+a reboot after creating two deployments whose identifiers differ only in
+the last byte. One wallet has a pending response and the other has a
+verified credential. The runner waits for Android to finish booting and
+requires the global boot count to advance by exactly one before reopening
+the wallets. The test compares both full thumbprints with the values from
+creation. After a further app restart, damaging one synthetic identity must
+leave the other signer and its verified credential intact.
 
 The ARM64 builds check packaging. Physical enrollment, Mobile Nebula
 certificate import and traffic require the separate two-Site field trial.
@@ -67,7 +70,15 @@ crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
   "$test_device_serial" "$new_output_directory/prudent-enrollment-runtime-test.apk"
 ```
 
-The runner checks the test result for each phase and reuses the exact device
-thumbprint after stopping the process. Record physical enrollment and VPN
-outcomes through the
+By default the runner stops the app between phases and leaves Android
+running. For the CI reboot exercise, use a fresh disposable emulator with
+a persistent data partition, GNU `timeout` and the matching APK from the
+same checkout. The following command restarts the entire selected emulator.
+
+```sh
+crates/prudent-mobile/platform/android/runtime-test/run-device.sh \
+  --reboot-emulator emulator-5554 "$new_output_directory/prudent-enrollment-runtime-test.apk"
+```
+
+Record physical enrollment and VPN outcomes through the
 [field acceptance procedure](../../../../../docs/pilot-field-acceptance.md).

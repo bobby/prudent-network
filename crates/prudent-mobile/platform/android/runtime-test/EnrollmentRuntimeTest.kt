@@ -36,6 +36,11 @@ class EnrollmentRuntimeTest : Instrumentation() {
             val pending = byteArrayOf(0x21, 0x31)
             val verified = byteArrayOf(0x41, 0x51)
             val otherVerified = byteArrayOf(0x61, 0x71)
+            fun checkIdentity(identity: EnrollmentIdentityStore, argument: String) {
+                val expected = arguments.getString(argument).orEmpty()
+                check(expected.matches(Regex("[0-9a-f]{64}"))) { "Invalid expected test identifier" }
+                check(identity.open().use(::exerciseSigner) == expected) { "Restart changed the device identity" }
+            }
             when (arguments.getString("phase")) {
                 "create" -> {
                     expectFailure<IOException> { store.open().close() }
@@ -57,14 +62,11 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     otherCredentials.publishVerified(otherVerified)
                     check(credentials.readPending().contentEquals(pending) && !credentials.hasVerified())
                     report.putString("thumbprint", identifier)
+                    report.putString("otherThumbprint", otherIdentifier)
                 }
                 "reopen" -> {
-                    val expected = arguments.getString("thumbprint").orEmpty()
-                    check(expected.matches(Regex("[0-9a-f]{64}"))) { "Invalid expected test identifier" }
-                    check(store.open().use(::exerciseSigner) == expected) {
-                        "Restart changed the device identity"
-                    }
-                    check(otherStore.open().use(::exerciseSigner) != expected)
+                    checkIdentity(store, "thumbprint")
+                    checkIdentity(otherStore, "otherThumbprint")
                     check(otherCredentials.readVerified().contentEquals(otherVerified) && !otherCredentials.hasPending())
                     check(credentials.readPending().contentEquals(pending))
                     check(Files.getPosixFilePermissions(walletDirectory.resolve("pending-enrollment.cbor")) ==
@@ -79,7 +81,7 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     credentials.savePending(pending)
                     credentials.discardPending()
                     check(!credentials.hasPending() && credentials.readVerified().contentEquals(verified))
-                    store.open().close()
+                    checkIdentity(store, "thumbprint")
                     val state = File(targetContext.noBackupFilesDir, "prudent-member-v2-${deployment.hex}")
                     state.appendBytes(byteArrayOf(0))
                     val damaged = state.readBytes()
@@ -88,7 +90,7 @@ class EnrollmentRuntimeTest : Instrumentation() {
                     check(state.readBytes().contentEquals(damaged)) {
                         "Damaged state was overwritten"
                     }
-                    otherStore.open().close()
+                    checkIdentity(otherStore, "otherThumbprint")
                     check(otherCredentials.readVerified().contentEquals(otherVerified))
                 }
                 else -> error("Expected create, reopen, or corrupt phase")
