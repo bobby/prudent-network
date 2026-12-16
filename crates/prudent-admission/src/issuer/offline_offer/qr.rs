@@ -42,7 +42,7 @@ pub fn encode_qr(envelope_bytes: &[u8]) -> String {
 
 /// Decode a base64url-no-pad string back to envelope bytes. The
 /// returned bytes still need to flow through
-/// [`super::validator::validate_offer`].
+/// [`super::validator::validate_offer_for_deployment`].
 ///
 /// Enforces [`MAX_QR_STRING_LEN`] BEFORE invoking the base64 decoder
 /// so an oversize input cannot drive a large allocation.

@@ -839,7 +839,7 @@ fn persistent_status_write_failure_never_consumes_a_valid_rac_challenge() {
         verifier::Verifier,
     };
     use std::sync::Arc;
-    let mut world = rac::World::new(0);
+    let mut world = rac::World::scoped(0);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("rac-history.sqlite");
     let id = StatusHistoryId::new([0xD2; 32]).unwrap();
@@ -857,7 +857,8 @@ fn persistent_status_write_failure_never_consumes_a_valid_rac_challenge() {
         Arc::new(provider),
         world.cache.clone(),
         rac::LOG,
-    );
+    )
+    .with_admission_audience(rac::rac_audience());
     let challenges = Arc::new(InMemoryChallengeStore::new());
     let server = world.server(challenges.clone());
     let challenge = world.challenge(&server, rac::NOW);

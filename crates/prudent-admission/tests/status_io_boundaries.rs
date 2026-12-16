@@ -81,14 +81,15 @@ async fn progress(flag: Arc<AtomicBool>) {
 
 #[tokio::test(flavor = "current_thread")]
 async fn cached_rac_leaves_the_async_worker_available_during_retained_history_io() {
-    let w = support::World::new(0);
+    let w = support::World::scoped(0);
     let (provider, flag, seen) = source(&w, false);
     let verifier = Verifier::new(
         vec![w.sites[0].root()],
         provider,
         w.cache.clone(),
         support::LOG,
-    );
+    )
+    .with_admission_audience(support::rac_audience());
     let server = w.server(Arc::new(
         prudent_admission::issuer::rac::InMemoryChallengeStore::new(),
     ));
