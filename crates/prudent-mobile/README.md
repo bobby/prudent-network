@@ -120,7 +120,10 @@ contact lookup and sends no correspondent identifier or security code.
 
 The result covers this device at the time of the check. Opening a credential
 offline checks its binding only. If a fresh check fails, defer the new
-comparison and consult the witness. The check leaves the saved credential in
+comparison and consult the witness. Only an explicit member revocation from
+the verifier displays “The Site revoked this device credential.” An outage
+or inability to verify membership cannot establish revocation.
+The check leaves the saved credential in
 place and uses no new offer. Existing conversations remain subject to the
 [approved outage policy](../../decisions/ADR-0141-bounded-outage-policy.md).
 

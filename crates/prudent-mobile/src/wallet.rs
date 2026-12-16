@@ -6,14 +6,16 @@ use ed25519_dalek::VerifyingKey;
 use prudent_admission::{
     issuer::oid4vci::{
         types::MAX_OID4VCI_SHORT_STRING_BYTES,
-        wallet::{DeviceEnrollment, EnrollmentCheckpointError, PendingEnrollment},
+        wallet::{
+            DeviceEnrollment, EnrollmentCheckpointError, EnrollmentResponseError, PendingEnrollment,
+        },
         wallet_https::{WalletHttps, WalletHttpsError},
         CredentialOffer,
     },
     transparency::{CheckpointHistory, CheckpointTileSource, LogId, PinnedContentLog},
     verifier::{
         AdmissionSnapshot, HttpsStatusProvider, StatusHistory, StatusHistoryId, TrustedRoot,
-        Verifier,
+        Verifier, VerifierError,
     },
 };
 use prudent_core::{
@@ -75,6 +77,8 @@ pub enum EnrollmentWalletError {
     Verification,
     #[error("the requested device or status slot is invalid for approval")]
     DeviceApproval,
+    #[error("the Site revoked this device credential")]
+    Revoked,
 }
 
 /// The user selects whether to add a device or replace the current one.
@@ -315,7 +319,12 @@ impl EnrollmentWallet {
                 .response
                 .verify(&verifier, self.scope.clone(), time)
                 .await
-                .map_err(|_| EnrollmentWalletError::Verification)?;
+                .map_err(|error| match error {
+                    EnrollmentResponseError::Verification(VerifierError::Revoked { .. }) => {
+                        EnrollmentWalletError::Revoked
+                    }
+                    _ => EnrollmentWalletError::Verification,
+                })?;
             credential
                 .encode()
                 .map_err(|_| EnrollmentWalletError::Verification)

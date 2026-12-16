@@ -332,6 +332,8 @@ private final class EnrollmentModel: ObservableObject {
             busy = false
             switch outcome {
             case .success(let value): apply(value)
+            case .failure(let error as EnrollmentWalletError) where error == .Revoked:
+                status = "The Site revoked this device credential. Stop and contact your witness."
             case .failure: status = failure
             }
         }

@@ -614,8 +614,14 @@ fn mobile_wallet_recovers_pending_credential_after_restart_without_redeeming_aga
         .unwrap();
     revoked.store(true, Ordering::SeqCst);
     assert!(matches!(
-        wallet.recheck_membership(wallet_signer, verified),
-        Err(EnrollmentWalletError::Verification)
+        wallet.recheck_membership(wallet_signer.clone(), verified.clone()),
+        Err(EnrollmentWalletError::Revoked)
+    ));
+    // The same authenticated decision must survive reopening the app.
+    drop(wallet);
+    assert!(matches!(
+        open_wallet(DEPLOYMENT).recheck_membership(wallet_signer, verified),
+        Err(EnrollmentWalletError::Revoked)
     ));
     assert_eq!(
         issuer_requests(),

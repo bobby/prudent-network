@@ -17,6 +17,7 @@ import android.widget.TextView
 import java.io.IOException
 import org.prudent.mobile.EnrollmentIdentityStore
 import uniffi.prudent_mobile.EnrollmentDeviceApproval
+import uniffi.prudent_mobile.EnrollmentWalletException
 
 /** An in-person identity witness and Nebula public-key authorization. */
 class WitnessActivity : Activity() {
@@ -337,7 +338,13 @@ class WitnessActivity : Activity() {
                 if (isDestroyed || isFinishing) {
                     return@runOnUiThread
                 }
-                outcome.fold(success) { status.text = failure }
+                outcome.fold(success) { error ->
+                    status.text = if (error is EnrollmentWalletException.Revoked) {
+                        "The Site revoked this device credential. Stop and contact your witness."
+                    } else {
+                        failure
+                    }
+                }
                 updateButtons()
             }
         }.start()
