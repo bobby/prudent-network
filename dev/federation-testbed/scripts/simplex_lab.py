@@ -216,9 +216,13 @@ def reported_pq_ratchet(first_connection, second_connection):
 
 
 def verify_direct_pq_ratchet(first, second, first_name, second_name):
-    first_connection = first.command(f"/code {second_name}")["contact"]["activeConn"]
-    second_connection = second.command(f"/code {first_name}")["contact"]["activeConn"]
-    observed = reported_pq_ratchet(first_connection, second_connection)
+    left = first.command(f"/code {second_name}")
+    right = second.command(f"/code {first_name}")
+    connections = [side["contact"]["activeConn"] for side in (left, right)]
+    require(left["connectionCode"] == right["connectionCode"]
+            and all("connectionCode" in connection for connection in connections),
+            "direct ratchet observation requires a mutually verified contact")
+    observed = reported_pq_ratchet(*connections)
     require(observed == "enabled_in_both_directions_at_both_endpoints",
             f"pinned direct chat did not report bidirectional PQ ratcheting: {observed}")
     return observed
@@ -306,6 +310,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
             "independent verification did not preserve both distinct contacts")
     exchange(alice, replacement, alias, "synthetic-replacement-direct-message")
     exchange(replacement, alice, "Alice", "synthetic-replacement-direct-reply")
+    before = verify_direct_pq_ratchet(alice, replacement, "Alice", alias)
     require(replacement.observe(
         "newChatItems", lambda event: has_message(event, queued), seconds=8,
     ) is None, "the old conversation's queued item reached the replacement profile")
@@ -326,6 +331,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
             "the retired conversation did not accept the post-restart test item")
     exchange(alice, replacement, alias, "synthetic-replacement-message-after-restart")
     exchange(replacement, alice, "Alice", "synthetic-replacement-reply-after-restart")
+    after = verify_direct_pq_ratchet(alice, replacement, "Alice", alias)
     require(replacement.observe(
         "newChatItems", lambda event: any(has_message(event, text) for text in (queued, queued_after_restart)),
         seconds=8,
@@ -334,6 +340,7 @@ def verify_replacement_contact(alice, replacement, restart_clients):
         "same_display_name_separate_contact": True,
         "prior_verification_inherited": False,
         "prior_contact_code": "rejected",
+        "direct_ratchets": {"before-restart": before, "after-restart": after},
         "replacement_contact_code": "verified_on_both_endpoints",
         "replacement_direct_delivery": "delivered_both_directions",
         "old_contact_delivery_to_replacement": "not_observed_for_8_seconds",
@@ -431,7 +438,7 @@ def verify_namesake_contact(owner, second):
     return alias
 
 
-def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp):
+def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp, restart_verifier):
     """Start with an empty chat database on Bob's unchanged network endpoint."""
     prior = alice.command("/code Bob")
     previous = bob.command("/code Alice")
@@ -448,6 +455,8 @@ def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp):
         current = alice.command(f"/code {alias}")
         exchange(alice, changed, alias, "synthetic-new-profile-message")
         exchange(changed, alice, "Alice", "synthetic-new-profile-reply")
+        before = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
+        alice = restart_verifier()
         changed = restart_chat(*args, api_port=CHAT_API_PORT + 1)
         for client, peer, expected in (
             (alice, alias, current), (changed, "Alice", current),
@@ -460,14 +469,14 @@ def verify_changed_app_key(alice, bob, node, directory, binary, smp, xftp):
         exchange(alice, bob, "Bob", "synthetic-original-profile-message")
         exchange(alice, changed, alias, "synthetic-reopened-profile-message")
         exchange(changed, alice, "Alice", "synthetic-reopened-profile-reply")
-        ratchet = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
-    return {
+        after = verify_direct_pq_ratchet(alice, changed, "Alice", alias)
+    return alice, {
         "same_network_endpoint": True,
         "prior_verification_inherited": False,
         "prior_code_rejected_at_both_endpoints": True,
         "fresh_verification_preserved_after_restart": True,
         "direct_delivery_after_restart": "delivered_both_directions",
-        "direct_reported_pq_ratchet": ratchet,
+        "direct_ratchets": {"before-restart": before, "after-restart": after},
     }
 
 

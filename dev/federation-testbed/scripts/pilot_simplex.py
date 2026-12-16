@@ -5,6 +5,7 @@ from pilot_evidence import EVIDENCE, SHA256, InputError, duration, object_fields
 SITES = ("a", "b")
 SURFACES = ("direct", "private-group")
 PHASES = ("before-restart", "after-restart")
+DIRECT_CONTACTS = {"original": "original", "changed-app-key": "original", "replacement": "replacement"}
 PEERS = ("first", "second")
 RATCHET_FIELDS = ("endpoints", "endpoint_states", "verified_connection", "evidence")
 PAIR_ROLES = ("verifier", "original", "replacement")
@@ -104,6 +105,9 @@ def group_checks(case):
 
 
 def worksheet(approval, pairs, groups, impairment):
+    def phases():
+        return {phase: dict.fromkeys(RATCHET_FIELDS) for phase in PHASES}
+
     return {
         "version": 1,
         "approval_sha256": approval,
@@ -126,18 +130,18 @@ def worksheet(approval, pairs, groups, impairment):
         },
         "sites": {
             site: {
-                surface: {phase: dict.fromkeys(RATCHET_FIELDS) for phase in PHASES}
-                for surface in SURFACES
+                "direct": {case: phases() for case in DIRECT_CONTACTS},
+                "private-group": phases(),
             } for site in SITES
         },
     }
 
 
-def ratchet_state(row, allowed):
+def ratchet_state(row, expected):
     object_fields(row, set(RATCHET_FIELDS), "SimpleX ratchet observation")
     if all(value is None for value in row.values()):
         return "missing"
-    if row["endpoints"] not in allowed:
+    if row["endpoints"] != expected:
         raise InputError("SimpleX ratchet endpoints differ from the approved roster")
     if type(row["verified_connection"]) is not bool:
         raise InputError("invalid SimpleX verified connection observation")
@@ -245,6 +249,17 @@ def check_impairment(observed, approved):
                      "impairment_checks_pass": policy_matches and counts["pass"] == len(DIRECTIONS)}
 
 
+def count_ratchets(phases, expected, policy, counts):
+    object_fields(phases, set(PHASES), "SimpleX observation phases")
+    for row in phases.values():
+        state = ratchet_state(row, expected)
+        counts[state] += 1
+        if state != "missing" and not row["verified_connection"]:
+            counts["connection-failed"] += 1
+        if policy == "require-pq" and state != "active":
+            counts["pq-gap"] += 1
+
+
 def summarize(path, approval, profiles, pairs, groups, impairment):
     _, results = read_json(path, max_bytes=32 * 1024)
     object_fields(results, {"version", "approval_sha256", "sites", "correspondents", "private_groups",
@@ -257,29 +272,15 @@ def summarize(path, approval, profiles, pairs, groups, impairment):
     totals = {surface: dict.fromkeys(outcomes, 0) for surface in SURFACES}
     for site, surfaces in sites.items():
         object_fields(surfaces, set(SURFACES), "observed SimpleX surfaces")
-        for surface, phases in surfaces.items():
-            object_fields(phases, set(PHASES), "SimpleX observation phases")
-            counts = totals[surface]
-            if surface == "direct":
-                pair = pairs[site]
-                allowed = [{"first": pair["verifier"], "second": pair[role]}
-                           for role in ("original", "replacement")]
-            else:
-                group = groups[site]["endpoints"]
-                allowed = [{"first": group["owner"], "second": group["retained"]}]
-            sampled = None
-            for phase in PHASES:
-                row = phases[phase]
-                state = ratchet_state(row, allowed)
-                if state != "missing":
-                    if sampled is not None and row["endpoints"] != sampled:
-                        raise InputError("SimpleX ratchet endpoints changed across restart")
-                    sampled = row["endpoints"]
-                    if not row["verified_connection"]:
-                        counts["connection-failed"] += 1
-                counts[state] += 1
-                if profiles[site][surface] == "require-pq" and state != "active":
-                    counts["pq-gap"] += 1
+        direct = surfaces["direct"]
+        object_fields(direct, set(DIRECT_CONTACTS), "SimpleX direct contact cases")
+        pair = pairs[site]
+        for case, role in DIRECT_CONTACTS.items():
+            expected = {"first": pair["verifier"], "second": pair[role]}
+            count_ratchets(direct[case], expected, profiles[site]["direct"], totals["direct"])
+        group = groups[site]["endpoints"]
+        expected = {"first": group["owner"], "second": group["retained"]}
+        count_ratchets(surfaces["private-group"], expected, profiles[site]["private-group"], totals["private-group"])
     return {
         "surfaces": totals,
         "correspondents": check_correspondents(results["correspondents"], pairs),

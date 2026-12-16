@@ -826,17 +826,23 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.simplex_file = self.directory / "simplex-observations.json"
         self.assertEqual(self.simplex["approval_sha256"], approval)
         for site, surfaces in self.simplex["sites"].items():
-            for surface, phases in surfaces.items():
+            pair = self.candidate["simplex_correspondents"][site]
+            group = self.candidate["simplex_groups"][site]["endpoints"]
+            direct = surfaces["direct"]
+            self.assertEqual(set(direct), {"original", "changed-app-key", "replacement"})
+            for phases, first, second, receive in (
+                (direct["original"], pair["verifier"], pair["original"], "on"),
+                (direct["changed-app-key"], pair["verifier"], pair["original"], "on"),
+                (direct["replacement"], pair["verifier"], pair["replacement"], "on"),
+                (surfaces["private-group"], group["owner"], group["retained"], "unreported"),
+            ):
+                self.assertEqual(set(phases), {"before-restart", "after-restart"})
                 for row in phases.values():
                     fields = ("endpoints", "endpoint_states", "verified_connection", "evidence")
                     self.assertEqual(row, dict.fromkeys(fields))
-                    pair = self.candidate["simplex_correspondents"][site]
-                    group = self.candidate["simplex_groups"][site]["endpoints"]
-                    endpoints = ({"first": pair["verifier"], "second": pair["replacement"]} if surface == "direct"
-                                 else {"first": group["owner"], "second": group["retained"]})
-                    row.update(endpoints=endpoints, verified_connection=True, endpoint_states={
+                    row.update(endpoints={"first": first, "second": second}, verified_connection=True, endpoint_states={
                         "first": {"send": "on", "receive": "on"},
-                        "second": {"send": "on", "receive": "on" if surface == "direct" else "unreported"},
+                        "second": {"send": "on", "receive": receive},
                     }, evidence="ev-9603")
         for site, observation in self.simplex["correspondents"].items():
             self.assertEqual(observation["endpoints"], self.candidate["simplex_correspondents"][site])
@@ -915,7 +921,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
         self.assertEqual(summary["simplex"]["correspondents"]["pass"], 8)
         self.assertEqual(summary["simplex"]["private_groups"]["pass"], 8)
         self.assertTrue(summary["simplex"]["impairment"]["impairment_checks_pass"])
-        self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 4)
+        self.assertEqual(summary["simplex"]["surfaces"]["direct"]["active"], 12)
         self.assertEqual(summary["simplex"]["surfaces"]["private-group"]["unreported"], 4)
         self.assertTrue(summary["delivery"]["delivery_checks_pass"])
         self.assertTrue(summary["delivery"]["isolation_checks_pass"])
@@ -1737,7 +1743,7 @@ class PilotCandidateApprovalTests(unittest.TestCase):
     def test_simplex_ratchet_samples_require_the_same_approved_verified_connection(self):
         options, _, _ = self.prepare_review()
         surfaces = self.simplex["sites"]["a"]
-        row = surfaces["direct"]["after-restart"]
+        row = surfaces["direct"]["replacement"]["after-restart"]
         for label in ("a-linux-01", "b-android-04", "private-contact"):
             with self.subTest(label=label):
                 row["endpoints"]["second"] = label
@@ -1821,18 +1827,41 @@ class PilotCandidateApprovalTests(unittest.TestCase):
 
     def test_review_rejects_one_direction_downgrade_after_restart(self):
         options, _, _ = self.prepare_review()
-        phases = self.simplex["sites"]["a"]["direct"]
-        phases["after-restart"]["endpoint_states"]["second"]["receive"] = "off"
+        direct = self.simplex["sites"]["a"]["direct"]
+        for case, phases in direct.items():
+            with self.subTest(case=case):
+                endpoint = phases["after-restart"]["endpoint_states"]["second"]
+                endpoint["receive"] = "off"
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads(result.stdout)
+                self.assertFalse(report["review_checks_pass"])
+                self.assertFalse(report["simplex"]["simplex_profile_checks_pass"])
+                counts = report["simplex"]["surfaces"]["direct"]
+                self.assertEqual((counts["active"], counts["mixed"], counts["pq-gap"]), (11, 1, 1))
+                self.assertNotIn("ev-9603", result.stdout + result.stderr)
+                self.assertNotIn("endpoint_states", result.stdout + result.stderr)
+                endpoint["receive"] = "on"
+
+    def test_review_requires_each_new_contact_even_with_a_verified_original(self):
+        options, _, _ = self.prepare_review()
+        direct = self.simplex["sites"]["b"]["direct"]
+        for case in ("changed-app-key", "replacement"):
+            with self.subTest(case=case):
+                original = direct.pop(case)
+                self.write_simplex()
+                result = self.invoke("review", *options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("direct contact cases", result.stderr)
+                direct[case] = original
+        row = direct["changed-app-key"]["before-restart"]
+        row.update(dict.fromkeys(row))
         self.write_simplex()
         result = self.invoke("review", *options)
         self.assertEqual(result.returncode, 1, result.stderr)
-        report = json.loads(result.stdout)
-        self.assertFalse(report["review_checks_pass"])
-        self.assertFalse(report["simplex"]["simplex_profile_checks_pass"])
-        self.assertEqual(report["simplex"]["surfaces"]["direct"]["mixed"], 1)
-        self.assertEqual(report["simplex"]["surfaces"]["direct"]["pq-gap"], 1)
-        self.assertNotIn("ev-9603", result.stdout + result.stderr)
-        self.assertNotIn("endpoint_states", result.stdout + result.stderr)
+        counts = json.loads(result.stdout)["simplex"]["surfaces"]["direct"]
+        self.assertEqual((counts["missing"], counts["pq-gap"]), (1, 1))
 
     def test_review_requires_observation_even_for_observe_policy(self):
         options, _, _ = self.prepare_review()

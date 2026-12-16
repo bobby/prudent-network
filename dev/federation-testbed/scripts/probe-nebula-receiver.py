@@ -686,10 +686,18 @@ table inet prudent_lab {{
             alice, bob, namesake, directory=application, name="PartitionGroup",
             member_outage=routed_link_outage(router), restart_removed_client=restart_bob, namesake_alias=alias,
         )
-    changed = simplex_lab.verify_changed_app_key(alice, bob, nodes[2], application, chat, smp, xftp)
+    alice, changed = simplex_lab.verify_changed_app_key(
+        alice, bob, nodes[2], application, chat, smp, xftp,
+        lambda: simplex_lab.restart_chat(alice_stack, nodes[1], application, chat, "Alice", smp, xftp),
+    )
+    # Both original clients have now restarted, each from its own database.
+    simplex_lab.exchange(alice, bob, "Bob", "synthetic-original-restarted")
+    simplex_lab.exchange(bob, alice, "Alice", "synthetic-original-restarted-reply")
+    resumed = simplex_lab.verify_direct_pq_ratchet(alice, bob, "Alice", "Bob")
     return SimplexTrial(alice, bob, carol, alice_stack, smp, xftp, egress_baseline, {
         "changed_app_key": changed,
         "direct_reported_pq_ratchet": direct_ratchet,
+        "direct_ratchets": {"before-restart": direct_ratchet, "after-restart": resumed},
         "separate_group": separate_group,
         "group_sender_attribution": group_online["sender_attribution"],
         "group_removal_online": group_online,

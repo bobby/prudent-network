@@ -38,7 +38,7 @@ All durations are in integer milliseconds.
 | `artifacts` | Exact release, runtime version, and SHA-256 per component on the approved target roster. See [Verify the deployed artifacts](#verify-the-deployed-artifacts). |
 | `receiver_rollout` | Objects `a` and `b`, each with an approved withdrawal `receiver` at that Site, the private `runbook_sha256`, and `fallback` versions and digests for the receiver’s `nebula` and `time-guard` components. The fallback changes at least one artifact. |
 | `mobile_enrollment` | Objects `ios` and `android`, each with distinct delivery-roster labels for `original` and `replacement` on that platform, plus `receivers` listing the approved withdrawal receivers reachable by the original phone. |
-| `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both sampled endpoints, or `observe` to record the result without making that condition part of the approved claim. |
+| `simplex_profiles` | Objects `a` and `b` with separate `direct` and `private-group` policies. Use `require-pq` to require active send and receive ratchets at both endpoints in every case and phase, or `observe` to record the result without making that condition part of the approved claim. |
 | `simplex_correspondents` | Objects `a` and `b`, each with three distinct delivery-roster labels for `verifier`, `original`, and `replacement`. Use a device behind a separate router as `original` at each Site. The original and replacement devices represent the same synthetic member. |
 | `simplex_groups` | Objects `a` and `b`. Each contains `endpoints` with distinct delivery-roster labels for `owner`, `retained`, and `excluded`, plus the approved `minimum_observation_ms`. Place the excluded device behind a separate router. |
 | `simplex_impairment` | The exact private impairment configuration digest `policy_sha256`, approved `endpoints` with labels for Sites `a` and `b`, and positive `deadlines_ms` for `text` and `file`. The endpoint pair must already have approved Nebula delivery routes in both directions. |
@@ -1080,26 +1080,32 @@ device possession, receipt provenance and actual network reachability.
 
 ## Verify the SimpleX ratchet observations
 
-Use `simplex-worksheet` with the same approval arguments used for
-`outage-worksheet`. At each Site choose a witnessed synthetic pair for direct
-chat and a witnessed synthetic pair inside a private group. Preserve the same
-pair and verified connection across restart for each sample. Exchange
-synthetic messages in both directions before checking each endpoint, then
-restart the clients and repeat the exchange and checks. Verify the endpoint
-versions against the approved artifacts.
+Generate a fresh `simplex-worksheet` with the approval arguments used for
+`outage-worksheet`. Older worksheets omit separate observations for each
+direct contact. Verify the client versions against the approved artifacts.
 
-Use a fresh worksheet for these checks. Older worksheets lack the sampled
-pair and sender observations. Do not infer them from successful delivery.
+At each Site, fill the following rows under `sites.a` or `sites.b`. Use the
+approved synthetic labels in `endpoints` in the order shown.
 
-In each row, fill `endpoints` with the approved synthetic labels for
-`first` and `second`. For direct chat use the Site's `verifier` and either
-the `original` or `replacement` correspondent. For the private group use
-the `owner` and `retained` member. Keep the same order and pair in both
-phases. Set `verified_connection` to true only when the participants
-confirm the current connection against their witnessed verification.
-After restart they must also confirm that the verified connection persisted.
-Record false if the app opened a new or unverified connection. This fails
-the check even under `observe` or when all ratchet directions report active.
+| Connection | `first` | `second` |
+|---|---|---|
+| `direct.original` | verifier | original |
+| `direct.changed-app-key` | verifier | original device with the new profile |
+| `direct.replacement` | verifier | replacement |
+| `private-group` | owner | retained |
+
+Complete a fresh code comparison for each new direct connection before
+exchanging messages. For each row, exchange synthetic messages both ways
+and check both endpoints for `before-restart`. Restart both clients with
+their existing databases, then repeat for `after-restart`. Preserve the
+pair and order across restart. The two Sites together supply 12 direct
+observations and four private-group observations.
+
+Set `verified_connection` to true only when the participants confirm the
+current connection against their witnessed verification. After restart
+they must also confirm that the verified connection persisted. Record false
+if the app opened a new or unverified connection. This fails the check even
+under `observe` or when all ratchet directions report active.
 
 Record an opaque restricted reference in `evidence`. In `endpoint_states`
 use the same `first` and `second` ordering. Each endpoint object contains `send` and `receive`, with values `on`, `off`, or `unreported`.

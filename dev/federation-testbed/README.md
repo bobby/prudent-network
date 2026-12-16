@@ -791,9 +791,10 @@ The LAN restart drill and the signed Nebula drill also exercise
 runs alongside the original on the same network node with the same display
 name. In the Nebula drill both use the same running tunnel and certificate.
 Both endpoints must reject the previous contact code and verify the new
-one before the probe sends text. The probe reopens the new database,
+one before the probe sends text. The probe restarts both clients,
 checks both contacts still have their own verified codes, and sends fresh
-messages to each. Only aggregate outcomes appear in `changed_app_key`.
+messages to each. The `changed_app_key.direct_ratchets` results cover send
+and receive at both endpoints before and after restart.
 This models a profile reset. The original profile stays online as a control.
 The field trial still requires people to compare codes on their devices.
 
@@ -915,7 +916,11 @@ The probe reopens both clients from the original databases, checks that the
 verified contacts retain their separate identities, then exchanges fresh text
 both ways. The replacement receives neither the earlier test item queued for
 the old contact nor a fresh item addressed to that old contact during the
-post-restart observation. The field trial still covers witnessed human and
+post-restart observation. The signed drill reports `direct_ratchets` under
+`simplex`, `simplex.changed_app_key` and `simplex.replacement_after_withdrawal`
+for the original, changed and replacement connections respectively.
+These direct results say nothing about private-group ratchets.
+The field trial still covers witnessed human and
 device enrollment and the mobile app workflow.
 
 ```sh

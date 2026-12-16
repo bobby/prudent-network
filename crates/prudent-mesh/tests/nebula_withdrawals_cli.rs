@@ -358,6 +358,14 @@ fn signed_snapshot_drives_the_live_nebula_receiver() {
             2
         );
         let replacement = &simplex["replacement_after_withdrawal"];
+        for contact in [simplex, changed, replacement] {
+            for phase in ["before-restart", "after-restart"] {
+                assert_eq!(
+                    contact["direct_ratchets"][phase],
+                    "enabled_in_both_directions_at_both_endpoints"
+                );
+            }
+        }
         assert_eq!(replacement["fresh_admission_at_both_receivers"], true);
         assert_eq!(
             replacement["withdrawn_device_still_denied_at_both_receivers"],
