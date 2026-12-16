@@ -89,9 +89,15 @@ To refresh this bucket directly from its configured HTTPS URL, replace
 status_tls_root_der = "/etc/prudent/status-tls-root.der"
 ```
 
-The service uses that root for a background request at startup and every
-15 seconds after each attempt. The request URL is the fixed configured
-bucket URL. Offers, token exchange, and credential issuance read the
+The service uses that root for background HTTPS requests to the configured
+bucket URL. The first refresh starts at startup. Subsequent refreshes start
+15 seconds after each request finishes. If authenticated time is configured
+and unavailable when a refresh is due, the service checks the local clock
+once per second until it has a usable interval. It makes no HTTPS request
+while waiting. The status provider still checks the time before requesting
+the bucket and before retaining a publication.
+
+Offers, token exchange, and credential issuance read the
 protected local history. The service authenticates each publication with the
 Site's pinned signing key and checks the configured bucket identity before
 updating history. During an outage, existing signed observations are usable

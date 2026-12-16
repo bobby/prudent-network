@@ -1091,7 +1091,7 @@ async fn serve(
     let wallet = wallet_routes_with_time(issuer.clone(), Arc::new(SystemMaterial), clock.clone());
     let admin = operator_routes(Arc::new(OfferPolicy {
         issuer,
-        clock,
+        clock: clock.clone(),
         authenticated_clock: time_poller.as_ref().map(authenticated_time::Poller::clock),
         reservations: Mutex::new(reservations),
         _slot_lock: slot_lock,
@@ -1109,7 +1109,7 @@ async fn serve(
     tokio::try_join!(
         axum::serve(wallet_socket, wallet).into_future(),
         axum::serve(admin_socket, admin).into_future(),
-        refresh_status(online),
+        refresh_status(online, clock),
         authenticated_time::run(time_poller),
     )?;
     Ok(())
@@ -1128,13 +1128,21 @@ impl ElapsedClock for ProcessElapsed {
     }
 }
 
-async fn refresh_status(source: Option<Arc<HttpsStatusProvider>>) -> io::Result<()> {
+async fn refresh_status(
+    source: Option<Arc<HttpsStatusProvider>>,
+    clock: DecisionTimeSource,
+) -> io::Result<()> {
     let Some(source) = source else {
         return Ok(());
     };
     let mut was_unavailable = false;
     loop {
-        let unavailable = source.refresh().await.unavailable != 0;
+        // The authenticated clock starts empty and can lose holdover. Wait
+        // locally for usable time without spending an HTTPS refresh period.
+        // The provider still checks time before and after each request.
+        let waiting_for_time =
+            matches!(&clock, DecisionTimeSource::Interval(_)) && clock.sample().is_err();
+        let unavailable = waiting_for_time || source.refresh().await.unavailable != 0;
         if unavailable != was_unavailable {
             eprintln!(
                 "enrollment status refresh {}",
@@ -1146,7 +1154,12 @@ async fn refresh_status(source: Option<Arc<HttpsStatusProvider>>) -> io::Result<
             );
             was_unavailable = unavailable;
         }
-        tokio::time::sleep(STATUS_REFRESH_PERIOD).await;
+        tokio::time::sleep(if waiting_for_time {
+            Duration::from_secs(1)
+        } else {
+            STATUS_REFRESH_PERIOD
+        })
+        .await;
     }
 }
 

@@ -2089,7 +2089,9 @@ async fn receiver_guard_notifies_only_while_time_has_shutdown_margin() {
 async fn exercise_online_status(use_authenticated_time: bool) {
     #[cfg(target_os = "linux")]
     let time_servers = if use_authenticated_time {
-        Some(roughtime::TimeServers::start().await)
+        let sources = roughtime::TimeServers::start().await;
+        sources.set_available(false);
+        Some(sources)
     } else {
         None
     };
@@ -2253,9 +2255,15 @@ log_verifier_key = "{log_pin}"
         false,
         issued_at,
     ));
-    // An authenticated-time refresh can race a status observation. Allow
-    // two scheduled attempts after the cold start, which has no trusted time.
-    let refresh_wait = if use_authenticated_time { 35 } else { 20 };
+    #[cfg(target_os = "linux")]
+    if let Some(sources) = &time_servers {
+        // Cold start without time cannot contact the status authority. Once
+        // time recovers the first request must not wait an entire 15s period.
+        assert_eq!(requests.load(Ordering::SeqCst), 0);
+        sources.set_available(true);
+        wait_for_requests(1).await;
+    }
+    let refresh_wait = 20;
     let offer = tokio::time::timeout(Duration::from_secs(refresh_wait), async {
         loop {
             let response = submit(1).await.expect("offer after refresh");
